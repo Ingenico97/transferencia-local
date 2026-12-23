@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use core_storage::{
-    hash_file, now_unix_ms, sanitize_filename, BlobState,
+    hash_file, now_unix_ms, sanitize_filename, BlobState, ChatMeta,
     DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError, DB_SCHEMA_VERSION,
     MAX_TEXT_MESSAGE_BYTES,
 };
@@ -16,13 +17,16 @@ use core_sync::{
 use egui::{Color32, Context, Id, Key, Modifiers, RichText, Ui};
 use tracing::{info, warn};
 
+use crate::background::{self, Tray};
 use crate::clipboard::{
-    cleanup_clipboard_temp, is_ctrl_v_held, read_clipboard_content, read_clipboard_image_only,
+    cleanup_clipboard_temp, is_ctrl_v_held, read_clipboard_beyond_text, read_clipboard_content,
     ClipboardContent, PasteShortcut, PreparedClipboardImage,
 };
 use crate::chat_view::{show_reader, ChatAction, ChatInput, ChatView};
 use crate::icons::{accent_icon_button, dot, icon_button, Icon};
-use crate::images::Images;
+use crate::delivery::DeliveryInfo;
+use crate::dialogs::{self, Answer, DeleteAsk, Outgoing, RenameAsk};
+use crate::images::{self, Images, ViewerAction};
 use crate::links::open_validated_url;
 use crate::pairing_ui::{
     render_pairing_window, render_sas_modal, PairingUiAction, PairingUiState,
@@ -32,8 +36,8 @@ use crate::search::{fold, Filter, Hit, SearchState};
 use crate::settings::SettingsStore;
 use crate::settings_panel::{self, PanelAction, PanelInfo};
 use crate::sink::{
-    open_inbox_folder, open_received_file, validate_source_file_meta, DesktopBlobSink,
-    OpenFileOutcome,
+    open_inbox_folder, open_received_file, plain_reason, recycle_file, resolve_inbox_dir, reveal_received_file,
+    DesktopBlobSink, OpenFileOutcome,
 };
 use crate::theme::{bold, install_fonts, Colors};
 
@@ -182,6 +186,12 @@ enum UiNotification {
     ManualPairStarted(Result<String, String>),
     PeerRevoked(Result<DeviceId, String>),
     ClipboardTextPasted(String),
+    /// Files or captures to show before sending them.
+    Proposed(Vec<Outgoing>),
+    ChatMeta(ChatMeta),
+    /// A short confirmation that goes away by itself.
+    Flash(String),
+    InboxChosen(PathBuf),
     Banner(BannerKind, String),
 }
 
@@ -221,6 +231,20 @@ struct RunningApp {
     /// Wheel or pinch movement not yet turned into a zoom step.
     zoom_rest: f32,
     composer_height: f32,
+    chat_meta: ChatMeta,
+    /// Bytes sent to each device of the files going out now.
+    uploads: HashMap<([u8; 32], DeviceId), (u64, u64)>,
+    /// Files whose last upload stopped halfway.
+    interrupted: HashSet<[u8; 32]>,
+    outgoing: Vec<Outgoing>,
+    deleting: Option<DeleteAsk>,
+    renaming: Option<RenameAsk>,
+    flash: Option<(String, Instant)>,
+    /// Clipboard orders for the message field, delivered on the next frame.
+    field_events: Vec<egui::Event>,
+    new_inbox: Option<PathBuf>,
+    /// Last answer of Windows about notifications, asked again every few seconds.
+    blocked_notifications: Option<(bool, Instant)>,
 }
 
 /// Recovery state rendered when `LocalChatEngine::new` fails on startup.
@@ -241,6 +265,10 @@ pub struct TransferenciaApp {
     rt: Arc<tokio::runtime::Runtime>,
     mode: AppMode,
     settings: SettingsStore,
+    tray: Option<Tray>,
+    notifications: Arc<AtomicBool>,
+    /// The window was closed for the first time and the person has to choose.
+    explaining_tray: bool,
 }
 
 impl TransferenciaApp {
@@ -251,23 +279,36 @@ impl TransferenciaApp {
         rt: Arc<tokio::runtime::Runtime>,
         config: EngineConfig,
         sink: Arc<DesktopBlobSink>,
+        settings: SettingsStore,
+        inbox_problem: Option<String>,
         engine_result: Result<LocalChatEngine, SyncError>,
     ) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
-        let settings = SettingsStore::load(&config.data_dir);
+        background::remember_window(cc);
+        background::keep_frames_coming(egui_ctx.clone());
+        let tray = background::create_tray("Transferencia Local", crate::APP_ICON_PNG)
+            .map_err(|e| warn!("no tray icon: {e}"))
+            .ok();
+        let notifications = Arc::new(AtomicBool::new(settings.current.notifications));
         install_fonts(&egui_ctx);
         settings.current.apply(&egui_ctx);
         // Ctrl +/- changes the reading size, not the whole interface.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mode = match engine_result {
-            Ok(engine) => AppMode::Running(Box::new(Self::build_running_app(
-                &rt,
-                egui_ctx,
-                engine,
-                sink,
-                config.staging_dir,
-                None,
-            ))),
+            Ok(engine) => {
+                rt.spawn(crate::notify::watch(engine.clone(), Arc::clone(&notifications)));
+                AppMode::Running(Box::new(Self::build_running_app(
+                    &rt,
+                    egui_ctx,
+                    engine,
+                    sink,
+                    config.staging_dir,
+                    inbox_problem.map(|text| UiBanner {
+                        kind: BannerKind::Warning,
+                        text,
+                    }),
+                )))
+            }
             Err(err) => {
                 let db_path = config.data_dir.join("local_chat.redb");
                 let kind = classify_startup_error(&err, db_path);
@@ -281,7 +322,14 @@ impl TransferenciaApp {
             }
         };
 
-        Self { rt, mode, settings }
+        Self {
+            rt,
+            mode,
+            settings,
+            tray,
+            notifications,
+            explaining_tray: false,
+        }
     }
 
     fn build_running_app(
@@ -322,6 +370,9 @@ impl TransferenciaApp {
                                 peers,
                                 has_more_older,
                             });
+                            if let Ok(meta) = fwd_engine.chat_meta().await {
+                                let _ = fwd_tx.send(UiNotification::ChatMeta(meta));
+                            }
                             fwd_ctx.request_repaint();
                         }
                     }
@@ -346,6 +397,9 @@ impl TransferenciaApp {
                 let _ = start_tx.send(UiNotification::LocalInfoUpdated(start_engine.local_info()));
             }
 
+            if let Ok(meta) = start_engine.chat_meta().await {
+                let _ = start_tx.send(UiNotification::ChatMeta(meta));
+            }
             match (
                 start_engine.list_messages(None, INITIAL_PAGE_LIMIT).await,
                 start_engine.list_peers().await,
@@ -398,6 +452,16 @@ impl TransferenciaApp {
             zoom_pill_until: None,
             zoom_rest: 0.0,
             composer_height: 0.0,
+            chat_meta: ChatMeta::default(),
+            uploads: HashMap::new(),
+            interrupted: HashSet::new(),
+            outgoing: Vec::new(),
+            deleting: None,
+            renaming: None,
+            flash: None,
+            field_events: Vec::new(),
+            new_inbox: None,
+            blocked_notifications: None,
         }
     }
 }
@@ -405,13 +469,32 @@ impl TransferenciaApp {
 impl eframe::App for TransferenciaApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let mut recovered_app: Option<RunningApp> = None;
+        self.handle_close(ctx);
 
         match &mut self.mode {
             AppMode::Running(app) => {
                 app.drain_notifications(&self.rt);
+                if background::is_hidden() {
+                    // Nobody to draw for.
+                    return;
+                }
                 app.handle_drag_and_drop(ctx, &self.rt);
                 let before = self.settings.current.clone();
-                app.render_ui(ctx, &self.rt, &mut self.settings.current);
+                if self.explaining_tray {
+                    match dialogs::explain_tray(ctx) {
+                        Answer::Wait => {}
+                        Answer::Cancel => self.explaining_tray = false,
+                        Answer::Accept(stay) => {
+                            self.explaining_tray = false;
+                            self.settings.current.tray_explained = true;
+                            self.settings.current.close_to_tray = stay;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+                app.render_ui(ctx, &self.rt, &mut self.settings.current, self.tray.is_some());
+                self.notifications
+                    .store(self.settings.current.notifications, Ordering::Relaxed);
                 if self.settings.current != before {
                     self.settings.current.apply(ctx);
                     ctx.request_repaint();
@@ -427,6 +510,10 @@ impl eframe::App for TransferenciaApp {
         }
 
         if let Some(running) = recovered_app {
+            self.rt.spawn(crate::notify::watch(
+                running.engine.clone(),
+                Arc::clone(&self.notifications),
+            ));
             self.mode = AppMode::Running(Box::new(running));
             ctx.request_repaint();
         }
@@ -441,6 +528,26 @@ impl eframe::App for TransferenciaApp {
                 .rt
                 .block_on(async move { tokio::time::timeout(Duration::from_secs(3), engine.stop()).await });
         }
+    }
+}
+
+impl TransferenciaApp {
+    /// Closing the window hides it next to the clock, unless the person chose otherwise.
+    fn handle_close(&mut self, ctx: &Context) {
+        let stay = matches!(self.mode, AppMode::Running(_))
+            && self.tray.is_some()
+            && self.settings.current.close_to_tray
+            && !background::is_quitting();
+        if !stay || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.settings.current.tray_explained {
+            background::hide_window();
+        } else {
+            self.explaining_tray = true;
+        }
+        self.settings.save_if_changed();
     }
 }
 
@@ -639,6 +746,7 @@ fn render_startup_error_screen(
 impl RunningApp {
     fn drain_notifications(&mut self, rt: &Arc<tokio::runtime::Runtime>) {
         let mut need_peer_refresh = false;
+        let mut need_meta_refresh = false;
 
         while let Ok(notif) = self.ui_rx.try_recv() {
             match notif {
@@ -714,15 +822,27 @@ impl RunningApp {
                     }
                 },
                 UiNotification::ClipboardTextPasted(text) => {
-                    if !self.draft_text.is_empty() && !self.draft_text.ends_with('\n') {
-                        self.draft_text.push(' ');
-                    }
-                    self.draft_text.push_str(&text);
+                    self.field_events.push(egui::Event::Paste(text));
                 }
+                UiNotification::Proposed(items) => self.outgoing.extend(items),
+                UiNotification::ChatMeta(meta) => {
+                    for hash in meta.receipts.keys() {
+                        self.interrupted.remove(hash);
+                    }
+                    if meta.nicknames != self.chat_meta.nicknames {
+                        need_peer_refresh = true;
+                    }
+                    self.chat_meta = meta;
+                }
+                UiNotification::Flash(text) => self.show_flash(text),
+                UiNotification::InboxChosen(path) => self.new_inbox = Some(path),
                 UiNotification::Banner(kind, text) => {
                     self.banner = Some(UiBanner { kind, text });
                 }
                 UiNotification::Engine(evt) => {
+                    if matches!(evt, EngineEvent::ChatMetaChanged) {
+                        need_meta_refresh = true;
+                    }
                     self.handle_engine_event(evt, &mut need_peer_refresh);
                 }
             }
@@ -730,6 +850,17 @@ impl RunningApp {
 
         if need_peer_refresh {
             self.spawn_refresh_peers(rt);
+        }
+        if need_meta_refresh {
+            let engine = self.engine.clone();
+            let tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            rt.spawn(async move {
+                if let Ok(meta) = engine.chat_meta().await {
+                    let _ = tx.send(UiNotification::ChatMeta(meta));
+                    ctx.request_repaint();
+                }
+            });
         }
 
         if self.pairing_ui.should_refresh_hosts() {
@@ -865,6 +996,34 @@ impl RunningApp {
             EngineEvent::ActiveTransferCountChanged { count } => {
                 self.active_transfers = count;
             }
+            EngineEvent::MessageRemoved { msg_id } => {
+                self.messages.retain(|m| m.msg_id != msg_id);
+                self.messages_version += 1;
+                if self.reading == Some(msg_id) {
+                    self.reading = None;
+                }
+            }
+            EngineEvent::ChatMetaChanged => {}
+            EngineEvent::UploadProgress {
+                blake3,
+                device_id,
+                sent_bytes,
+                total_bytes,
+            } => {
+                self.interrupted.remove(&blake3);
+                self.uploads
+                    .insert((blake3, device_id), (sent_bytes, total_bytes));
+            }
+            EngineEvent::UploadEnded {
+                blake3,
+                device_id,
+                completed,
+            } => {
+                self.uploads.remove(&(blake3, device_id));
+                if !completed {
+                    self.interrupted.insert(blake3);
+                }
+            }
             EngineEvent::Warning { message } => {
                 self.banner = Some(UiBanner {
                     kind: BannerKind::Warning,
@@ -924,7 +1083,372 @@ impl RunningApp {
             }
         }
         if !paths.is_empty() {
-            self.spawn_send_files(rt, paths);
+            self.propose_files(rt, paths);
+        }
+    }
+
+    /// Checks the files away from the UI thread and shows them before sending.
+    fn propose_files(&self, rt: &Arc<tokio::runtime::Runtime>, paths: Vec<PathBuf>) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn_blocking(move || {
+            let items = paths.into_iter().map(Outgoing::from_path).collect();
+            let _ = tx.send(UiNotification::Proposed(items));
+            ctx.request_repaint();
+        });
+    }
+
+    fn are_notifications_blocked(&mut self) -> bool {
+        match self.blocked_notifications {
+            Some((blocked, at)) if at.elapsed() < Duration::from_secs(3) => blocked,
+            _ => {
+                let blocked = crate::notify::are_blocked();
+                self.blocked_notifications = Some((blocked, Instant::now()));
+                blocked
+            }
+        }
+    }
+
+    fn show_flash(&mut self, text: impl Into<String>) {
+        self.flash = Some((text.into(), Instant::now() + Duration::from_millis(1_800)));
+    }
+
+    fn render_flash(&mut self, ctx: &Context, area: egui::Rect) {
+        let Some((text, until)) = &self.flash else {
+            return;
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.flash = None;
+            return;
+        }
+        ctx.request_repaint_after(left);
+        let c = Colors::get(ctx);
+        egui::Area::new(Id::new("flash"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(area.center_bottom() - egui::vec2(0.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(c.accent)
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .show(ui, |ui| ui.label(RichText::new(text).color(c.on_accent)));
+            });
+    }
+
+    /// Windows over the chat. Returns `true` while one is open.
+    fn render_dialogs(&mut self, ctx: &Context, rt: &Arc<tokio::runtime::Runtime>) -> bool {
+        if !self.outgoing.is_empty() {
+            match dialogs::confirm_send(ctx, rt, &mut self.images, &mut self.outgoing) {
+                Answer::Wait => {}
+                Answer::Cancel => {
+                    for item in self.outgoing.drain(..) {
+                        item.discard();
+                    }
+                }
+                Answer::Accept(()) => {
+                    let items = std::mem::take(&mut self.outgoing);
+                    self.send_outgoing(rt, items);
+                }
+            }
+            return true;
+        }
+        if let Some(ask) = &mut self.deleting {
+            match dialogs::confirm_delete(ctx, ask) {
+                Answer::Wait => {}
+                Answer::Cancel => self.deleting = None,
+                Answer::Accept(()) => {
+                    let ask = ask.clone();
+                    self.deleting = None;
+                    self.delete_message(rt, ask);
+                }
+            }
+            return true;
+        }
+        if let Some(ask) = &mut self.renaming {
+            match dialogs::rename(ctx, ask) {
+                Answer::Wait => {}
+                Answer::Cancel => self.renaming = None,
+                Answer::Accept(()) => {
+                    let ask = ask.clone();
+                    self.renaming = None;
+                    self.apply_name(rt, ask);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn send_outgoing(&self, rt: &Arc<tokio::runtime::Runtime>, items: Vec<Outgoing>) {
+        let engine = self.engine.clone();
+        let sink = Arc::clone(&self.sink);
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            for item in items.into_iter().filter(|i| i.problem.is_none()) {
+                match item.capture {
+                    Some(capture) => {
+                        publish_and_send_clipboard_image(
+                            engine.clone(),
+                            Arc::clone(&sink),
+                            capture,
+                            tx.clone(),
+                            ctx.clone(),
+                        )
+                        .await;
+                    }
+                    None => {
+                        send_file_path(&engine, &tx, item.path, item.name).await;
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn ask_delete(&mut self, msg_id: [u8; 16]) {
+        let Some(record) = self.messages.iter().find(|m| m.msg_id == msg_id) else {
+            return;
+        };
+        let file = match &record.body {
+            MessageBody::Attachment(meta) => match self.blobs.get(&meta.blake3) {
+                Some(BlobUiState::Available { local_locator }) => Some(local_locator.clone()),
+                _ => None,
+            },
+            MessageBody::Text { .. } => None,
+        };
+        // Never the person's own original: only what this app put in its folder.
+        let received = record.origin_device != self.local_info.device_id;
+        let inbox = self.sink.inbox_dir();
+        let file = file.filter(|f| received || Path::new(f).parent() == Some(inbox.as_path()));
+        let delivery = self.delivery_info().of(record);
+        self.deleting = Some(DeleteAsk {
+            msg_id,
+            file,
+            also_file: false,
+            undelivered: !matches!(
+                delivery,
+                crate::delivery::Delivery::Unknown | crate::delivery::Delivery::Delivered
+            ),
+        });
+    }
+
+    fn delete_message(&self, rt: &Arc<tokio::runtime::Runtime>, ask: DeleteAsk) {
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            let notice = match engine.delete_message(ask.msg_id).await {
+                Err(e) => UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo borrar el mensaje: {e}"),
+                ),
+                // Without a path, another message still uses the file.
+                Ok(None) if ask.also_file => UiNotification::Banner(
+                    BannerKind::Info,
+                    "Mensaje borrado. El archivo se conserva porque otro mensaje también lo usa.".into(),
+                ),
+                Ok(Some(path)) if ask.also_file => {
+                    let moved = tokio::task::spawn_blocking(move || recycle_file(Path::new(&path)))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| plain_reason(&e)));
+                    match moved {
+                        Ok(()) => UiNotification::Flash("Borrado; el archivo está en la Papelera".into()),
+                        Err(e) => UiNotification::Banner(
+                            BannerKind::Error,
+                            format!("El mensaje se borró, pero no el archivo: {e}"),
+                        ),
+                    }
+                }
+                Ok(_) => UiNotification::Flash("Borrado de este PC".into()),
+            };
+            let _ = tx.send(notice);
+            ctx.request_repaint();
+        });
+    }
+
+    fn ask_rename(&mut self, device: Option<DeviceId>) {
+        let (announced, text) = match device {
+            None => (String::new(), self.local_info.display_name.clone()),
+            Some(id) => (
+                self.peers
+                    .iter()
+                    .find(|p| p.device_id == id)
+                    .map(|p| p.device_name.clone())
+                    .unwrap_or_default(),
+                self.chat_meta.nicknames.get(&id).cloned().unwrap_or_default(),
+            ),
+        };
+        self.renaming = Some(RenameAsk {
+            device,
+            announced,
+            text,
+            focused: false,
+        });
+    }
+
+    fn apply_name(&self, rt: &Arc<tokio::runtime::Runtime>, ask: RenameAsk) {
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            let result = match ask.device {
+                Some(id) => engine.set_nickname(id, ask.text).await,
+                None => engine.set_display_name(ask.text).await.map(|_| ()),
+            };
+            let _ = tx.send(match result {
+                Ok(()) => UiNotification::LocalInfoUpdated(engine.local_info()),
+                Err(e) => UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo guardar el nombre: {e}"),
+                ),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn delivery_info(&self) -> DeliveryInfo<'_> {
+        DeliveryInfo {
+            local_id: self.local_info.device_id,
+            meta: &self.chat_meta,
+            peers: &self.peers,
+            uploads: &self.uploads,
+            interrupted: &self.interrupted,
+            now_ms: now_unix_ms(),
+        }
+    }
+
+    fn choose_inbox(&self, rt: &Arc<tokio::runtime::Runtime>) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let current = self.sink.inbox_dir();
+        rt.spawn_blocking(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Elige dónde guardar los archivos recibidos")
+                .set_directory(current)
+                .pick_folder();
+            if let Some(path) = picked {
+                let _ = tx.send(UiNotification::InboxChosen(path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// `None` goes back to the default folder.
+    fn change_inbox(&mut self, settings: &mut crate::settings::Settings, dir: Option<PathBuf>) {
+        let target = match &dir {
+            Some(dir) => Ok(dir.clone()),
+            None => resolve_inbox_dir().map(|r| r.path),
+        };
+        match target.and_then(|t| self.sink.set_inbox_dir(&t)) {
+            Ok(ready) => {
+                settings.inbox = dir.map(|_| ready);
+                self.fallback_warning = false;
+                self.show_flash("Carpeta cambiada. Lo ya recibido sigue donde estaba.");
+            }
+            Err(e) => {
+                self.banner = Some(UiBanner {
+                    kind: BannerKind::Error,
+                    text: format!("No se puede guardar en esa carpeta: {}", plain_reason(&e)),
+                });
+            }
+        }
+    }
+
+    fn copy_image(&self, rt: &Arc<tokio::runtime::Runtime>, path: String) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || images::copy_to_clipboard(Path::new(&path)))
+                    .await
+                    .unwrap_or_else(|_| Err("la imagen está dañada".into()));
+            let _ = tx.send(match result {
+                Ok(()) => UiNotification::Flash("Imagen copiada".into()),
+                Err(e) => UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo copiar la imagen: {e}"),
+                ),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn resend(&mut self, rt: &Arc<tokio::runtime::Runtime>, file: Option<[u8; 32]>) {
+        if let Some(hash) = file {
+            self.interrupted.remove(&hash);
+        }
+        self.show_flash(if self.peers.iter().any(|p| p.online) {
+            "Enviando otra vez…"
+        } else {
+            "Buscando tus otros equipos…"
+        });
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            let mut result = engine.retry_delivery().await;
+            if let (Ok(()), Some(hash)) = (&result, file) {
+                result = engine.retry_blob_download(hash).await;
+            }
+            if let Err(e) = result {
+                let _ = tx.send(UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo reintentar el envío: {e}"),
+                ));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn cancel_transfer(&mut self, rt: &Arc<tokio::runtime::Runtime>, hash: [u8; 32]) {
+        self.uploads.retain(|(h, _), _| *h != hash);
+        // Shown at once; the engine confirms it right after.
+        self.chat_meta.cancelled.insert(hash);
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            if let Err(e) = engine.cancel_transfer(hash).await {
+                let _ = tx.send(UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo cancelar: {e}"),
+                ));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Esc closes whatever is on top. The viewer, the reader and the search handle it themselves.
+    fn handle_escape(&mut self, ctx: &Context) {
+        if self.images.is_viewing() || self.reading.is_some() || self.pairing_ui.pending_sas.is_some() {
+            return;
+        }
+        if !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
+        }
+        let closed = if self.chat.close_menu() {
+            true
+        } else if ctx.memory(|m| m.any_popup_open()) {
+            ctx.memory_mut(|m| m.close_popup());
+            true
+        } else if self.pairing_ui.open {
+            self.pairing_ui.open = false;
+            true
+        } else if self.search.open {
+            false
+        } else if self.settings_open {
+            self.settings_open = false;
+            true
+        } else {
+            false
+        };
+        if closed {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
     }
 
@@ -1012,19 +1536,37 @@ impl RunningApp {
         ctx: &Context,
         rt: &Arc<tokio::runtime::Runtime>,
         settings: &mut crate::settings::Settings,
+        has_tray: bool,
     ) {
         self.images.poll(ctx);
         let c = Colors::get(ctx);
+        if let Some(dir) = self.new_inbox.take() {
+            self.change_inbox(settings, Some(dir));
+        }
+        // First, so that Enter and Esc belong to the dialog.
+        if !self.render_dialogs(ctx, rt) {
+            self.handle_escape(ctx);
+        }
+        // Delivery labels change with time too.
+        if !self.peers.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
 
         if self.images.is_viewing() {
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(hash) = self.images.show_viewer(ui) {
-                    if let Some(BlobUiState::Available { local_locator }) = self.blobs.get(&hash) {
-                        let path = local_locator.clone();
-                        self.open_file(hash, &path);
+                let Some(action) = self.images.show_viewer(ui) else {
+                    return;
+                };
+                let (ViewerAction::OpenFile(hash) | ViewerAction::Copy(hash)) = action;
+                if let Some(BlobUiState::Available { local_locator }) = self.blobs.get(&hash) {
+                    let path = local_locator.clone();
+                    match action {
+                        ViewerAction::OpenFile(_) => self.open_file(hash, &path),
+                        ViewerAction::Copy(_) => self.copy_image(rt, path),
                     }
                 }
             });
+            self.render_flash(ctx, ctx.screen_rect());
             self.render_windows(ctx, rt);
             return;
         }
@@ -1058,6 +1600,8 @@ impl RunningApp {
                     },
                     inbox: self.sink.inbox_dir().display().to_string(),
                     device: self.local_info.display_name.clone(),
+                    has_tray,
+                    notifications_blocked: self.are_notifications_blocked(),
                     sync_port: self.local_info.sync_port,
                 };
                 let action = egui::SidePanel::right("settings_panel")
@@ -1070,6 +1614,12 @@ impl RunningApp {
                     Some(PanelAction::Close) => self.settings_open = false,
                     Some(PanelAction::Devices) => self.pairing_ui.open = true,
                     Some(PanelAction::OpenInbox) => self.open_inbox(),
+                    Some(PanelAction::ChooseInbox) => self.choose_inbox(rt),
+                    Some(PanelAction::DefaultInbox) => self.change_inbox(settings, None),
+                    Some(PanelAction::Rename) => self.ask_rename(None),
+                    Some(PanelAction::WindowsNotifications) => {
+                        let _ = open::that_detached("ms-settings:notifications");
+                    }
                     None => {}
                 }
             }
@@ -1090,6 +1640,7 @@ impl RunningApp {
                 self.render_chat(ui, rt, settings.scale());
             });
         self.render_zoom_pill(ctx, central.response.rect, settings);
+        self.render_flash(ctx, central.response.rect);
 
         // Drag-and-drop hover overlay
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -1102,7 +1653,7 @@ impl RunningApp {
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Suelta los archivos aquí para enviarlos (máx. 4 GiB, sin carpetas)",
+                "Suelta los archivos aquí. Podrás revisarlos antes de enviarlos.",
                 egui::FontId::proportional(20.0),
                 Color32::WHITE,
             );
@@ -1123,10 +1674,10 @@ impl RunningApp {
     }
 
     fn open_inbox(&mut self) {
-        if let Err(e) = open_inbox_folder(self.sink.inbox_dir()) {
+        if let Err(e) = open_inbox_folder(&self.sink.inbox_dir()) {
             self.banner = Some(UiBanner {
                 kind: BannerKind::Error,
-                text: format!("No se pudo abrir la carpeta de recibidos: {e}"),
+                text: format!("No se pudo abrir la carpeta de recibidos: {}", plain_reason(&e)),
             });
         }
     }
@@ -1430,11 +1981,15 @@ impl RunningApp {
             return;
         }
 
-        let peer_names: HashMap<DeviceId, String> = self
+        // Nicknames also cover devices that are no longer paired.
+        let mut peer_names: HashMap<DeviceId, String> = self
             .peers
             .iter()
             .map(|p| (p.device_id, p.display_name.clone()))
             .collect();
+        for (id, name) in &self.chat_meta.nicknames {
+            peer_names.insert(*id, name.clone());
+        }
         let input = ChatInput {
             messages: &self.messages,
             visible: self.search.visible.as_deref(),
@@ -1442,6 +1997,14 @@ impl RunningApp {
             blob_errors: &self.blob_errors,
             peer_names: &peer_names,
             any_peer_online: self.peers.iter().any(|p| p.online),
+            delivery: DeliveryInfo {
+                local_id: self.local_info.device_id,
+                meta: &self.chat_meta,
+                peers: &self.peers,
+                uploads: &self.uploads,
+                interrupted: &self.interrupted,
+                now_ms: now_unix_ms(),
+            },
             local_id: self.local_info.device_id,
             scale,
             needle: &self.search.needle,
@@ -1488,6 +2051,23 @@ impl RunningApp {
                     self.chat.go_to(id);
                 }
                 ChatAction::LoadOlder => self.load_older(rt),
+                ChatAction::CopyText(text) => {
+                    ui.ctx().copy_text(text);
+                    self.show_flash("Copiado");
+                }
+                ChatAction::CopyImage(path) => self.copy_image(rt, path),
+                ChatAction::Reveal(path) => {
+                    if let Err(e) = reveal_received_file(Path::new(&path)) {
+                        self.banner = Some(UiBanner {
+                            kind: BannerKind::Error,
+                            text: format!("No se pudo mostrar el archivo: {}", plain_reason(&e)),
+                        });
+                    }
+                }
+                ChatAction::Cancel(hash) => self.cancel_transfer(rt, hash),
+                ChatAction::Resend(file) => self.resend(rt, file),
+                ChatAction::AskDelete(id) => self.ask_delete(id),
+                ChatAction::Rename(id) => self.ask_rename(Some(id)),
             }
         }
 
@@ -1544,7 +2124,7 @@ impl RunningApp {
             }
             Err(err) => (
                 BannerKind::Error,
-                format!("No se pudo abrir el archivo: {err}"),
+                format!("No se pudo abrir el archivo: {}", plain_reason(&err)),
             ),
         };
         self.banner = Some(UiBanner { kind, text });
@@ -1569,6 +2149,11 @@ impl RunningApp {
 
     fn render_composer(&mut self, ctx: &Context, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>) {
         let composer_id = Id::new("chat_composer_input");
+        if !self.field_events.is_empty() {
+            ctx.memory_mut(|m| m.request_focus(composer_id));
+            let events = std::mem::take(&mut self.field_events);
+            ctx.input_mut(|i| i.events.extend(events));
+        }
         let composer_focused = ctx.memory(|m| m.has_focus(composer_id));
 
         // Enter (without Shift) sends the message; Shift+Enter inserts a newline.
@@ -1580,7 +2165,7 @@ impl RunningApp {
             trigger_send = true;
         }
 
-        // Ctrl+V checks for a clipboard image asynchronously; plain text continues to be
+        // Ctrl+V looks for files and images in the clipboard asynchronously; plain text continues to be
         // handled natively by egui::TextEdit without duplicate pasting.
         let (focused, released) = ctx.input(|i| {
             let released = i.events.iter().any(|event| {
@@ -1596,7 +2181,7 @@ impl RunningApp {
             .paste_shortcut
             .update(focused && is_ctrl_v_held(), focused && released);
         if pasted && !self.pairing_ui.open {
-            self.spawn_paste_image_only(rt);
+            self.spawn_paste_beyond_text(rt);
         }
 
         ui.horizontal(|ui| {
@@ -1622,6 +2207,10 @@ impl RunningApp {
                 },
             );
 
+            if icon_button(ui, Icon::Clipboard, "Enviar lo copiado").clicked() {
+                self.spawn_send_clipboard(rt);
+            }
+
             let field_width = ui.available_width() - 36.0 - ui.spacing().item_spacing.x;
             // The panel is as tall as its content, so the field has to ask for its own height.
             let height = self.composer_height.clamp(36.0, 140.0);
@@ -1631,7 +2220,7 @@ impl RunningApp {
                 .min_scrolled_height(height)
                 .max_width(field_width)
                 .show(ui, |ui| {
-                    ui.add(
+                    let field = ui.add(
                         egui::TextEdit::multiline(&mut self.draft_text)
                             .id(composer_id)
                             .desired_rows(1)
@@ -1639,6 +2228,33 @@ impl RunningApp {
                             .margin(egui::Margin::symmetric(10, 8))
                             .hint_text("Escribe un mensaje"),
                     );
+                    field.context_menu(|ui| {
+                        let mut order = None;
+                        if ui.button("Pegar").clicked() {
+                            self.spawn_paste_button(rt);
+                            ui.close_menu();
+                        }
+                        if ui.button("Copiar").clicked() {
+                            order = Some(egui::Event::Copy);
+                        }
+                        if ui.button("Cortar").clicked() {
+                            order = Some(egui::Event::Cut);
+                        }
+                        if ui.button("Seleccionar todo").clicked() {
+                            order = Some(egui::Event::Key {
+                                key: Key::A,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: Modifiers::COMMAND,
+                            });
+                        }
+                        if let Some(order) = order {
+                            self.field_events.push(order);
+                            ctx.request_repaint();
+                            ui.close_menu();
+                        }
+                    });
                 });
             if (field.content_size.y - self.composer_height).abs() > 0.5 {
                 self.composer_height = field.content_size.y;
@@ -1692,92 +2308,77 @@ impl RunningApp {
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
 
-        // Run native OS file dialog off the egui thread.
+        // Run native OS file dialog off the egui thread. What is chosen there needs no second
+        // confirmation.
         rt.spawn(async move {
-            let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
-                .await
-                .ok()
-                .flatten();
-            let Some(paths) = picked else {
-                return;
-            };
-            send_file_paths(engine, tx, ctx, paths).await;
+            let picked = tokio::task::spawn_blocking(|| {
+                let paths = rfd::FileDialog::new().pick_files()?;
+                Some(paths.into_iter().map(Outgoing::from_path).collect::<Vec<_>>())
+            })
+            .await
+            .ok()
+            .flatten();
+            for item in picked.unwrap_or_default() {
+                match item.problem {
+                    Some(problem) => {
+                        let _ = tx.send(UiNotification::Banner(
+                            BannerKind::Error,
+                            format!("No se pudo enviar «{}»: {problem}", item.name),
+                        ));
+                    }
+                    None => send_file_path(&engine, &tx, item.path, item.name).await,
+                }
+                ctx.request_repaint();
+            }
         });
     }
 
-    fn spawn_send_files(&self, rt: &Arc<tokio::runtime::Runtime>, paths: Vec<PathBuf>) {
+    /// Text goes out at once; files and images are shown first.
+    fn spawn_send_clipboard(&self, rt: &Arc<tokio::runtime::Runtime>) {
+        let staging_dir = self.staging_dir.clone();
         let engine = self.engine.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         rt.spawn(async move {
-            send_file_paths(engine, tx, ctx, paths).await;
+            let read = tokio::task::spawn_blocking(move || read_clipboard_content(&staging_dir))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let notice = match read {
+                Ok(ClipboardContent::Text(text)) => match engine.send_text(text.trim().into()).await {
+                    Ok(_) => UiNotification::Flash("Enviado lo que tenías copiado".into()),
+                    Err(e) => UiNotification::Banner(
+                        BannerKind::Error,
+                        format!("No se pudo enviar lo copiado: {e}"),
+                    ),
+                },
+                other => clipboard_notice(other),
+            };
+            let _ = tx.send(notice);
+            ctx.request_repaint();
         });
     }
 
     fn spawn_paste_button(&self, rt: &Arc<tokio::runtime::Runtime>) {
         let staging_dir = self.staging_dir.clone();
-        let engine = self.engine.clone();
-        let sink = Arc::clone(&self.sink);
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
-
-        rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || read_clipboard_content(&staging_dir))
-                .await
-                .map_err(|e| format!("Error interno al leer portapapeles: {e}"));
-
-            match res {
-                Ok(Ok(ClipboardContent::Image(prepared))) => {
-                    publish_and_send_clipboard_image(engine, sink, prepared, tx, ctx).await;
-                }
-                Ok(Ok(ClipboardContent::Text(text))) => {
-                    let _ = tx.send(UiNotification::ClipboardTextPasted(text));
-                    ctx.request_repaint();
-                }
-                Ok(Ok(ClipboardContent::Empty)) => {
-                    let _ = tx.send(UiNotification::Banner(
-                        BannerKind::Info,
-                        "El portapapeles no contiene texto ni imagen.".into(),
-                    ));
-                    ctx.request_repaint();
-                }
-                Ok(Err(err)) => {
-                    let _ = tx.send(UiNotification::Banner(BannerKind::Error, err.to_string()));
-                    ctx.request_repaint();
-                }
-                Err(msg) => {
-                    let _ = tx.send(UiNotification::Banner(BannerKind::Error, msg));
-                    ctx.request_repaint();
-                }
-            }
+        rt.spawn_blocking(move || {
+            let read = read_clipboard_content(&staging_dir).map_err(|e| e.to_string());
+            let _ = tx.send(clipboard_notice(read));
+            ctx.request_repaint();
         });
     }
 
-    fn spawn_paste_image_only(&self, rt: &Arc<tokio::runtime::Runtime>) {
+    fn spawn_paste_beyond_text(&self, rt: &Arc<tokio::runtime::Runtime>) {
         let staging_dir = self.staging_dir.clone();
-        let engine = self.engine.clone();
-        let sink = Arc::clone(&self.sink);
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
-
-        rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || read_clipboard_image_only(&staging_dir))
-                .await
-                .map_err(|e| format!("Error interno al leer imagen del portapapeles: {e}"));
-
-            match res {
-                Ok(Ok(Some(prepared))) => {
-                    publish_and_send_clipboard_image(engine, sink, prepared, tx, ctx).await;
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(err)) => {
-                    let _ = tx.send(UiNotification::Banner(BannerKind::Error, err.to_string()));
-                    ctx.request_repaint();
-                }
-                Err(msg) => {
-                    let _ = tx.send(UiNotification::Banner(BannerKind::Error, msg));
-                    ctx.request_repaint();
-                }
+        rt.spawn_blocking(move || {
+            let read = read_clipboard_beyond_text(&staging_dir).map_err(|e| e.to_string());
+            if !matches!(read, Ok(ClipboardContent::Empty)) {
+                let _ = tx.send(clipboard_notice(read));
+                ctx.request_repaint();
             }
         });
     }
@@ -1800,6 +2401,7 @@ impl RunningApp {
         let ctx = self.egui_ctx.clone();
 
         match action {
+            PairingUiAction::Rename(id) => self.ask_rename(Some(id)),
             PairingUiAction::StartHostPairing => {
                 rt.spawn(async move {
                     let res = engine.start_pairing().await.map_err(|e| e.to_string());
@@ -1852,60 +2454,43 @@ impl RunningApp {
     }
 }
 
-/// Validate and send one or more local files off the UI thread, rejecting directories and >4 GiB.
-async fn send_file_paths(
-    engine: LocalChatEngine,
-    tx: mpsc::Sender<UiNotification>,
-    ctx: Context,
-    paths: Vec<PathBuf>,
+/// What to do in the interface with something read from the clipboard.
+fn clipboard_notice(read: Result<ClipboardContent, String>) -> UiNotification {
+    match read {
+        Ok(ClipboardContent::Files(paths)) => {
+            UiNotification::Proposed(paths.into_iter().map(Outgoing::from_path).collect())
+        }
+        Ok(ClipboardContent::Image(capture)) => {
+            UiNotification::Proposed(vec![Outgoing::from_capture(capture)])
+        }
+        Ok(ClipboardContent::Text(text)) => UiNotification::ClipboardTextPasted(text),
+        Ok(ClipboardContent::Empty) => {
+            UiNotification::Flash("No hay nada copiado que se pueda enviar".into())
+        }
+        Err(e) => UiNotification::Banner(BannerKind::Error, e),
+    }
+}
+
+/// Send one file already checked by [`Outgoing::from_path`].
+async fn send_file_path(
+    engine: &LocalChatEngine,
+    tx: &mpsc::Sender<UiNotification>,
+    path: PathBuf,
+    name: String,
 ) {
-    for path in paths {
-        let path_for_meta = path.clone();
-        let validation = tokio::task::spawn_blocking(move || validate_source_file_meta(&path_for_meta))
+    let result = match path.to_str() {
+        Some(locator) => engine
+            .send_attachment(locator.to_owned(), name.clone(), None, None)
             .await
-            .map_err(|e| SinkError::Io(format!("error interno de validación: {e}")));
-
-        match validation {
-            Ok(Ok(_size)) => {}
-            Ok(Err(err)) | Err(err) => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("elemento");
-                let _ = tx.send(UiNotification::Banner(
-                    BannerKind::Error,
-                    format!("No se pudo enviar «{name}»: {err}"),
-                ));
-                ctx.request_repaint();
-                continue;
-            }
-        }
-
-        let Some(locator) = path.to_str().map(ToOwned::to_owned) else {
-            let _ = tx.send(UiNotification::Banner(
-                BannerKind::Error,
-                "La ruta del archivo contiene caracteres UTF-8 no válidos.".into(),
-            ));
-            ctx.request_repaint();
-            continue;
-        };
-
-        let original_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("archivo")
-            .to_string();
-
-        if let Err(e) = engine
-            .send_attachment(locator, original_name.clone(), None, None)
-            .await
-        {
-            let _ = tx.send(UiNotification::Banner(
-                BannerKind::Error,
-                format!("Error al enviar «{original_name}»: {e}"),
-            ));
-        }
-        ctx.request_repaint();
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        None => Err("su ruta tiene caracteres no válidos".into()),
+    };
+    if let Err(e) = result {
+        let _ = tx.send(UiNotification::Banner(
+            BannerKind::Error,
+            format!("No se pudo enviar «{name}»: {e}"),
+        ));
     }
 }
 

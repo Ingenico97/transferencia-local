@@ -55,11 +55,12 @@ uniffi = "0.28"
 eframe = "0.31"
 egui = "0.31"
 arboard = "3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 qrcode = "0.14"
 open = "5"
 dirs = "6"
 rfd = "0.15"
+raw-window-handle = "0.6"
 
 # Testing
 tempfile = "3"

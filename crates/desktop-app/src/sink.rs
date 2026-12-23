@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use core_storage::{publish_staging_to_dir, StorageError, MAX_FILE_SIZE_BYTES};
 use core_sync::{BlobReader, BlobSink, SinkError};
@@ -130,9 +131,10 @@ impl BlobReader for DesktopBlobReader {
 
 /// Windows desktop implementation of [`BlobSink`] delivering verified attachments into
 /// `Documentos\Transferencia local` (or `%USERPROFILE%\Transferencia local` fallback).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DesktopBlobSink {
-    inbox_dir: PathBuf,
+    /// Can change while running, from the settings.
+    inbox_dir: RwLock<PathBuf>,
     used_fallback: bool,
 }
 
@@ -145,24 +147,31 @@ impl DesktopBlobSink {
 
     /// Construct a sink rooted at an explicit `inbox_dir` (also used in tests).
     pub fn with_inbox_dir(inbox_dir: PathBuf, used_fallback: bool) -> Result<Self, SinkError> {
-        fs::create_dir_all(&inbox_dir)?;
-        let canonical = dunce::canonicalize(&inbox_dir)?;
-        let meta = fs::symlink_metadata(&canonical)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(SinkError::PermissionDenied(
-                "La carpeta buzón no es un directorio válido".into(),
-            ));
-        }
-
         Ok(Self {
-            inbox_dir: canonical,
+            inbox_dir: RwLock::new(prepare_inbox(&inbox_dir)?),
             used_fallback,
         })
     }
 
     /// Canonicalized, `dunce`-simplified path to the inbox folder.
-    pub fn inbox_dir(&self) -> &Path {
-        &self.inbox_dir
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.inbox_dir
+            .read()
+            .map_or_else(|e| e.into_inner().clone(), |g| g.clone())
+    }
+
+    /// New files go to `dir` from now on; the ones already received stay where they are.
+    pub fn set_inbox_dir(&self, dir: &Path) -> Result<PathBuf, SinkError> {
+        let ready = prepare_inbox(dir)?;
+        // Better to know now than when a file arrives.
+        let probe = ready.join(format!(".prueba_{}", uuid::Uuid::now_v7().simple()));
+        fs::write(&probe, b"")?;
+        let _ = fs::remove_file(&probe);
+        match self.inbox_dir.write() {
+            Ok(mut g) => *g = ready.clone(),
+            Err(e) => *e.into_inner() = ready.clone(),
+        }
+        Ok(ready)
     }
 
     /// Returns `true` if `%USERPROFILE%\Transferencia local` was used because `document_dir()`
@@ -170,6 +179,28 @@ impl DesktopBlobSink {
     pub fn used_fallback(&self) -> bool {
         self.used_fallback
     }
+}
+
+/// The reason alone, without the English category that the error type puts first.
+pub fn plain_reason(e: &SinkError) -> String {
+    match e {
+        SinkError::Io(m)
+        | SinkError::PermissionDenied(m)
+        | SinkError::NotFound(m)
+        | SinkError::DiskFull(m) => m.clone(),
+    }
+}
+
+fn prepare_inbox(dir: &Path) -> Result<PathBuf, SinkError> {
+    fs::create_dir_all(dir)?;
+    let canonical = dunce::canonicalize(dir)?;
+    let meta = fs::symlink_metadata(&canonical)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SinkError::PermissionDenied(
+            "La carpeta de recibidos no es válida".into(),
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Mark a received file like a browser download ("Mark of the Web"), so SmartScreen and Office
@@ -195,7 +226,7 @@ impl DesktopBlobSink {
         blake3: &[u8; 32],
     ) -> Result<String, SinkError> {
         let published =
-            publish_staging_to_dir(staging_path, &self.inbox_dir, sanitized_name, blake3)
+            publish_staging_to_dir(staging_path, &self.inbox_dir(), sanitized_name, blake3)
                 .map_err(map_storage_error)?;
         let simplified = dunce::simplified(&published);
         simplified
@@ -219,7 +250,7 @@ impl BlobSink for DesktopBlobSink {
     }
 
     fn destination_dir(&self) -> Option<PathBuf> {
-        Some(self.inbox_dir.clone())
+        Some(self.inbox_dir())
     }
 
     fn blob_exists_with_size(&self, local_locator: &str, expected_size: u64) -> bool {
@@ -331,6 +362,46 @@ pub fn open_received_file(path: &Path) -> Result<OpenFileOutcome, SinkError> {
         OpenFileOutcome::OpenedFile => open::that_detached(target).map_err(SinkError::from),
         OpenFileOutcome::RevealedInFolder => reveal_in_folder(target),
     })
+}
+
+/// Show a file selected in File Explorer.
+pub fn reveal_received_file(path: &Path) -> Result<(), SinkError> {
+    let (target, _) = resolve_open_received_target(path)?;
+    reveal_in_folder(&target)
+}
+
+/// Move a file to the Recycle Bin.
+#[cfg(windows)]
+pub fn recycle_file(path: &Path) -> Result<(), SinkError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    let (target, _) = resolve_open_received_target(path)?;
+    // The list of paths ends with two NULs.
+    let from: Vec<u16> = target.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+            | FOF_WANTNUKEWARNING)
+            .0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` is a double-NUL-terminated list that outlives the call.
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 || operation.fAnyOperationsAborted.as_bool() {
+        return Err(SinkError::Io(format!("Windows no pudo moverlo (código {code})")));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn recycle_file(_path: &Path) -> Result<(), SinkError> {
+    Err(SinkError::Io("no disponible en este sistema".into()))
 }
 
 #[cfg(windows)]

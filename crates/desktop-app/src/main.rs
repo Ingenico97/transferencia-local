@@ -4,13 +4,17 @@
 )]
 
 mod app;
+mod background;
 mod chat_view;
 mod clipboard;
+mod delivery;
+mod dialogs;
 mod icons;
 mod images;
 mod links;
 mod local_time;
 mod markdown;
+mod notify;
 mod pairing_ui;
 mod search;
 mod settings;
@@ -267,7 +271,7 @@ fn init_logging(logs_dir: &Path) {
     }
 }
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_app_icon() -> Option<Arc<egui::IconData>> {
     match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
@@ -324,6 +328,20 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    let settings = settings::SettingsStore::load(&app_data_dir);
+    // An unplugged drive must not keep the app from opening: the default folder is used meanwhile.
+    let inbox_problem = settings.current.inbox.as_ref().and_then(|dir| {
+        sink.set_inbox_dir(dir).err().map(|e| {
+            warn!("chosen inbox folder not available: {e}");
+            format!(
+                "No se puede usar la carpeta {}. Por ahora lo recibido se guarda en {}.",
+                dir.display(),
+                sink.inbox_dir().display()
+            )
+        })
+    });
+    clipboard::cleanup_old_captures(&staging_dir);
+
     let display_name = default_device_display_name();
     let config = EngineConfig::new(app_data_dir, staging_dir, display_name);
     let sink_dyn: Arc<dyn BlobSink> = Arc::clone(&sink) as Arc<dyn BlobSink>;
@@ -351,6 +369,8 @@ fn main() -> eframe::Result<()> {
                 Arc::clone(&rt),
                 config,
                 sink,
+                settings,
+                inbox_problem,
                 engine_result,
             )))
         }),

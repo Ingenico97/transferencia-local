@@ -1,9 +1,10 @@
-//! Thumbnails and full view of images already on this PC. Only PNG and JPEG, decided by content
-//! and not by name, with limits on size and memory; decoding never runs on the UI thread.
+//! Thumbnails and full view of images already on this PC, decided by content and not by name, with
+//! limits on size and memory; decoding never runs on the UI thread. HEIC photos need the decoder
+//! of Windows, which not every PC has.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
@@ -30,7 +31,7 @@ pub fn looks_like_image(name: &str, size_bytes: u64) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| {
-                ["png", "jpg", "jpeg"]
+                ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif"]
                     .iter()
                     .any(|ok| e.eq_ignore_ascii_case(ok))
             })
@@ -42,12 +43,26 @@ pub fn load(path: &Path, max_side: u32) -> Result<DynamicImage, String> {
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err("no es un archivo de imagen admitido".into());
     }
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut head = [0u8; 12];
+    if file.read_exact(&mut head).is_ok() && &head[4..8] == b"ftyp" {
+        return load_with_windows(path).map(|img| shrink(img, max_side));
+    }
+    file.rewind().map_err(|e| e.to_string())?;
     let mut reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
-        return Err("el contenido no es PNG ni JPEG".into());
+    if !matches!(
+        reader.format(),
+        Some(
+            ImageFormat::Png
+                | ImageFormat::Jpeg
+                | ImageFormat::WebP
+                | ImageFormat::Gif
+                | ImageFormat::Bmp
+        )
+    ) {
+        return Err("el contenido no es una imagen admitida".into());
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -60,12 +75,94 @@ pub fn load(path: &Path, max_side: u32) -> Result<DynamicImage, String> {
         return Err("la imagen es demasiado grande".into());
     }
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    if img.width().max(img.height()) > max_side {
-        img = img.thumbnail(max_side, max_side);
-    }
+    let mut img = shrink(
+        DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?,
+        max_side,
+    );
     img.apply_orientation(orientation);
     Ok(img)
+}
+
+fn shrink(img: DynamicImage, max_side: u32) -> DynamicImage {
+    if img.width().max(img.height()) > max_side {
+        img.thumbnail(max_side, max_side)
+    } else {
+        img
+    }
+}
+
+/// HEIC and similar, with the decoders installed in Windows.
+#[cfg(windows)]
+fn load_with_windows(path: &Path) -> Result<DynamicImage, String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+
+    let decode = || -> windows::core::Result<Option<image::RgbaImage>> {
+        // SAFETY: standard COM calls with owned arguments; `CopyPixels` gets a buffer of exactly
+        // `stride * height` bytes, checked against the memory limit first.
+        unsafe {
+            // Fails harmlessly if this thread already has another mode.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let frame = factory
+                .CreateDecoderFromFilename(
+                    &HSTRING::from(path),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )?
+                .GetFrame(0)?;
+            let (mut w, mut h) = (0u32, 0u32);
+            frame.GetSize(&mut w, &mut h)?;
+            let bytes = u64::from(w) * u64::from(h) * 4;
+            if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || bytes > MAX_DECODE_BYTES {
+                return Ok(None);
+            }
+            let rgba = factory.CreateFormatConverter()?;
+            rgba.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let mut pixels = vec![0u8; bytes as usize];
+            rgba.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+            Ok(image::RgbaImage::from_raw(w, h, pixels))
+        }
+    };
+    match decode() {
+        Ok(Some(img)) => Ok(img.into()),
+        Ok(None) => Err("la imagen es demasiado grande".into()),
+        Err(e) => Err(format!("Windows no tiene instalado el lector de este formato ({e})")),
+    }
+}
+
+#[cfg(not(windows))]
+fn load_with_windows(_path: &Path) -> Result<DynamicImage, String> {
+    Err("formato no admitido".into())
+}
+
+/// Puts the whole image in the clipboard. Slow: call it away from the UI thread.
+pub fn copy_to_clipboard(path: &Path) -> Result<(), String> {
+    let img = load(path, MAX_SIDE)?.into_rgba8();
+    let data = arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: img.into_raw().into(),
+    };
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set_image(data))
+        .map_err(|e| e.to_string())
 }
 
 fn to_color_image(img: DynamicImage) -> ColorImage {
@@ -91,6 +188,11 @@ pub enum ThumbView {
     Ready(TextureHandle),
     /// Not an image that can be shown: the normal file card is used.
     None,
+}
+
+pub enum ViewerAction {
+    OpenFile(Hash),
+    Copy(Hash),
 }
 
 struct Viewer {
@@ -145,7 +247,10 @@ impl Images {
             } else {
                 let thumb = match done.image {
                     Ok(img) => Thumb::Ready(ctx.load_texture(name, img, TextureOptions::LINEAR)),
-                    Err(_) => Thumb::Failed,
+                    Err(e) => {
+                        tracing::warn!("no thumbnail for an image: {e}");
+                        Thumb::Failed
+                    }
                 };
                 self.thumbs.insert(done.hash, (thumb, self.clock));
             }
@@ -228,12 +333,11 @@ impl Images {
         self.viewer.is_some()
     }
 
-    /// Full view: wheel, pinch or double click to zoom, drag to move. Returns the image whose
-    /// file should be opened with its own program.
-    pub fn show_viewer(&mut self, ui: &mut Ui) -> Option<Hash> {
+    /// Full view: wheel, pinch or double click to zoom, drag to move.
+    pub fn show_viewer(&mut self, ui: &mut Ui) -> Option<ViewerAction> {
         let v = self.viewer.as_mut()?;
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut open_file = None;
+        let mut action = None;
         let c = Colors::get(ui.ctx());
 
         ui.horizontal(|ui| {
@@ -242,7 +346,10 @@ impl Images {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Abrir archivo").clicked() {
-                    open_file = Some(v.hash);
+                    action = Some(ViewerAction::OpenFile(v.hash));
+                }
+                if ui.button("Copiar imagen").clicked() {
+                    action = Some(ViewerAction::Copy(v.hash));
                 }
                 if ui
                     .add_enabled(v.zoom != 1.0, egui::Button::new(format!("{:.0} %", v.zoom * 100.0)))
@@ -317,7 +424,7 @@ impl Images {
         if close {
             self.viewer = None;
         }
-        open_file
+        action
     }
 }
 
@@ -326,10 +433,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_png_and_jpeg_by_content_and_shrinks() {
+    fn decodes_common_formats_by_content_and_shrinks() {
         let dir = tempfile::TempDir::new().unwrap();
         let img = DynamicImage::new_rgb8(1000, 500);
-        for (name, format) in [("a.png", ImageFormat::Png), ("b.jpg", ImageFormat::Jpeg)] {
+        for (name, format) in [("a.png", ImageFormat::Png), ("b.jpg", ImageFormat::Jpeg),
+            ("c.webp", ImageFormat::WebP),
+            ("d.gif", ImageFormat::Gif),
+            ("e.bmp", ImageFormat::Bmp),
+        ] {
             let path = dir.path().join(name);
             img.save_with_format(&path, format).unwrap();
             let small = load(&path, 200).unwrap();
@@ -346,6 +457,7 @@ mod tests {
             ("gif.png", &b"GIF89a\x01\x00\x01\x00\x00\x00\x00"[..]),
             ("cortado.png", &b"\x89PNG\r\n\x1a\n\x00\x00"[..]),
             ("vacio.jpg", &b""[..]),
+            ("falso.heic", &b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"[..]),
         ] {
             let path = dir.path().join(name);
             fs::write(&path, bytes).unwrap();

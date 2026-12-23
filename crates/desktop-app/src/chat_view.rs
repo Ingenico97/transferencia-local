@@ -15,6 +15,7 @@ use egui::{
 };
 
 use crate::app::{format_bytes, BlobUiState};
+use crate::delivery::{Delivery, DeliveryInfo};
 use crate::icons::dot;
 use crate::images::{looks_like_image, Images, ThumbView};
 use crate::local_time::{format_day, format_time, local_time};
@@ -67,6 +68,16 @@ impl Parsed {
         self.blocks.iter().any(Block::has_links)
     }
 
+    fn links(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for href in self.blocks.iter().flat_map(|b| &b.spans).filter_map(|s| s.link.as_deref()) {
+            if !out.contains(&href) {
+                out.push(href);
+            }
+        }
+        out
+    }
+
     pub fn count_hits(&self, needle: &[char]) -> usize {
         let name = self.file_name.iter().map(|n| find(n, needle).len());
         let text = self.blocks.iter().map(|b| find(&b.text, needle).len());
@@ -84,6 +95,24 @@ pub enum ChatAction {
     /// Leave the filter and go to the message in its place.
     ShowInChat(MsgId),
     LoadOlder,
+    CopyText(String),
+    CopyImage(String),
+    Reveal(String),
+    /// Stop sending or receiving a file.
+    Cancel(Hash),
+    /// Try again to get a message of ours to the others.
+    Resend(Option<Hash>),
+    AskDelete(MsgId),
+    Rename(DeviceId),
+}
+
+/// Right-click menu, open over a message.
+struct Menu {
+    id: MsgId,
+    link: Option<String>,
+    at: egui::Pos2,
+    /// The click that opened it must not close it.
+    fresh: bool,
 }
 
 pub struct ChatInput<'a> {
@@ -94,6 +123,7 @@ pub struct ChatInput<'a> {
     pub blob_errors: &'a HashMap<Hash, String>,
     pub peer_names: &'a HashMap<DeviceId, String>,
     pub any_peer_online: bool,
+    pub delivery: DeliveryInfo<'a>,
     pub local_id: DeviceId,
     pub scale: f32,
     pub needle: &'a [char],
@@ -122,6 +152,7 @@ pub struct ChatView {
     pub at_bottom: bool,
     /// Messages received while reading further up.
     pub unseen: usize,
+    menu: Option<Menu>,
 }
 
 impl Default for ChatView {
@@ -134,6 +165,7 @@ impl Default for ChatView {
             hit_y: None,
             at_bottom: true,
             unseen: 0,
+            menu: None,
         }
     }
 }
@@ -164,6 +196,78 @@ impl ChatView {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Returns `true` if there was a menu to close.
+    pub fn close_menu(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+
+    fn show_menu(&mut self, ctx: &egui::Context, input: &ChatInput<'_>, actions: &mut Vec<ChatAction>) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        let Some(record) = input.messages.iter().find(|m| m.msg_id == menu.id) else {
+            self.menu = None;
+            return;
+        };
+        let (at, link) = (menu.at, menu.link.clone());
+        let fresh = std::mem::replace(&mut menu.fresh, false);
+        let parsed = self.parsed(record);
+        let links = parsed.links();
+        // Over a link, or with a single one, there is no doubt about which.
+        let link = link.or_else(|| match links.as_slice() {
+            [only] => Some((*only).to_string()),
+            _ => None,
+        });
+        let mut chosen = None;
+        let area = egui::Area::new(Id::new("message_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    ui.style_mut().visuals.button_frame = false;
+                    ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                        let mut item = |ui: &mut Ui, label: &str, action: ChatAction| {
+                            if ui.button(label).clicked() {
+                                chosen = Some(action);
+                            }
+                        };
+                        if let Some(href) = link {
+                            item(ui, "Abrir enlace", ChatAction::OpenUrl(href.clone()));
+                            item(ui, "Copiar enlace", ChatAction::CopyText(href));
+                        }
+                        match &record.body {
+                            MessageBody::Text { content } => {
+                                item(ui, "Copiar mensaje", ChatAction::CopyText(content.clone()));
+                            }
+                            MessageBody::Attachment(meta) => {
+                                let name = parsed.file_name.clone().unwrap_or_default();
+                                if let Some(path) = local_path(input.blobs.get(&meta.blake3)) {
+                                    item(ui, "Abrir", ChatAction::OpenFile(meta.blake3, path.into()));
+                                    item(ui, "Mostrar en carpeta", ChatAction::Reveal(path.into()));
+                                    if looks_like_image(&name, meta.size_bytes) {
+                                        item(ui, "Copiar imagen", ChatAction::CopyImage(path.into()));
+                                    }
+                                }
+                                item(ui, "Copiar nombre", ChatAction::CopyText(name));
+                            }
+                        }
+                        ui.separator();
+                        item(ui, "Borrar de este PC…", ChatAction::AskDelete(record.msg_id));
+                    });
+                });
+            })
+            .response;
+        let outside = !fresh
+            && ctx.input(|i| i.pointer.any_pressed())
+            && !area.contains_pointer();
+        if chosen.is_some() || outside {
+            self.menu = None;
+        }
+        actions.extend(chosen);
     }
 
     pub fn go_to_bottom(&mut self) {
@@ -199,6 +303,7 @@ impl ChatView {
 
     pub fn show(&mut self, ui: &mut Ui, input: &ChatInput<'_>, images: &mut Images) -> Vec<ChatAction> {
         let mut actions = Vec::new();
+        let mut opened = None;
         let view = ui.available_rect_before_wrap();
         let view_h = view.height();
         let c = Colors::get(ui.ctx());
@@ -322,6 +427,8 @@ impl ChatView {
                         on_current: input.current_hit.is_some_and(|h| h.msg_id == record.msg_id),
                         occurrence: 0,
                         hit_y: None,
+                        hovered_link: None,
+                        menu: &mut opened,
                         actions: &mut actions,
                     };
                     item.bubble(&mut child, record, &parsed);
@@ -383,6 +490,10 @@ impl ChatView {
                 self.go_to_bottom();
             }
         }
+        if opened.is_some() {
+            self.menu = opened;
+        }
+        self.show_menu(ui.ctx(), input, &mut actions);
         actions
     }
 }
@@ -395,6 +506,8 @@ struct Item<'a, 'b> {
     on_current: bool,
     occurrence: usize,
     hit_y: Option<f32>,
+    hovered_link: Option<String>,
+    menu: &'a mut Option<Menu>,
     actions: &'a mut Vec<ChatAction>,
 }
 
@@ -416,9 +529,21 @@ impl Item<'_, '_> {
         let max_inner = (avail * 0.86).min(560.0 * scale).max(160.0) - 2.0 * PAD_X;
         let mut natural = text_width(ui, blocks, scale);
         if let MessageBody::Attachment(meta) = &record.body {
-            natural = natural.max(if meta_is_image(meta) { 320.0 } else { 280.0 });
+            let downloading = !matches!(
+                self.input.blobs.get(&meta.blake3),
+                Some(BlobUiState::Available { .. })
+            );
+            natural = natural.max(if meta_is_image(meta) || downloading { 360.0 } else { 280.0 });
         }
-        let footer = if self.input.visible.is_some() { 200.0 } else { 110.0 };
+        let delivery = self.input.delivery.of(record);
+        // Room for the time, "Copiar" and the delivery, so the bubble never changes size.
+        let footer = if self.input.visible.is_some() { 200.0 } else { 110.0 }
+            + delivery.label().map_or(0.0, |label| {
+                let retry = if delivery.can_retry() { "  Reintentar" } else { "" };
+                let text = format!("{label}{retry}");
+                let font = FontId::proportional(12.0);
+                14.0 + ui.fonts(|f| f.layout_no_wrap(text, font, c.ink)).size().x
+            });
         let inner = natural.max(footer).min(max_inner);
         let outer = inner + 2.0 * PAD_X;
 
@@ -442,27 +567,52 @@ impl Item<'_, '_> {
                         .peer_names
                         .get(&record.origin_device)
                         .cloned()
-                        .unwrap_or_else(|| {
-                            format!("Equipo {}", hex::encode(&record.origin_device[..4]))
-                        });
-                    ui.add(Label::new(RichText::new(name).font(bold(12.5)).color(c.link)).truncate());
+                        .unwrap_or_else(|| "Equipo sin nombre".into());
+                    let r = ui.add(
+                        Label::new(RichText::new(name).font(bold(12.5)).color(c.link))
+                            .selectable(false)
+                            .sense(Sense::click())
+                            .truncate(),
+                    );
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Cambiar el nombre de este equipo")
+                        .clicked()
+                    {
+                        self.actions.push(ChatAction::Rename(record.origin_device));
+                    }
                 }
                 if let MessageBody::Attachment(meta) = &record.body {
                     let name = parsed.file_name.as_deref().unwrap_or("archivo");
-                    self.attachment(ui, meta, name);
+                    self.attachment(ui, meta, name, &delivery);
                 }
                 self.blocks(ui, blocks);
                 if short.is_some() && ui.link("Leer completo").clicked() {
                     self.actions.push(ChatAction::Read(record.msg_id));
                 }
-                self.footer(ui, record, Rect::from_min_size(start, vec2(outer, 0.0)));
+                self.footer(ui, record, &delivery, Rect::from_min_size(start, vec2(outer, 0.0)));
             })
             .response;
+
+        if ui.rect_contains_pointer(response.rect) {
+            if let Some(at) = ui.input(|i| {
+                i.pointer
+                    .secondary_clicked()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            }) {
+                *self.menu = Some(Menu {
+                    id: record.msg_id,
+                    link: self.hovered_link.take(),
+                    at,
+                    fresh: true,
+                });
+            }
+        }
 
         ui.allocate_rect(response.rect, Sense::hover());
     }
 
-    fn footer(&mut self, ui: &mut Ui, record: &MessageRecord, bubble: Rect) {
+    fn footer(&mut self, ui: &mut Ui, record: &MessageRecord, delivery: &Delivery, bubble: Rect) {
         let c = self.c;
         ui.horizontal(|ui| {
             if self.input.visible.is_some() && ui.link("Ver en el chat").clicked() {
@@ -477,6 +627,18 @@ impl Item<'_, '_> {
                     )
                     .selectable(false),
                 );
+                if delivery.can_retry() && ui.link(RichText::new("Reintentar").size(12.0)).clicked() {
+                    self.actions.push(ChatAction::Resend(match &record.body {
+                        MessageBody::Attachment(meta) => Some(meta.blake3),
+                        MessageBody::Text { .. } => None,
+                    }));
+                }
+                if let Some(label) = delivery.label() {
+                    let color = if delivery.is_problem() { c.error } else { c.muted };
+                    ui.add(
+                        Label::new(RichText::new(label).size(12.0).color(color)).selectable(false),
+                    );
+                }
                 if let MessageBody::Text { content } = &record.body {
                     // Always there for the keyboard; drawn only when useful.
                     let area = Rect::from_min_max(
@@ -496,7 +658,7 @@ impl Item<'_, '_> {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Copiar mensaje")
                     });
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        ui.ctx().copy_text(content.clone());
+                        self.actions.push(ChatAction::CopyText(content.clone()));
                     }
                 }
             });
@@ -558,7 +720,11 @@ impl Item<'_, '_> {
                     let span = &block.spans[from];
                     if let Some(href) = &span.link {
                         let job = self.job(&block.text, std::slice::from_ref(span), look, y);
-                        if ui.add(egui::Link::new(job)).on_hover_text(href).clicked() {
+                        let r = ui.add(egui::Link::new(job)).on_hover_text(href);
+                        if r.contains_pointer() {
+                            self.hovered_link = Some(href.clone());
+                        }
+                        if r.clicked() {
                             self.actions.push(ChatAction::OpenUrl(href.clone()));
                         }
                         from += 1;
@@ -636,16 +802,11 @@ impl Item<'_, '_> {
         });
     }
 
-    fn attachment(&mut self, ui: &mut Ui, meta: &AttachmentMeta, name: &str) {
+    fn attachment(&mut self, ui: &mut Ui, meta: &AttachmentMeta, name: &str, delivery: &Delivery) {
         let c = self.c;
         let hash = meta.blake3;
         let state = self.input.blobs.get(&hash);
-        let path = match state {
-            Some(BlobUiState::Available { local_locator }) if !local_locator.is_empty() => {
-                Some(local_locator.clone())
-            }
-            _ => None,
-        };
+        let path = local_path(state).map(str::to_string);
 
         if let Some(path) = path.as_ref().filter(|_| looks_like_image(name, meta.size_bytes)) {
             match self.images.thumb(self.input.rt, ui.ctx(), hash, path) {
@@ -724,7 +885,29 @@ impl Item<'_, '_> {
                 }
             }
         });
-        if path.is_some() {
+        if let Some(path) = &path {
+            ui.horizontal(|ui| {
+                let small = |text: &str| RichText::new(text).size(12.5);
+                if ui.link(small("Mostrar en carpeta")).clicked() {
+                    self.actions.push(ChatAction::Reveal(path.clone()));
+                }
+                if looks_like_image(name, meta.size_bytes) {
+                    ui.add_space(8.0);
+                    if ui.link(small("Copiar imagen")).clicked() {
+                        self.actions.push(ChatAction::CopyImage(path.clone()));
+                    }
+                }
+            });
+            if let Delivery::Uploading { sent, total } = delivery {
+                self.progress(ui, hash, "Enviando", *sent, *total);
+            }
+            return;
+        }
+        if self.input.delivery.meta.cancelled.contains(&hash) {
+            ui.label(RichText::new("Descarga cancelada").size(13.0).color(c.muted));
+            if ui.button("Reintentar descarga").clicked() {
+                self.actions.push(ChatAction::Retry(hash));
+            }
             return;
         }
 
@@ -738,26 +921,12 @@ impl Item<'_, '_> {
                     received_bytes,
                     total_bytes,
                 }) => {
-                    let fraction =
-                        (*received_bytes as f32 / (*total_bytes).max(1) as f32).clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_height(8.0)
-                            .fill(c.accent),
-                    );
                     let label = if self.input.any_peer_online {
                         "Descargando"
                     } else {
-                        "En pausa hasta reconectar"
+                        "En pausa, sin conexión"
                     };
-                    ui.label(
-                        RichText::new(format!(
-                            "{label}: {} de {}",
-                            format_bytes(*received_bytes),
-                            format_bytes(*total_bytes)
-                        ))
-                        .size(12.5),
-                    );
+                    self.progress(ui, hash, label, *received_bytes, *total_bytes);
                 }
                 Some(BlobUiState::UnavailableAtSource) => {
                     problem = Some((
@@ -794,6 +963,38 @@ impl Item<'_, '_> {
                 self.actions.push(ChatAction::Retry(hash));
             }
         }
+    }
+}
+
+impl Item<'_, '_> {
+    fn progress(&mut self, ui: &mut Ui, hash: Hash, label: &str, done: u64, total: u64) {
+        let fraction = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_height(8.0)
+                .fill(self.c.accent),
+        );
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.link(RichText::new("Cancelar").size(12.5)).clicked() {
+                    self.actions.push(ChatAction::Cancel(hash));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = format!("{label}: {} de {}", format_bytes(done), format_bytes(total));
+                    ui.add(Label::new(RichText::new(text).size(12.5)).truncate());
+                });
+            });
+        });
+    }
+}
+
+/// Where a complete file is on this PC.
+fn local_path(state: Option<&BlobUiState>) -> Option<&str> {
+    match state {
+        Some(BlobUiState::Available { local_locator }) if !local_locator.is_empty() => {
+            Some(local_locator)
+        }
+        _ => None,
     }
 }
 
@@ -892,6 +1093,7 @@ pub fn show_reader(
 ) -> (Vec<ChatAction>, bool) {
     let c = Colors::get(ui.ctx());
     let mut actions = Vec::new();
+    let mut menu = None;
     let mut close = ui.input(|i| i.key_pressed(Key::Escape));
     ui.horizontal(|ui| {
         if crate::icons::icon_button(ui, crate::icons::Icon::Back, "Volver al chat").clicked() {
@@ -927,6 +1129,8 @@ pub fn show_reader(
                         on_current: false,
                         occurrence: 0,
                         hit_y: None,
+                        hovered_link: None,
+                        menu: &mut menu,
                         actions: &mut actions,
                     };
                     item.blocks(ui, &parsed.blocks);

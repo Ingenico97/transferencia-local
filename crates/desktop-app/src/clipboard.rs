@@ -40,6 +40,8 @@ pub struct PreparedClipboardImage {
 /// Result of reading the system clipboard.
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
+    /// Copied in File Explorer.
+    Files(Vec<PathBuf>),
     Image(PreparedClipboardImage),
     Text(String),
     Empty,
@@ -130,10 +132,28 @@ pub fn encode_rgba_to_staging_png(
     })
 }
 
-/// Read either an image (encoded as temp PNG in `staging_dir`) or text from the system clipboard.
+fn read_files(clipboard: &mut arboard::Clipboard) -> Option<Vec<PathBuf>> {
+    clipboard
+        .get()
+        .file_list()
+        .ok()
+        .filter(|files| !files.is_empty())
+}
+
+/// Read files, an image (encoded as temp PNG in `staging_dir`) or text from the system clipboard.
 pub fn read_clipboard_content(staging_dir: &Path) -> Result<ClipboardContent, ClipboardError> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| ClipboardError::Access(e.to_string()))?;
+
+    if let Some(files) = read_files(&mut clipboard) {
+        return Ok(ClipboardContent::Files(files));
+    }
+    // Word and Excel copy a picture of the text next to it: the text is what people expect.
+    if let Ok(text) = clipboard.get_text() {
+        if !text.trim().is_empty() {
+            return Ok(ClipboardContent::Text(text));
+        }
+    }
 
     match clipboard.get_image() {
         Ok(img) => {
@@ -154,28 +174,24 @@ pub fn read_clipboard_content(staging_dir: &Path) -> Result<ClipboardContent, Cl
     }
 }
 
-/// Read the clipboard image for `Ctrl+V`. If there is also text (Word and Excel copy both), the
-/// text field already pasted it, so the image is ignored.
-pub fn read_clipboard_image_only(
-    staging_dir: &Path,
-) -> Result<Option<PreparedClipboardImage>, ClipboardError> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| ClipboardError::Access(e.to_string()))?;
-
-    if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
-        return Ok(None);
+/// What `Ctrl+V` has to add to what the text field already pasted by itself: files and images.
+pub fn read_clipboard_beyond_text(staging_dir: &Path) -> Result<ClipboardContent, ClipboardError> {
+    match read_clipboard_content(staging_dir)? {
+        ClipboardContent::Text(_) => Ok(ClipboardContent::Empty),
+        other => Ok(other),
     }
+}
 
-    match clipboard.get_image() {
-        Ok(img) => {
-            let prepared =
-                encode_rgba_to_staging_png(staging_dir, img.width, img.height, img.bytes.as_ref())?;
-            Ok(Some(prepared))
-        }
-        Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        Err(err) => {
-            debug!("clipboard get_image ignored: {err}");
-            Ok(None)
+/// Captures left behind if the program closed before they were sent.
+pub fn cleanup_old_captures(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("clip_") && name.ends_with(".png") {
+            cleanup_clipboard_temp(&entry.path());
         }
     }
 }

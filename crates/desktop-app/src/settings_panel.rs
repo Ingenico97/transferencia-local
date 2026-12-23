@@ -10,12 +10,19 @@ pub enum PanelAction {
     Close,
     Devices,
     OpenInbox,
+    ChooseInbox,
+    DefaultInbox,
+    Rename,
+    WindowsNotifications,
 }
 
 /// Data shown under "Más".
 pub struct PanelInfo {
     pub peers: String,
     pub inbox: String,
+    pub has_tray: bool,
+    /// Notifications are off in Windows itself.
+    pub notifications_blocked: bool,
     pub device: String,
     pub sync_port: u16,
 }
@@ -233,13 +240,46 @@ pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<Pa
             if row(ui, "Equipos", &info.peers, Some("Ver")) {
                 action = Some(PanelAction::Devices);
             }
-            if row(ui, "Archivos recibidos", &info.inbox, Some("Abrir")) {
-                action = Some(PanelAction::OpenInbox);
+            if row(ui, "Este PC", &info.device, Some("Cambiar nombre")) {
+                action = Some(PanelAction::Rename);
             }
+
+            ui.label("Carpeta de archivos recibidos");
+            ui.label(RichText::new(&info.inbox).size(12.5).color(Colors::get(ui.ctx()).muted));
+            ui.horizontal(|ui| {
+                if ui.button("Abrir").clicked() {
+                    action = Some(PanelAction::OpenInbox);
+                }
+                if ui.button("Cambiar…").clicked() {
+                    action = Some(PanelAction::ChooseInbox);
+                }
+                if settings.inbox.is_some() && ui.button("Usar la original").clicked() {
+                    action = Some(PanelAction::DefaultInbox);
+                }
+            });
+            ui.separator();
+
+            if info.has_tray {
+                ui.checkbox(&mut settings.close_to_tray, "Al cerrar, seguir junto al reloj")
+                    .on_hover_text("Así sigues recibiendo. Para cerrar de verdad: clic derecho en el ícono y «Salir».");
+            }
+            ui.checkbox(&mut settings.notifications, "Avisar cuando llegue algo")
+                .on_hover_text("Solo si no estás mirando la ventana.");
+            if settings.notifications && info.notifications_blocked {
+                let warn = Colors::get(ui.ctx()).warn;
+                ui.label(
+                    RichText::new("Windows tiene apagadas las notificaciones, así que no verás los avisos.")
+                        .size(12.5)
+                        .color(warn),
+                );
+                if ui.button("Abrir ajustes de Windows").clicked() {
+                    action = Some(PanelAction::WindowsNotifications);
+                }
+            }
+            ui.separator();
             let about = format!(
-                "Versión {}\n{} · UDP {}",
+                "Versión {} · UDP {}",
                 env!("CARGO_PKG_VERSION"),
-                info.device,
                 info.sync_port
             );
             row(ui, "Acerca de", &about, None);

@@ -1,4 +1,4 @@
-//! Appearance preferences of this PC, in a small `clave=valor` file next to the database.
+//! Preferences of this PC, in a small `clave=valor` file next to the database.
 //! Anything missing or unreadable falls back to its default.
 
 use std::fs;
@@ -28,6 +28,13 @@ pub struct Settings {
     pub dark: Slot,
     /// Reading size in percent.
     pub zoom: u32,
+    /// Where received files go; `None` is the default folder.
+    pub inbox: Option<PathBuf>,
+    /// Closing the window leaves the app next to the clock.
+    pub close_to_tray: bool,
+    pub notifications: bool,
+    /// The person already knows where the window goes when it is closed.
+    pub tray_explained: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +48,10 @@ impl Default for Settings {
             light: slot.clone(),
             dark: slot,
             zoom: 100,
+            inbox: None,
+            close_to_tray: true,
+            notifications: true,
+            tray_explained: false,
         }
     }
 }
@@ -114,6 +125,13 @@ impl Settings {
                 "paleta_noche" => out.dark.palette = value.into(),
                 "colores_dia" => out.light.own = parse_seed(value),
                 "colores_noche" => out.dark.own = parse_seed(value),
+                "carpeta" => {
+                    let path = PathBuf::from(value);
+                    out.inbox = path.is_absolute().then_some(path);
+                }
+                "bandeja" => out.close_to_tray = value != "no",
+                "avisos" => out.notifications = value != "no",
+                "bandeja_explicada" => out.tray_explained = value == "si",
                 "tamano" => {
                     if let Ok(v) = value.parse::<i64>() {
                         out.set_zoom(v);
@@ -146,6 +164,16 @@ impl Settings {
             "tema={mode}\npaleta_dia={}\npaleta_noche={}\ntamano={}\n",
             self.light.palette, self.dark.palette, self.zoom
         );
+        for (key, on) in [
+            ("bandeja", self.close_to_tray),
+            ("avisos", self.notifications),
+            ("bandeja_explicada", self.tray_explained),
+        ] {
+            out.push_str(&format!("{key}={}\n", if on { "si" } else { "no" }));
+        }
+        if let Some(path) = self.inbox.as_ref().and_then(|p| p.to_str()) {
+            out.push_str(&format!("carpeta={path}\n"));
+        }
         for (key, own) in [
             ("colores_dia", self.light.own),
             ("colores_noche", self.dark.own),
@@ -238,6 +266,9 @@ mod tests {
             accent: [0, 128, 255],
         });
         store.current.set_zoom(135);
+        store.current.inbox = Some(dir.path().join("Recibidos de Ñuñoa = 1"));
+        store.current.close_to_tray = false;
+        store.current.tray_explained = true;
         store.save_if_changed();
         assert!(!store.is_dirty());
         assert_eq!(SettingsStore::load(dir.path()).current, store.current);

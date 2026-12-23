@@ -992,8 +992,8 @@ impl LocalChatEngine {
             for session in core.active_peers.lock().await.values() {
                 session.conn.close(VarInt::from_u32(0), b"renamed");
             }
-            let ip = core.advertised_ip.read().map(|ip| *ip);
-            if let Ok(ip) = ip {
+            let ip = core.advertised_ip.read().ok().map(|ip| *ip);
+            if let Some(ip) = ip {
                 core.apply_network_change(ip).await;
             }
         }

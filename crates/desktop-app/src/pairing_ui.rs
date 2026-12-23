@@ -32,6 +32,7 @@ pub enum PairingUiAction {
     ConnectManual { addr: String, manual_code: String },
     ConfirmSas { session_id: String, accept: bool },
     RevokePeer(DeviceId),
+    Rename(DeviceId),
 }
 
 /// UI state for the pairing window, QR texture cache, manual form, and peer management.
@@ -450,8 +451,13 @@ fn render_peers_section(
                             state.confirm_revoke_peer = None;
                             actions.push(PairingUiAction::RevokePeer(peer.device_id));
                         }
-                    } else if ui.button("Revocar dispositivo").clicked() {
-                        state.confirm_revoke_peer = Some(peer.device_id);
+                    } else {
+                        if ui.button("Revocar dispositivo").clicked() {
+                            state.confirm_revoke_peer = Some(peer.device_id);
+                        }
+                        if ui.button("Cambiar nombre").clicked() {
+                            actions.push(PairingUiAction::Rename(peer.device_id));
+                        }
                     }
                 });
             });

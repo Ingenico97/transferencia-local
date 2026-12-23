@@ -12,6 +12,7 @@ mod win {
 
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
     pub const SW_RESTORE: i32 = 9;
+    pub const SW_SHOW: i32 = 5;
     pub const MB_ICONINFORMATION: u32 = 0x40;
     pub const MB_SETFOREGROUND: u32 = 0x1_0000;
 
@@ -27,6 +28,7 @@ mod win {
     extern "system" {
         pub fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
         pub fn IsIconic(window: *mut c_void) -> i32;
+        pub fn IsWindowVisible(window: *mut c_void) -> i32;
         pub fn ShowWindow(window: *mut c_void, command: i32) -> i32;
         pub fn SetForegroundWindow(window: *mut c_void) -> i32;
         pub fn MessageBoxW(
@@ -87,6 +89,13 @@ pub fn show_already_open(window_title: &str) {
     // SAFETY: every pointer is a NUL-terminated buffer that outlives its call; the window handle
     // is only used if FindWindowW returned one.
     unsafe {
+        // Hidden next to the clock: opening the program again is asking to see it.
+        let window = win::FindWindowW(std::ptr::null(), title.as_ptr());
+        if !window.is_null() && win::IsWindowVisible(window) == 0 {
+            win::ShowWindow(window, win::SW_SHOW);
+            win::SetForegroundWindow(window);
+            return;
+        }
         win::MessageBoxW(
             std::ptr::null_mut(),
             text.as_ptr(),

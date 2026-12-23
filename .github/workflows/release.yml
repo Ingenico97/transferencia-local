@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de versión para publicar (ej. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build desktop release
+        run: cargo build -p desktop-app --release
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist\pkg -Force | Out-Null
+          Copy-Item target\release\desktop-app.exe dist\pkg\TransferenciaLocal.exe
+          @"
+          Transferencia Local (Windows x64)
+          =================================
+          1. Ejecuta TransferenciaLocal.exe (no requiere Python, Node ni VS Code).
+          2. Si Windows SmartScreen muestra un aviso: "Mas informacion" -> "Ejecutar de todas formas".
+             Este ejecutable se compila abiertamente en GitHub Actions y puedes validar su hash en SHA256SUMS.txt.
+          3. Permite el acceso en el Firewall de Windows para tu red Wi-Fi Privada (UDP 41720 / ejecutable).
+          4. Los archivos recibidos llegan a Documentos\Transferencia local.
+          "@ | Set-Content -Path dist\pkg\LEEME.txt -Encoding UTF8
+          Compress-Archive -Path dist\pkg\* -DestinationPath dist\TransferenciaLocal-windows-x64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/TransferenciaLocal-windows-x64.zip
+
+  build-android:
+    name: Android APK (arm64-v8a + x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 36 & NDK r27
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build Android native libraries (16 KB ELF aligned)
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+          find android/app/src/main/jniLibs -type f -name '*.so' ! -name 'libcore_ffi.so' -delete
+
+      - name: Generate Kotlin UniFFI bindings
+        run: |
+          cargo build -p core-ffi --release
+          cargo run -p core-ffi --features bindgen --bin uniffi-bindgen -- \
+            generate --library target/release/libcore_ffi.so \
+            --language kotlin --out-dir android/app/src/main/java
+
+      - name: Build APK & run Android JVM tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug testDebugUnitTest --no-daemon
+
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/TransferenciaLocal-android.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/TransferenciaLocal-android.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum TransferenciaLocal-windows-x64.zip TransferenciaLocal-android.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Transferencia Local ${{ steps.meta.outputs.tag }}"
+          make_latest: "true"
+          body: |
+            ## Descargas directas
+
+            - **Windows 10/11 (x64):** `TransferenciaLocal-windows-x64.zip` — descomprime y abre `TransferenciaLocal.exe` (no requiere Python, Node, VS Code ni Rust).
+            - **Android 10+ (arm64-v8a y x86_64):** `TransferenciaLocal-android.apk` — descarga e instala directo en tu celular o tablet sin USB.
+            - **Verificación de integridad:** `SHA256SUMS.txt`.
+
+            ## Notas de instalación y privacidad
+
+            - En Windows, **SmartScreen** puede mostrar un aviso porque el binario no tiene certificado comercial pago (*Más información → Ejecutar de todas formas*). Ambos binarios se compilan abiertamente en GitHub Actions.
+            - Cada instalación genera su propia base `redb` y certificados autofirmados independientes; nadie en el mismo Wi-Fi puede ver tus mensajes ni archivos salvo que actives el emparejamiento (60 s) y confirmes el código de 6 dígitos en ambas pantallas.
+          files: |
+            release-assets/TransferenciaLocal-windows-x64.zip
+            release-assets/TransferenciaLocal-android.apk
+            release-assets/SHA256SUMS.txt

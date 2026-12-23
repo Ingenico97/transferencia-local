@@ -1,0 +1,17 @@
+# Rust
+target/
+
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/app/src/main/java/uniffi/
+android/local.properties
+*.jks
+*.keystore
+
+# Datos locales y temporales
+*.redb*
+*.part

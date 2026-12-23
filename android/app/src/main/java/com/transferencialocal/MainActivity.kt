@@ -1,0 +1,197 @@
+package com.transferencialocal
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.transferencialocal.ui.ChatScreen
+import com.transferencialocal.ui.PairingScreen
+
+private enum class ActiveScreen {
+    CHAT,
+    PAIRING
+}
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: ChatViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            MaterialTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    val uiState by viewModel.uiState.collectAsState()
+                    var currentScreen by rememberSaveable { mutableStateOf(ActiveScreen.CHAT) }
+
+                    // Keep the screen awake ONLY while at least one file transfer is active.
+                    LaunchedEffect(uiState.keepScreenOn) {
+                        if (uiState.keepScreenOn) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+
+                    // Global mutual 6-digit SAS dialog so confirmation is never missed on either screen.
+                    val pendingSas = uiState.pendingSasConfirmation
+                    if (pendingSas != null) {
+                        AlertDialog(
+                            onDismissRequest = { viewModel.confirmPairing(pendingSas.sessionId, false) },
+                            title = { Text("Confirmar código de verificación") },
+                            text = {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Dispositivo: ${pendingSas.peerName}",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Confirma que ambos dispositivos muestran exactamente el mismo código:",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = pendingSas.sasCode,
+                                        style = MaterialTheme.typography.headlineLarge,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(onClick = { viewModel.confirmPairing(pendingSas.sessionId, true) }) {
+                                    Text("Coincide, emparejar")
+                                }
+                            },
+                            dismissButton = {
+                                OutlinedButton(onClick = { viewModel.confirmPairing(pendingSas.sessionId, false) }) {
+                                    Text("Rechazar")
+                                }
+                            }
+                        )
+                    }
+
+                    when (currentScreen) {
+                        ActiveScreen.CHAT -> {
+                            ChatScreen(
+                                uiState = uiState,
+                                onSendText = viewModel::sendText,
+                                onSendAttachment = viewModel::sendAttachment,
+                                onLoadOlderMessages = viewModel::loadOlderMessages,
+                                onOpenFile = ::openReceivedFile,
+                                onRetryDownload = viewModel::retryBlobDownload,
+                                onOpenUrl = ::openValidatedUrl,
+                                onNavigateToPairing = { currentScreen = ActiveScreen.PAIRING },
+                                onDismissWarning = viewModel::dismissWarning,
+                                onDismissError = viewModel::dismissError
+                            )
+                        }
+
+                        ActiveScreen.PAIRING -> {
+                            BackHandler {
+                                currentScreen = ActiveScreen.CHAT
+                            }
+                            PairingScreen(
+                                uiState = uiState,
+                                onBack = { currentScreen = ActiveScreen.CHAT },
+                                onStartPairing = viewModel::startPairing,
+                                onCancelPairing = viewModel::cancelPairing,
+                                onPairWithQr = viewModel::pairWithQr,
+                                onPairWithManual = viewModel::pairWithManual,
+                                onRefreshPairingHosts = viewModel::refreshPairingHosts,
+                                onRevokePeer = viewModel::revokePeer,
+                                onDismissError = viewModel::dismissError,
+                                onClearPairingStatus = viewModel::clearPairingStatus
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openValidatedUrl(rawUrl: String) {
+        val validUrl = UrlValidation.validateHttpUrl(rawUrl)
+        if (validUrl == null) {
+            Toast.makeText(this, "Enlace bloqueado por esquema no permitido.", Toast.LENGTH_SHORT)
+                .show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "No hay un navegador instalado para abrir este enlace.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir el enlace.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openReceivedFile(localLocator: String, mimeType: String?) {
+        val uri = runCatching { Uri.parse(localLocator) }.getOrNull()
+        if (uri == null || uri.scheme != "content") {
+            Toast.makeText(this, "Ubicación de archivo no válida.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val safeMime = MediaStoreHelpers.normalizeMediaStoreMime(mimeType)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, safeMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "No hay una aplicación instalada para abrir este tipo de archivo.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(
+                this,
+                "No se tiene permiso para abrir el archivo; puede haberse movido o borrado.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir el archivo.", Toast.LENGTH_SHORT).show()
+        }
+    }
+}

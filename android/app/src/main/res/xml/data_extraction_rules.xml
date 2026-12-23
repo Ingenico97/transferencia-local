@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Never back up Ed25519 private keys, redb database, or staging partials -->
+        <exclude domain="file" path="." />
+        <exclude domain="file" path="local_chat.redb" />
+        <exclude domain="file" path="local_chat.redb.lock" />
+        <exclude domain="file" path="staging" />
+        <exclude domain="file" path="logs" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="database" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <!-- Re-pairing generates a fresh identity; restoring an old redb risks sequence reuse -->
+        <exclude domain="file" path="." />
+        <exclude domain="file" path="local_chat.redb" />
+        <exclude domain="file" path="local_chat.redb.lock" />
+        <exclude domain="file" path="staging" />
+        <exclude domain="file" path="logs" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="database" path="." />
+    </device-transfer>
+</data-extraction-rules>

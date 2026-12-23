@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude redb database (contains Ed25519 private key) and staging partials -->
+    <exclude domain="file" path="." />
+    <exclude domain="file" path="local_chat.redb" />
+    <exclude domain="file" path="local_chat.redb.lock" />
+    <exclude domain="file" path="staging" />
+    <exclude domain="file" path="logs" />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="database" path="." />
+</full-backup-content>

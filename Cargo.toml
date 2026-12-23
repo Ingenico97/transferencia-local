@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-storage",
+    "crates/core-sync",
+    "crates/core-ffi",
+    "crates/desktop-app",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+core-storage = { path = "crates/core-storage" }
+core-sync = { path = "crates/core-sync" }
+
+# Almacenamiento e integridad
+redb = "2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v7"] }
+blake3 = "1"
+mime_guess = "2"
+dunce = "1"
+
+# Red, URLs y criptografía
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+mdns-sd = "0.11"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+data-encoding = "2"
+hex = "0.4"
+url = "2"
+
+# Soporte
+libc = "0.2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# FFI Android
+uniffi = "0.28"
+
+# Escritorio
+eframe = "0.31"
+egui = "0.31"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = "0.14"
+open = "5"
+dirs = "6"
+rfd = "0.15"
+
+# Testing
+tempfile = "3"

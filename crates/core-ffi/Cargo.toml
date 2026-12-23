@@ -1,0 +1,32 @@
+[package]
+name = "core-ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "core_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+core-storage.workspace = true
+core-sync.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+hex.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+tempfile.workspace = true

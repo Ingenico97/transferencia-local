@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -127,6 +127,26 @@ pub struct TransferManager {
     active_transfers: Arc<AtomicU32>,
     blob_locks: BlobLockMap,
     peer_marks: PeerMarks,
+    /// Attachments the user cancelled here: neither served nor downloaded until retried.
+    cancelled: Arc<RwLock<HashSet<[u8; 32]>>>,
+}
+
+/// Tells the UI that an upload ended, however it ends.
+struct UploadGuard {
+    blake3: [u8; 32],
+    device_id: DeviceId,
+    completed: bool,
+    events_tx: broadcast::Sender<EngineEvent>,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        let _ = self.events_tx.send(EngineEvent::UploadEnded {
+            blake3: self.blake3,
+            device_id: self.device_id,
+            completed: self.completed,
+        });
+    }
 }
 
 impl TransferManager {
@@ -152,7 +172,9 @@ impl TransferManager {
         events_tx: broadcast::Sender<EngineEvent>,
         config: TransferConfig,
     ) -> Self {
+        let cancelled = storage.chat_meta().map(|m| m.cancelled).unwrap_or_default();
         Self {
+            cancelled: Arc::new(RwLock::new(cancelled.into_iter().collect())),
             storage,
             blob_sink,
             staging_dir,
@@ -168,6 +190,24 @@ impl TransferManager {
 
     pub fn active_transfer_count(&self) -> u32 {
         self.active_transfers.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self, blake3: &[u8; 32]) -> bool {
+        self.cancelled.read().is_ok_and(|g| g.contains(blake3))
+    }
+
+    /// Stop (or allow again) every transfer of `blake3`. Running ones notice within one chunk.
+    /// Returns `true` if it changed.
+    pub fn set_cancelled(&self, blake3: [u8; 32], cancelled: bool) -> Result<bool, SyncError> {
+        let changed = self.storage.set_blob_cancelled(blake3, cancelled)?;
+        if let Ok(mut guard) = self.cancelled.write() {
+            if cancelled {
+                guard.insert(blake3);
+            } else {
+                guard.remove(&blake3);
+            }
+        }
+        Ok(changed)
     }
 
     /// Returns `true` if asking `peer_id` for `blake3` again in this session is pointless.
@@ -409,6 +449,12 @@ impl TransferManager {
             return;
         }
 
+        if self.is_cancelled(&req.blake3) {
+            let _ = write_frame(&mut send, &BlobResponse::Unavailable).await;
+            let _ = send.finish();
+            return;
+        }
+
         // Lookup blob metadata and open reader + validate offset and O(1) trailing 64 KiB hash.
         let storage = Arc::clone(&self.storage);
         let blob_sink = Arc::clone(&self.blob_sink);
@@ -551,13 +597,31 @@ impl TransferManager {
             return;
         }
 
+        let mut upload = UploadGuard {
+            blake3: req.blake3,
+            device_id: requester,
+            completed: false,
+            events_tx: self.events_tx.clone(),
+        };
         let mut offset = start_offset;
         let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+        let mut last_progress: Option<(Instant, u64)> = None;
 
         while offset < total_size {
-            if *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() || self.is_cancelled(&req.blake3) {
                 let _ = send.reset(quinn::VarInt::from_u32(0));
                 return;
+            }
+            if last_progress.is_none_or(|(at, bytes)| {
+                at.elapsed() >= PROGRESS_MIN_INTERVAL && offset > bytes
+            }) {
+                last_progress = Some((Instant::now(), offset));
+                let _ = self.events_tx.send(EngineEvent::UploadProgress {
+                    blake3: req.blake3,
+                    device_id: requester,
+                    sent_bytes: offset,
+                    total_bytes: total_size,
+                });
             }
 
             let to_read = ((total_size - offset) as usize).min(CHUNK_SIZE_BYTES);
@@ -614,6 +678,27 @@ impl TransferManager {
         }
 
         let _ = send.finish();
+        // `Ok(None)`: the peer acknowledged every byte.
+        let acknowledged = tokio::select! {
+            _ = shutdown_rx.changed() => false,
+            res = tokio::time::timeout(self.config.stall_timeout, send.stopped()) => {
+                matches!(res, Ok(Ok(None)))
+            }
+        };
+        upload.completed = acknowledged;
+        if acknowledged {
+            self.record_receipt(req.blake3, requester).await;
+        }
+    }
+
+    /// Remember that `peer_id` holds a complete copy of `blake3`.
+    pub async fn record_receipt(&self, blake3: [u8; 32], peer_id: DeviceId) {
+        let storage = Arc::clone(&self.storage);
+        let new =
+            tokio::task::spawn_blocking(move || storage.record_blob_receipt(blake3, peer_id)).await;
+        if matches!(new, Ok(Ok(true))) {
+            let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+        }
     }
 
     /// Download an attachment blob from a connected peer with O(1) `.part` resume,
@@ -1056,6 +1141,13 @@ impl TransferManager {
         }
 
         while received < total_size {
+            if self.is_cancelled(&blake3) {
+                let _ = recv.stop(quinn::VarInt::from_u32(0));
+                Self::sync_and_drop_file(file).await;
+                self.persist_partial(blake3, total_size, staging_file_name, received)
+                    .await;
+                return Err(SyncError::Network("download cancelled by the user".into()));
+            }
             let max_chunk = ((total_size - received) as usize).min(CHUNK_SIZE_BYTES);
             let read_res = tokio::select! {
                 biased;

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +102,34 @@ pub struct MessageRecord {
     pub origin_seq: u64,
     pub created_at_ms: u64,
     pub body: MessageBody,
+}
+
+/// Texto que ocupa el lugar de un mensaje borrado. La sincronización exige secuencias sin huecos,
+/// así que el registro sigue existiendo, pero sin contenido. Las versiones que no lo conocen
+/// (v0.2.0 y anteriores) muestran «Mensaje borrado»; los separadores invisibles evitan que se
+/// confunda con alguien que escribe esas mismas palabras.
+pub const DELETED_MARK: &str = "Mensaje borrado\u{2063}\u{2060}\u{2063}\u{2060}\u{2063}";
+
+impl MessageRecord {
+    /// El contenido de este mensaje se borró aquí o en el equipo que lo entregó.
+    pub fn is_deleted(&self) -> bool {
+        matches!(&self.body, MessageBody::Text { content } if content == DELETED_MARK)
+    }
+}
+
+/// Datos locales del chat que no viajan como mensajes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatMeta {
+    /// Última secuencia propia que cada equipo confirmó tener.
+    pub acks: BTreeMap<DeviceId, u64>,
+    /// Equipos que ya tienen completo cada archivo.
+    pub receipts: BTreeMap<[u8; 32], BTreeSet<DeviceId>>,
+    /// Archivos cuyo envío o descarga se canceló en este equipo.
+    pub cancelled: BTreeSet<[u8; 32]>,
+    /// Nombres elegidos en este equipo, también para equipos que ya no están emparejados.
+    pub nicknames: BTreeMap<DeviceId, String>,
+    /// Desde cuándo se registran entregas; de lo anterior no se sabe.
+    pub tracking_since_ms: u64,
 }
 
 /// Contenido de un mensaje (texto plano o metadato de adjunto).

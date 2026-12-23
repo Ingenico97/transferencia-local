@@ -1269,3 +1269,168 @@ fn disk_reserve_is_enforced() {
     core_storage::check_free_space_with_reserve(dir.path(), 0, 0).unwrap();
     assert!(core_storage::same_volume(dir.path(), &dir.path().join("no-existe")));
 }
+
+fn remote_text(seed: u8, seq: u64, ts_ms: u64, text: &str) -> MessageRecord {
+    MessageRecord {
+        msg_id: make_uuid_v7_bytes(ts_ms, seq as u8),
+        origin_device: make_device_id(seed),
+        origin_seq: seq,
+        created_at_ms: ts_ms,
+        body: MessageBody::Text {
+            content: text.into(),
+        },
+    }
+}
+
+fn local_attachment(storage: &Storage, name: &str, blake3: [u8; 32]) -> MessageRecord {
+    storage
+        .insert_local_message(MessageBody::Attachment(AttachmentMeta {
+            original_name: name.into(),
+            sanitized_name: String::new(),
+            size_bytes: 10,
+            mime_type: String::new(),
+            blake3,
+            caption: None,
+        }))
+        .unwrap()
+}
+
+#[test]
+fn deleted_message_leaves_no_content_and_no_gap() {
+    let (dir, storage) = open_temp_storage();
+    let mut ids = Vec::new();
+    for text in ["uno", "secreto-irrepetible", "tres"] {
+        let body = MessageBody::Text {
+            content: text.into(),
+        };
+        ids.push(storage.insert_local_message(body).unwrap().msg_id);
+    }
+    let (old, blob) = storage.delete_message(&ids[1]).unwrap().unwrap();
+    assert!(matches!(old.body, MessageBody::Text { content } if content == "secreto-irrepetible"));
+    assert!(blob.is_none());
+    assert!(storage.delete_message(&ids[1]).unwrap().is_none(), "ya borrado");
+
+    let visible = storage.list_messages(None, 10).unwrap();
+    assert_eq!(
+        visible.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        [ids[0], ids[2]]
+    );
+    // El límite cuenta solo los visibles, y un borrado sirve igual de cursor.
+    assert_eq!(storage.list_messages(None, 2).unwrap().len(), 2);
+    assert_eq!(storage.list_messages(Some(ids[1]), 5).unwrap().len(), 1);
+
+    // Un equipo nuevo recibe la secuencia completa, sin el contenido.
+    let (_dir2, fresh) = open_temp_storage();
+    let (batch, _) = storage.delta_after(&BTreeMap::new(), 1_000_000, 64).unwrap();
+    assert_eq!(batch.len(), 3);
+    assert!(batch[1].is_deleted());
+    for record in &batch {
+        assert_eq!(
+            fresh.insert_remote_message(record).unwrap(),
+            InsertOutcome::Inserted
+        );
+    }
+    assert_eq!(fresh.list_messages(None, 10).unwrap().len(), 2);
+    drop(storage);
+    Storage::open(&dir.path().join("local_chat.redb")).unwrap();
+}
+
+#[test]
+fn deletions_stay_local_when_both_copies_meet() {
+    let (_dir, storage) = open_temp_storage();
+    let original = remote_text(7, 1, 1_700_000_000_000, "hola");
+    let mark = MessageRecord {
+        body: MessageBody::Text {
+            content: core_storage::DELETED_MARK.into(),
+        },
+        ..original.clone()
+    };
+    storage.insert_remote_message(&original).unwrap();
+    assert_eq!(
+        storage.insert_remote_message(&mark).unwrap(),
+        InsertOutcome::Duplicate
+    );
+    assert_eq!(storage.list_messages(None, 10).unwrap(), vec![original.clone()]);
+
+    storage.delete_message(&original.msg_id).unwrap().unwrap();
+    assert_eq!(
+        storage.insert_remote_message(&original).unwrap(),
+        InsertOutcome::Duplicate
+    );
+    assert!(storage.list_messages(None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn file_is_forgotten_only_with_its_last_message() {
+    let (_dir, storage) = open_temp_storage();
+    let hash = [9u8; 32];
+    storage
+        .upsert_blob(&LocalBlobEntry {
+            blake3: hash,
+            size_bytes: 10,
+            local_locator: "C:/x/foto.png".into(),
+            state: BlobState::Available,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+    let first = local_attachment(&storage, "foto.png", hash);
+    let second = local_attachment(&storage, "foto.png", hash);
+    assert!(storage.record_blob_receipt(hash, make_device_id(3)).unwrap());
+    assert!(!storage.record_blob_receipt(hash, make_device_id(3)).unwrap());
+
+    let (_, blob) = storage.delete_message(&first.msg_id).unwrap().unwrap();
+    assert!(blob.is_none());
+    assert!(storage.get_blob(&hash).unwrap().is_some());
+
+    let (_, blob) = storage.delete_message(&second.msg_id).unwrap().unwrap();
+    assert_eq!(blob.unwrap().local_locator, "C:/x/foto.png");
+    assert!(storage.get_blob(&hash).unwrap().is_none());
+    assert!(storage.chat_meta().unwrap().receipts.is_empty());
+}
+
+#[test]
+fn nicknames_acks_and_cancellations_persist() {
+    let (dir, storage) = open_temp_storage();
+    let (a, b) = (make_device_id(1), make_device_id(2));
+    storage.set_nickname(a, "  Celular de Ñuño ").unwrap();
+    storage.set_nickname(b, "x").unwrap();
+    storage.set_nickname(b, " ").unwrap();
+    assert!(storage.record_peer_ack(a, 5).unwrap());
+    assert!(!storage.record_peer_ack(a, 4).unwrap(), "nunca retrocede");
+    assert!(storage.set_blob_cancelled([1; 32], true).unwrap());
+    assert!(!storage.set_blob_cancelled([1; 32], true).unwrap());
+    let since = storage.chat_meta().unwrap().tracking_since_ms;
+    drop(storage);
+
+    let storage = Storage::open(&dir.path().join("local_chat.redb")).unwrap();
+    let meta = storage.chat_meta().unwrap();
+    assert_eq!(meta.nicknames, BTreeMap::from([(a, "Celular de Ñuño".to_string())]));
+    assert_eq!(meta.acks, BTreeMap::from([(a, 5)]));
+    assert_eq!(meta.cancelled.len(), 1);
+    assert_eq!(meta.tracking_since_ms, since);
+    assert!(storage.set_blob_cancelled([1; 32], false).unwrap());
+}
+
+#[test]
+fn unpaired_device_keeps_a_readable_name() {
+    let (_dir, storage) = open_temp_storage();
+    let peer = make_peer(4, "Galaxy S23");
+    storage.upsert_trusted_peer(&peer).unwrap();
+    storage.revoke_peer(peer.device_id).unwrap();
+    let names = storage.chat_meta().unwrap().nicknames;
+    assert_eq!(names.get(&peer.device_id).unwrap(), "Galaxy S23");
+}
+
+#[test]
+fn accents_and_other_alphabets_survive_in_file_names() {
+    for name in [
+        "protocolo_químico_2ª_versión.pdf",
+        "Año nuevo — ñandú & cía. (1).docx",
+        "Übergröße.png",
+        "写真 📷.jpg",
+        "i\u{301}ndice.txt",
+    ] {
+        assert_eq!(sanitize_filename(name, &[0; 32]), name);
+    }
+    assert_eq!(sanitize_filename("¿qué: tal?*.txt", &[0; 32]), "¿qué tal.txt");
+}

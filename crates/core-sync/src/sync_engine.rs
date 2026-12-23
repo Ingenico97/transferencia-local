@@ -7,12 +7,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use core_storage::{
-    cleanup_stale_part_files, now_unix_ms, sanitize_display_name, sanitize_filename,
+    cleanup_stale_part_files, now_unix_ms, part_file_name, sanitize_display_name, sanitize_filename,
     sanitize_mime_type, truncate_utf8, AttachmentMeta, BlobState, DeviceId, InsertOutcome,
     LocalBlobEntry, MessageBody, MessageRecord, Storage, StorageError, TrustedPeer,
     DEFAULT_SYNC_PORT, MAX_CAPTION_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_DELTA_BATCH_COUNT,
     MAX_FILE_SIZE_BYTES, MAX_ORIGINAL_NAME_BYTES, MAX_TEXT_MESSAGE_BYTES,
-    MAX_VERSION_VECTOR_ENTRIES, PAIRING_CONFIRM_TIMEOUT_SECS, PAIRING_TTL_SECS,
+    ChatMeta, MAX_VERSION_VECTOR_ENTRIES, PAIRING_CONFIRM_TIMEOUT_SECS, PAIRING_TTL_SECS,
     STAGING_PART_TTL_SECS,
 };
 use quinn::{Connection, Endpoint, VarInt};
@@ -50,6 +50,8 @@ const FALLBACK_DIAL_TICKS: u32 = 2;
 const NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Network failures in a row before telling the user (short hiccups stay silent).
 const NETWORK_FAILURES_BEFORE_NOTICE: u32 = 3;
+/// Messages that arrive together are confirmed together.
+const ACK_DELAY: Duration = Duration::from_millis(250);
 const NOT_YET_RECHECK: Duration = Duration::from_secs(60);
 
 fn network_retry_delay(failures: u32) -> Duration {
@@ -165,7 +167,10 @@ pub struct LocalInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub device_id: DeviceId,
+    /// Nickname chosen on this device, else the name the peer announces.
     pub display_name: String,
+    /// Name the peer announces for itself.
+    pub device_name: String,
     pub cert_sha256: [u8; 32],
     pub online: bool,
     pub last_addr: Option<String>,
@@ -216,6 +221,23 @@ pub enum EngineEvent {
     ActiveTransferCountChanged {
         count: u32,
     },
+    /// A message was deleted on this device.
+    MessageRemoved {
+        msg_id: [u8; 16],
+    },
+    /// Something in [`ChatMeta`] changed: deliveries, cancellations or nicknames.
+    ChatMetaChanged,
+    UploadProgress {
+        blake3: [u8; 32],
+        device_id: DeviceId,
+        sent_bytes: u64,
+        total_bytes: u64,
+    },
+    UploadEnded {
+        blake3: [u8; 32],
+        device_id: DeviceId,
+        completed: bool,
+    },
     Warning {
         message: String,
     },
@@ -232,6 +254,8 @@ struct ActivePeerSession {
     is_canonical: bool,
     /// Peer negotiated `localchat/2` and understands `BlobAvailable`.
     is_v2: bool,
+    /// Wakes the task that confirms to this peer what we have received.
+    ack: Arc<Notify>,
 }
 
 /// The single task responsible for fetching one attachment.
@@ -281,7 +305,7 @@ struct EngineCore {
     transfer: Arc<TransferManager>,
     trust_store: Arc<TrustStore>,
     device_id: DeviceId,
-    display_name: String,
+    display_name: RwLock<String>,
     cert_der: Vec<u8>,
     key_pkcs8_der: Zeroizing<Vec<u8>>,
     cert_sha256: [u8; 32],
@@ -360,7 +384,7 @@ impl LocalChatEngine {
             transfer,
             trust_store,
             device_id: identity.device_id,
-            display_name: identity.display_name,
+            display_name: RwLock::new(identity.display_name),
             cert_der,
             key_pkcs8_der,
             cert_sha256: cert_fp,
@@ -400,7 +424,7 @@ impl LocalChatEngine {
         }
         LocalInfo {
             device_id: self.core.device_id,
-            display_name: self.core.display_name.clone(),
+            display_name: self.core.display_name(),
             sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
             local_ips,
             cert_sha256: self.core.cert_sha256,
@@ -727,6 +751,7 @@ impl LocalChatEngine {
 
         let storage = Arc::clone(&self.core.storage);
         let blob_sink = Arc::clone(&self.core.blob_sink);
+        let transfer = Arc::clone(&self.core.transfer);
 
         let (record, blob_entry) = tokio::task::spawn_blocking(
             move || -> Result<(MessageRecord, LocalBlobEntry), SyncError> {
@@ -760,6 +785,7 @@ impl LocalChatEngine {
                     updated_at_ms: now_unix_ms(),
                 };
                 storage.upsert_blob(&blob_entry)?;
+                transfer.set_cancelled(blake3, false)?;
 
                 let meta = AttachmentMeta {
                     original_name: final_orig,
@@ -822,12 +848,17 @@ impl LocalChatEngine {
 
         tokio::task::spawn_blocking(move || {
             let peers = storage.trusted_peers()?;
+            let nicknames = storage.chat_meta()?.nicknames;
             Ok(peers
                 .into_iter()
                 .map(|p| PeerInfo {
                     online: online_ids.contains(&p.device_id),
                     device_id: p.device_id,
-                    display_name: p.display_name,
+                    display_name: nicknames
+                        .get(&p.device_id)
+                        .unwrap_or(&p.display_name)
+                        .clone(),
+                    device_name: p.display_name,
                     cert_sha256: p.cert_sha256,
                     last_addr: p.last_addr,
                     paired_at_ms: p.paired_at_ms,
@@ -836,6 +867,137 @@ impl LocalChatEngine {
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+    }
+
+    /// Deliveries, cancellations and nicknames known by this device.
+    pub async fn chat_meta(&self) -> Result<ChatMeta, SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || storage.chat_meta())
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+            .map_err(SyncError::from)
+    }
+
+    /// Delete a message on this device only. Whoever syncs from here later gets an empty mark in
+    /// its place. Returns where its attachment is, if no other message uses it, so that the caller
+    /// can also remove the file.
+    pub async fn delete_message(&self, msg_id: [u8; 16]) -> Result<Option<String>, SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        let (deleted, unused) = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+            let deleted = storage.delete_message(&msg_id)?;
+            let unused = match deleted.as_ref().map(|(record, _)| &record.body) {
+                Some(MessageBody::Attachment(meta)) => storage
+                    .find_attachment_by_blake3(&meta.blake3)?
+                    .is_none()
+                    .then_some(meta.blake3),
+                _ => None,
+            };
+            Ok((deleted, unused))
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+
+        let Some((_, entry)) = deleted else {
+            return Ok(None);
+        };
+        if let Some(blake3) = unused {
+            self.stop_transfers(blake3).await?;
+            let part = self.core.config.staging_dir.join(part_file_name(&blake3));
+            let _ = tokio::task::spawn_blocking(move || fs::remove_file(part)).await;
+        }
+        let _ = self.core.events_tx.send(EngineEvent::MessageRemoved { msg_id });
+        Ok(entry
+            .filter(|e| e.state == BlobState::Available && !e.local_locator.is_empty())
+            .map(|e| e.local_locator))
+    }
+
+    /// Stop sending and receiving an attachment until [`Self::retry_blob_download`].
+    pub async fn cancel_transfer(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
+        self.stop_transfers(blake3).await?;
+        let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
+        Ok(())
+    }
+
+    async fn stop_transfers(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
+        self.core.set_cancelled(blake3, true).await?;
+        self.core.pending_attachments.lock().await.remove(&blake3);
+        // A task without its slot ends by itself.
+        if let Some(slot) = self.core.downloads.lock().await.remove(&blake3) {
+            slot.notify.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Look for disconnected peers right now and send again whatever the others did not confirm.
+    pub async fn retry_delivery(&self) -> Result<(), SyncError> {
+        let core = &self.core;
+        core.dial_states.lock().await.clear();
+        let running = {
+            let guard = core.runtime.lock().await;
+            guard
+                .as_ref()
+                .map(|s| (s.endpoint.clone(), s.shutdown_tx.subscribe()))
+        };
+        let Some((endpoint, shutdown_rx)) = running else {
+            return Err(SyncError::NotRunning);
+        };
+        core.connect_known_offline_peers(&endpoint, &shutdown_rx).await;
+
+        let acks = self.chat_meta().await?.acks;
+        let own: Vec<(DeviceId, u64)> = core.read_capped_version_vector().await?;
+        let sessions: Vec<(DeviceId, mpsc::Sender<ControlMessage>)> = core
+            .active_peers
+            .lock()
+            .await
+            .iter()
+            .map(|(id, s)| (*id, s.control_tx.clone()))
+            .collect();
+        for (peer, tx) in sessions {
+            let mut vector: BTreeMap<DeviceId, u64> = own.iter().copied().collect();
+            vector.insert(core.device_id, acks.get(&peer).copied().unwrap_or(0));
+            core.enqueue_delta_batches(&tx, &vector).await?;
+        }
+        Ok(())
+    }
+
+    /// Name shown on this device for `device_id`; empty goes back to the announced one.
+    pub async fn set_nickname(&self, device_id: DeviceId, name: String) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || storage.set_nickname(device_id, &name))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
+        Ok(())
+    }
+
+    /// Change the name this device announces to the others.
+    pub async fn set_display_name(&self, name: String) -> Result<String, SyncError> {
+        if name.trim().is_empty() {
+            return Err(SyncError::InvalidInput("Escribe un nombre.".into()));
+        }
+        let core = &self.core;
+        let storage = Arc::clone(&core.storage);
+        let saved = tokio::task::spawn_blocking(move || storage.set_display_name(&name))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        if let Ok(mut current) = core.display_name.write() {
+            *current = saved.clone();
+        }
+
+        // Names travel when connecting: reconnect now unless that would interrupt something.
+        let pairing = core.runtime.lock().await.as_ref().is_some_and(|s| {
+            s.pairing_host.is_some() || s.pairing_client.is_some()
+        });
+        if !pairing && core.transfer.active_transfer_count() == 0 {
+            for session in core.active_peers.lock().await.values() {
+                session.conn.close(VarInt::from_u32(0), b"renamed");
+            }
+            let ip = core.advertised_ip.read().map(|ip| *ip);
+            if let Ok(ip) = ip {
+                core.apply_network_change(ip).await;
+            }
+        }
+        Ok(saved)
     }
 
     /// Lookup a local blob entry by its `BLAKE3` digest.
@@ -875,7 +1037,7 @@ impl LocalChatEngine {
             bind_ip,
             advertise_ip,
             local_device_id: self.core.device_id,
-            local_display_name: self.core.display_name.clone(),
+            local_display_name: self.core.display_name(),
             local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
             local_cert_der: self.core.cert_der.clone(),
             local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
@@ -945,7 +1107,7 @@ impl LocalChatEngine {
         let handle = spawn_pairing_client(
             PairingClientParams {
                 local_device_id: self.core.device_id,
-                local_display_name: self.core.display_name.clone(),
+                local_display_name: self.core.display_name(),
                 local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
                 local_cert_der: self.core.cert_der.clone(),
                 local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
@@ -992,7 +1154,7 @@ impl LocalChatEngine {
         let handle = spawn_pairing_client(
             PairingClientParams {
                 local_device_id: self.core.device_id,
-                local_display_name: self.core.display_name.clone(),
+                local_display_name: self.core.display_name(),
                 local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
                 local_cert_der: self.core.cert_der.clone(),
                 local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
@@ -1089,10 +1251,14 @@ impl LocalChatEngine {
     /// connected peers to download or resume the attachment.
     pub async fn retry_blob_download(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
         self.core.transfer.clear_negative_cache_for(&blake3);
+        if self.core.set_cancelled(blake3, false).await? {
+            let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
+        }
 
         let storage = Arc::clone(&self.core.storage);
         let sink = Arc::clone(&self.core.blob_sink);
-        let meta = tokio::task::spawn_blocking(move || -> Result<AttachmentMeta, SyncError> {
+        let (meta, have_it) = tokio::task::spawn_blocking(move || -> Result<_, SyncError> {
+            let mut have_it = false;
             let meta = storage
                 .find_attachment_by_blake3(&blake3)?
                 .ok_or_else(|| SyncError::NotFound("attachment metadata not found".into()))?;
@@ -1105,14 +1271,21 @@ impl LocalChatEngine {
                     }
                     BlobState::Partial { .. } => false,
                 };
+                have_it = existing.state == BlobState::Available && !stale;
                 if stale {
                     let _ = storage.delete_blob(&blake3)?;
                 }
             }
-            Ok(meta)
+            Ok((meta, have_it))
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+
+        if have_it {
+            // It is the others who are missing it: this makes them ask again.
+            self.core.announce_blob_available(blake3).await;
+            return Ok(());
+        }
 
         {
             let mut pending = self.core.pending_attachments.lock().await;
@@ -1157,6 +1330,41 @@ impl LocalChatEngine {
 }
 
 impl EngineCore {
+    fn display_name(&self) -> String {
+        self.display_name
+            .read()
+            .map(|n| n.clone())
+            .unwrap_or_default()
+    }
+
+    async fn set_cancelled(&self, blake3: [u8; 32], cancelled: bool) -> Result<bool, SyncError> {
+        let transfer = Arc::clone(&self.transfer);
+        tokio::task::spawn_blocking(move || transfer.set_cancelled(blake3, cancelled))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+    }
+
+    /// `vector` is what `peer` says it has: note which of our own messages reached it.
+    async fn note_peer_vector(&self, peer: DeviceId, vector: &BTreeMap<DeviceId, u64>) {
+        let Some(&seq) = vector.get(&self.device_id) else {
+            return;
+        };
+        let storage = Arc::clone(&self.storage);
+        let new = tokio::task::spawn_blocking(move || storage.record_peer_ack(peer, seq)).await;
+        if matches!(new, Ok(Ok(true))) {
+            let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+        }
+    }
+
+    /// Confirm to every connected peer what this device has received. The confirmation is a normal
+    /// `DeltaRequest` with our version vector, which every version already understands; a peer with
+    /// nothing newer simply does not answer.
+    async fn confirm_received(&self) {
+        for session in self.active_peers.lock().await.values() {
+            session.ack.notify_one();
+        }
+    }
+
     async fn seed_pending_attachments(&self) -> Result<(), SyncError> {
         let storage = Arc::clone(&self.storage);
         let sink = Arc::clone(&self.blob_sink);
@@ -1216,6 +1424,9 @@ impl EngineCore {
 
         let mut guard = self.pending_attachments.lock().await;
         for meta in pending_list {
+            if self.transfer.is_cancelled(&meta.blake3) {
+                continue;
+            }
             guard.insert(meta.blake3, meta);
         }
         Ok(())
@@ -1483,7 +1694,7 @@ impl EngineCore {
 
         let hello_out = ControlMessage::Hello {
             device_id: self.device_id,
-            display_name: self.display_name.clone(),
+            display_name: self.display_name(),
             version_vector: local_vv,
         };
         if write_frame(&mut ctrl_send, &hello_out).await.is_err() {
@@ -1543,6 +1754,7 @@ impl EngineCore {
         let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAPACITY);
         let delta_in_flight = Arc::new(AtomicBool::new(false));
         let stable_id = conn.stable_id();
+        let ack = Arc::new(Notify::new());
         {
             let mut peers = self.active_peers.lock().await;
             if let Some(existing) = peers.get(&peer_id) {
@@ -1565,6 +1777,7 @@ impl EngineCore {
                     control_tx: control_tx.clone(),
                     is_canonical,
                     is_v2,
+                    ack: Arc::clone(&ack),
                 },
             );
         }
@@ -1629,9 +1842,29 @@ impl EngineCore {
 
         // Enqueue initial bidirectional delta batches from our storage against peer's version_vector.
         let remote_vv: BTreeMap<DeviceId, u64> = remote_vv_vec.into_iter().collect();
+        self.note_peer_vector(peer_id, &remote_vv).await;
         if let Err(e) = self.enqueue_delta_batches(&control_tx, &remote_vv).await {
             warn!("failed to enqueue initial delta batches: {e}");
         }
+
+        let ack_core = Arc::clone(&self);
+        let ack_tx = control_tx.clone();
+        let ack_task = tokio::spawn(async move {
+            loop {
+                ack.notified().await;
+                tokio::time::sleep(ACK_DELAY).await;
+                let Ok(vv) = ack_core.read_capped_version_vector().await else {
+                    continue;
+                };
+                if ack_tx
+                    .send(ControlMessage::DeltaRequest { from_vector: vv })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
         // Spawn inbound blob stream acceptor loop on this connection (every bidi stream after control).
         let blob_conn = conn.clone();
@@ -1715,14 +1948,15 @@ impl EngineCore {
                     break;
                 }
                 ControlMessage::DeltaRequest { from_vector } => {
+                    let from_vector: BTreeMap<DeviceId, u64> = from_vector.into_iter().collect();
+                    self.note_peer_vector(peer_id, &from_vector).await;
                     // Coalesce/gate concurrent DeltaRequest handling per connection so a stalled
                     // peer cannot queue unbounded copies of the history in RAM.
                     if delta_in_flight
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
-                        let req_vv: BTreeMap<DeviceId, u64> = from_vector.into_iter().collect();
-                        let res = self.enqueue_delta_batches(&control_tx, &req_vv).await;
+                        let res = self.enqueue_delta_batches(&control_tx, &from_vector).await;
                         delta_in_flight.store(false, Ordering::SeqCst);
                         if let Err(e) = res {
                             warn!("failed to answer DeltaRequest: {e}");
@@ -1755,6 +1989,10 @@ impl EngineCore {
                         break;
                     }
 
+                    // Not after every part of a long history: the peer would send the rest again.
+                    if !saw_gap && !has_more {
+                        self.confirm_received().await;
+                    }
                     if saw_gap && !has_more {
                         if let Ok(vv) = self.read_capped_version_vector().await {
                             let _ = control_tx.try_send(ControlMessage::DeltaRequest { from_vector: vv });
@@ -1762,11 +2000,16 @@ impl EngineCore {
                     }
                 }
                 ControlMessage::BlobAvailable { blake3 } => {
+                    if self.has_attachment(blake3).await {
+                        self.transfer.record_receipt(blake3, peer_id).await;
+                    }
                     self.handle_blob_available(peer_id, blake3).await;
                 }
                 ControlMessage::NewMessage(rec) => {
                     match self.ingest_remote_record(peer_id, &rec).await {
-                        Ok(IngestAction::Inserted) | Ok(IngestAction::Ignored) => {}
+                        Ok(IngestAction::Inserted) | Ok(IngestAction::Ignored) => {
+                            self.confirm_received().await;
+                        }
                         Ok(IngestAction::GapDetected) => {
                             if let Ok(vv) = self.read_capped_version_vector().await {
                                 let _ = control_tx
@@ -1784,6 +2027,7 @@ impl EngineCore {
         }
 
         writer_task.abort();
+        ack_task.abort();
         blob_accept_task.abort();
 
         // Remove this session only if it is still the registered connection for `peer_id`.
@@ -1810,6 +2054,14 @@ impl EngineCore {
                 online: false,
             });
         }
+    }
+
+    /// Peers announce every file they complete, also those of messages deleted here.
+    async fn has_attachment(&self, blake3: [u8; 32]) -> bool {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.find_attachment_by_blake3(&blake3))
+            .await
+            .is_ok_and(|r| matches!(r, Ok(Some(_))))
     }
 
     async fn read_capped_version_vector(&self) -> Result<Vec<(DeviceId, u64)>, SyncError> {
@@ -1914,10 +2166,12 @@ impl EngineCore {
 
         match db_res {
             Ok((InsertOutcome::Inserted, Some((stored_rec, existing_blob)))) => {
-                let _ = self.events_tx.send(EngineEvent::MessageAdded {
-                    record: stored_rec.clone(),
-                    blob: existing_blob.clone(),
-                });
+                if !stored_rec.is_deleted() {
+                    let _ = self.events_tx.send(EngineEvent::MessageAdded {
+                        record: stored_rec.clone(),
+                        blob: existing_blob.clone(),
+                    });
+                }
 
                 // Transitive relay to other online peers (not back to sender).
                 self.broadcast_new_message(stored_rec.clone(), Some(from_peer))
@@ -1925,6 +2179,12 @@ impl EngineCore {
 
                 // Queue attachment download if not already locally available.
                 if let MessageBody::Attachment(meta) = stored_rec.body {
+                    // Sent again after being cancelled or deleted here: the person wants it.
+                    if self.transfer.is_cancelled(&meta.blake3)
+                        && self.set_cancelled(meta.blake3, false).await.is_ok()
+                    {
+                        let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+                    }
                     let already_available = existing_blob
                         .as_ref()
                         .map(|b| {
@@ -2052,6 +2312,9 @@ impl EngineCore {
 
     /// Start fetching `meta`, or wake the task already responsible for it.
     async fn kick_download(self: &Arc<Self>, meta: AttachmentMeta, manual: bool) {
+        if self.transfer.is_cancelled(&meta.blake3) {
+            return;
+        }
         let shutdown_rx = {
             let guard = self.runtime.lock().await;
             let Some(ref state) = *guard else { return };
@@ -2190,7 +2453,7 @@ impl EngineCore {
         let mut retry: Option<(bool, String)> = None;
 
         for (peer_id, conn) in self.connected_peers().await {
-            if *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() || self.transfer.is_cancelled(&meta.blake3) {
                 return DownloadRound::Stopped;
             }
             if self.transfer.is_peer_unavailable(&meta.blake3, &peer_id) {
@@ -2209,7 +2472,7 @@ impl EngineCore {
                     retry.get_or_insert((true, String::new()));
                 }
                 Err(e) => {
-                    if *shutdown_rx.borrow() {
+                    if *shutdown_rx.borrow() || self.transfer.is_cancelled(&meta.blake3) {
                         return DownloadRound::Stopped;
                     }
                     warn!(
@@ -2249,7 +2512,7 @@ impl EngineCore {
     ) -> Option<MdnsHandle> {
         match MdnsHandle::start(
             self.device_id,
-            self.display_name.clone(),
+            self.display_name(),
             sync_port,
             advertise_ip,
             pair_port,

@@ -1,5 +1,6 @@
 //! Puente UniFFI 0.28 para Android (Jetpack Compose) sobre `core-sync` y `core-storage`.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -7,7 +8,7 @@ use std::thread::JoinHandle as StdJoinHandle;
 
 use core_storage::{
     device_id_from_hex, device_id_to_hex, msg_id_from_uuid_string, msg_id_to_uuid_string,
-    BlobState, DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError,
+    BlobState, ChatMeta, DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError,
     CHUNK_SIZE_BYTES,
 };
 use core_sync::{
@@ -50,7 +51,10 @@ pub struct LocalInfoDto {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PeerDto {
     pub device_id_hex: String,
+    /// Nickname chosen on this device, else `device_name`.
     pub display_name: String,
+    /// Name the peer announces for itself.
+    pub device_name: String,
     pub cert_fp_hex: String,
     pub online: bool,
     pub last_addr: Option<String>,
@@ -98,6 +102,8 @@ pub struct MessageDto {
     /// 32 lowercase hex characters without hyphens.
     pub origin_device_hex: String,
     pub is_local: bool,
+    /// Position among the messages of its device; compared with [`ChatMetaDto::acks`].
+    pub origin_seq: u64,
     pub created_at_ms: u64,
     pub kind: MessageKindDto,
     /// Message text or attachment caption.
@@ -109,6 +115,43 @@ pub struct MessageDto {
     pub blake3_hex: Option<String>,
     pub local_locator: Option<String>,
     pub blob_state: Option<BlobStateDto>,
+}
+
+/// Deliveries, cancellations and nicknames known by this device.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ChatMetaDto {
+    /// Device -> last `origin_seq` of ours it confirmed.
+    pub acks: HashMap<String, u64>,
+    /// File (BLAKE3) -> devices that already hold it.
+    pub receipts: HashMap<String, Vec<String>>,
+    /// Files whose transfer was cancelled on this device.
+    pub cancelled: Vec<String>,
+    /// Device -> name chosen on this device.
+    pub nicknames: HashMap<String, String>,
+    /// Deliveries before this moment were not recorded.
+    pub tracking_since_ms: u64,
+}
+
+fn chat_meta_to_dto(meta: ChatMeta) -> ChatMetaDto {
+    ChatMetaDto {
+        acks: meta
+            .acks
+            .iter()
+            .map(|(id, seq)| (device_id_to_hex(id), *seq))
+            .collect(),
+        receipts: meta
+            .receipts
+            .iter()
+            .map(|(hash, ids)| (hex::encode(hash), ids.iter().map(device_id_to_hex).collect()))
+            .collect(),
+        cancelled: meta.cancelled.iter().map(hex::encode).collect(),
+        nicknames: meta
+            .nicknames
+            .into_iter()
+            .map(|(id, name)| (device_id_to_hex(&id), name))
+            .collect(),
+        tracking_since_ms: meta.tracking_since_ms,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +310,17 @@ pub trait UiEventListener: Send + Sync {
     );
     fn on_active_transfer_count_changed(&self, count: u32);
     fn on_warning(&self, message: String);
+    fn on_message_removed(&self, msg_id: String);
+    /// Read [`LocalChatNode::chat_meta`] again.
+    fn on_chat_meta_changed(&self);
+    fn on_upload_progress(
+        &self,
+        blake3_hex: String,
+        device_id_hex: String,
+        sent_bytes: u64,
+        total_bytes: u64,
+    );
+    fn on_upload_ended(&self, blake3_hex: String, device_id_hex: String, completed: bool);
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +534,7 @@ fn peer_info_to_dto(peer: PeerInfo) -> PeerDto {
     PeerDto {
         device_id_hex: device_id_to_hex(&peer.device_id),
         display_name: peer.display_name,
+        device_name: peer.device_name,
         cert_fp_hex: hex::encode(peer.cert_sha256),
         online: peer.online,
         last_addr: peer.last_addr,
@@ -530,6 +585,7 @@ fn message_to_dto(
             msg_id,
             origin_device_hex,
             is_local,
+            origin_seq: record.origin_seq,
             created_at_ms: record.created_at_ms,
             kind: MessageKindDto::Text,
             text: Some(content.clone()),
@@ -557,6 +613,7 @@ fn message_to_dto(
                 msg_id,
                 origin_device_hex,
                 is_local,
+                origin_seq: record.origin_seq,
                 created_at_ms: record.created_at_ms,
                 kind: MessageKindDto::Attachment,
                 text: meta.caption.clone(),
@@ -638,6 +695,19 @@ enum CallbackAction {
     },
     ActiveTransferCountChanged(u32),
     Warning(String),
+    MessageRemoved(String),
+    ChatMetaChanged,
+    UploadProgress {
+        blake3_hex: String,
+        device_id_hex: String,
+        sent_bytes: u64,
+        total_bytes: u64,
+    },
+    UploadEnded {
+        blake3_hex: String,
+        device_id_hex: String,
+        completed: bool,
+    },
 }
 
 fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
@@ -682,6 +752,19 @@ fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
             listener.on_active_transfer_count_changed(count)
         }
         CallbackAction::Warning(message) => listener.on_warning(message),
+        CallbackAction::MessageRemoved(msg_id) => listener.on_message_removed(msg_id),
+        CallbackAction::ChatMetaChanged => listener.on_chat_meta_changed(),
+        CallbackAction::UploadProgress {
+            blake3_hex,
+            device_id_hex,
+            sent_bytes,
+            total_bytes,
+        } => listener.on_upload_progress(blake3_hex, device_id_hex, sent_bytes, total_bytes),
+        CallbackAction::UploadEnded {
+            blake3_hex,
+            device_id_hex,
+            completed,
+        } => listener.on_upload_ended(blake3_hex, device_id_hex, completed),
     }
 }
 
@@ -844,6 +927,51 @@ impl LocalChatNode {
             .block_on(self.engine.retry_blob_download(hash))
             .map_err(FfiError::from)
     }
+
+    pub fn chat_meta(&self) -> Result<ChatMetaDto, FfiError> {
+        self.runtime
+            .block_on(self.engine.chat_meta())
+            .map(chat_meta_to_dto)
+            .map_err(FfiError::from)
+    }
+
+    /// Deletes a message on this device only. Returns where its file is if nothing else uses it.
+    pub fn delete_message(&self, msg_id: String) -> Result<Option<String>, FfiError> {
+        let id = parse_msg_id_uuid(&msg_id)?;
+        self.runtime
+            .block_on(self.engine.delete_message(id))
+            .map_err(FfiError::from)
+    }
+
+    /// Stops sending and receiving a file until `retry_blob_download`.
+    pub fn cancel_transfer(&self, blake3_hex: String) -> Result<(), FfiError> {
+        let hash = parse_blake3_hex(&blake3_hex)?;
+        self.runtime
+            .block_on(self.engine.cancel_transfer(hash))
+            .map_err(FfiError::from)
+    }
+
+    /// Looks for disconnected peers now and sends again what they did not confirm.
+    pub fn retry_delivery(&self) -> Result<(), FfiError> {
+        self.runtime
+            .block_on(self.engine.retry_delivery())
+            .map_err(FfiError::from)
+    }
+
+    /// Name shown on this device for another one; empty removes it.
+    pub fn set_nickname(&self, device_id_hex: String, name: String) -> Result<(), FfiError> {
+        let id = parse_device_id_hex(&device_id_hex)?;
+        self.runtime
+            .block_on(self.engine.set_nickname(id, name))
+            .map_err(FfiError::from)
+    }
+
+    /// Name this device announces to the others.
+    pub fn set_display_name(&self, name: String) -> Result<String, FfiError> {
+        self.runtime
+            .block_on(self.engine.set_display_name(name))
+            .map_err(FfiError::from)
+    }
 }
 
 impl LocalChatNode {
@@ -971,6 +1099,30 @@ impl LocalChatNode {
                                     EngineEvent::Warning { message } => {
                                         CallbackAction::Warning(message)
                                     }
+                                    EngineEvent::MessageRemoved { msg_id } => {
+                                        CallbackAction::MessageRemoved(msg_id_to_uuid_string(&msg_id))
+                                    }
+                                    EngineEvent::ChatMetaChanged => CallbackAction::ChatMetaChanged,
+                                    EngineEvent::UploadProgress {
+                                        blake3,
+                                        device_id,
+                                        sent_bytes,
+                                        total_bytes,
+                                    } => CallbackAction::UploadProgress {
+                                        blake3_hex: hex::encode(blake3),
+                                        device_id_hex: device_id_to_hex(&device_id),
+                                        sent_bytes,
+                                        total_bytes,
+                                    },
+                                    EngineEvent::UploadEnded {
+                                        blake3,
+                                        device_id,
+                                        completed,
+                                    } => CallbackAction::UploadEnded {
+                                        blake3_hex: hex::encode(blake3),
+                                        device_id_hex: device_id_to_hex(&device_id),
+                                        completed,
+                                    },
                                 };
                                 if cb_tx.send(action).is_err() {
                                     break;
@@ -1151,6 +1303,10 @@ mod tests {
         fn on_warning(&self, message: String) {
             self.warnings.lock().unwrap().push(message);
         }
+        fn on_message_removed(&self, _msg_id: String) {}
+        fn on_chat_meta_changed(&self) {}
+        fn on_upload_progress(&self, _hash: String, _device: String, _sent: u64, _total: u64) {}
+        fn on_upload_ended(&self, _hash: String, _device: String, _completed: bool) {}
     }
 
     #[test]
@@ -1270,6 +1426,7 @@ mod tests {
         let peer_dto = peer_info_to_dto(PeerInfo {
             device_id: remote_id,
             display_name: "Tablet".into(),
+            device_name: "Pixel".into(),
             cert_sha256: [0x55; 32],
             online: true,
             last_addr: Some("192.168.1.20:41720".into()),

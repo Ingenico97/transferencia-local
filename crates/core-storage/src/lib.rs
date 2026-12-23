@@ -21,7 +21,7 @@ pub use sanitizer::{
 pub use types::{
     decode_postcard_exact, device_id_from_hex, device_id_to_hex, encode_postcard,
     msg_id_from_uuid_string, msg_id_to_uuid_string, now_unix_ms, uuidv7_timestamp_ms,
-    AttachmentMeta, BlobState, DeviceId, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody,
+    AttachmentMeta, BlobState, ChatMeta, DeviceId, DELETED_MARK, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody,
     MessageRecord, TrustedPeer, CHUNK_SIZE_BYTES, DB_SCHEMA_VERSION, DEFAULT_SYNC_PORT,
     DISK_RESERVE_BYTES,
     MAX_CAPTION_BYTES, MAX_CERT_DER_BYTES, MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CONCURRENT_BLOB_STREAMS,

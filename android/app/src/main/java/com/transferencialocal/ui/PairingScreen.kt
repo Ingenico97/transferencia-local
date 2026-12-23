@@ -70,6 +70,7 @@ fun PairingScreen(
     onPairWithManual: (addr: String, manualCode: String) -> Unit,
     onRefreshPairingHosts: () -> Unit,
     onRevokePeer: (deviceIdHex: String) -> Unit,
+    onRenamePeer: (String) -> Unit,
     onDismissError: () -> Unit,
     onClearPairingStatus: () -> Unit
 ) {
@@ -458,6 +459,7 @@ fun PairingScreen(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
+                                        SmallLink("Cambiar nombre", { onRenamePeer(peer.deviceIdHex) })
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     OutlinedButton(

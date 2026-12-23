@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -79,6 +81,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -93,7 +96,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -106,8 +111,8 @@ import androidx.compose.ui.unit.sp
 import com.transferencialocal.Appearance
 import com.transferencialocal.ChatSearch
 import com.transferencialocal.ChatUiState
+import com.transferencialocal.Delivery
 import com.transferencialocal.ImageLoader
-import com.transferencialocal.IncomingShare
 import com.transferencialocal.ParsedMessage
 import com.transferencialocal.SearchFilter
 import com.transferencialocal.SearchHit
@@ -135,7 +140,8 @@ private val WIDE = 720.dp
 /** What the chat can ask for. */
 class ChatActions(
     val sendText: (String) -> Unit,
-    val sendAttachment: (Uri, Boolean) -> Unit,
+    /** Files with whether Android lets the app read them again later. */
+    val sendAttachments: (List<Pair<Uri, Boolean>>) -> Unit,
     /** With `true`, everything that is left (a search covers the whole history). */
     val loadOlder: (Boolean) -> Unit,
     val openFile: (locator: String, mimeType: String?) -> Unit,
@@ -145,9 +151,15 @@ class ChatActions(
     val dismissWarning: () -> Unit,
     val dismissError: () -> Unit,
     val setAppearance: (Appearance) -> Unit,
-    val confirmShare: () -> Unit,
-    val discardShare: () -> Unit,
-    val consumeSharedText: () -> Unit
+    val sendClipboard: () -> Unit,
+    val deleteMessage: (msgId: String, alsoFile: Boolean) -> Unit,
+    val cancelTransfer: (blake3Hex: String) -> Unit,
+    /** Try again to get a message of ours, and its file, to the others. */
+    val resend: (blake3Hex: String?) -> Unit,
+    val copyImage: (locator: String, name: String) -> Unit,
+    /** Ask for the name of a device; empty is this one. */
+    val rename: (deviceIdHex: String) -> Unit,
+    val setKeepConnected: (Boolean) -> Unit
 )
 
 @Composable
@@ -179,12 +191,9 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val needle = if (searchOpen) ChatSearch.fold(query.trim()) else ""
 
-    LaunchedEffect(uiState.sharedText) {
-        uiState.sharedText?.let {
-            draft = if (draft.isBlank()) it else draft.trimEnd() + "\n" + it
-            actions.consumeSharedText()
-        }
-    }
+    /** Message whose text can be selected inside its bubble. */
+    var selectingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<MessageDto?>(null) }
 
     // A search covers the whole history, not only what is loaded.
     LaunchedEffect(searchOpen, uiState.hasMoreHistory, uiState.isLoadingHistory, uiState.historyFailed) {
@@ -260,6 +269,7 @@ fun ChatScreen(
         goTo = target
     }
 
+    BackHandler(enabled = selectingId != null) { selectingId = null }
     BackHandler(enabled = settingsOpen) { settingsOpen = false }
     BackHandler(enabled = searchOpen && !settingsOpen) { closeSearch() }
 
@@ -282,7 +292,11 @@ fun ChatScreen(
                 appearance = appearance,
                 dark = dark,
                 peersLabel = peersLabel,
-                aboutLabel = "Versión $versionName\n${uiState.localInfo?.displayName.orEmpty()} · UDP ${uiState.localInfo?.syncPort ?: 0}",
+                aboutLabel = "Versión $versionName · UDP ${uiState.localInfo?.syncPort ?: 0}",
+                deviceName = uiState.localInfo?.displayName.orEmpty(),
+                keepConnected = uiState.keepConnected,
+                onKeepConnected = actions.setKeepConnected,
+                onRename = { actions.rename("") },
                 onChange = actions.setAppearance,
                 onOpenDevices = actions.openDevices,
                 onClose = { settingsOpen = false },
@@ -360,12 +374,13 @@ fun ChatScreen(
                                         MessageBubble(
                                             msg = msg,
                                             parsed = remember(msg.msgId) { parsed(msg) },
-                                            sender = if (msg.isLocal) {
-                                                null
-                                            } else {
-                                                uiState.peers.firstOrNull { it.deviceIdHex == msg.originDeviceHex }
-                                                    ?.displayName ?: "Equipo ${msg.originDeviceHex.take(8)}"
-                                            },
+                                            sender = if (msg.isLocal) null else uiState.nameOf(msg.originDeviceHex),
+                                            delivery = rememberDelivery(msg, uiState),
+                                            cancelled = msg.blake3Hex != null &&
+                                                msg.blake3Hex in uiState.meta?.cancelled.orEmpty(),
+                                            selecting = selectingId == msg.msgId,
+                                            onSelect = { on -> selectingId = if (on) msg.msgId else null },
+                                            onDelete = { deleting = msg },
                                             maxBubble = bubbleMax,
                                             scale = appearance.zoom / 100f,
                                             highlight = if (needle.isEmpty()) {
@@ -447,14 +462,104 @@ fun ChatScreen(
             ImageViewer(
                 images = images,
                 open = open,
+                onCopy = { actions.copyImage(open.locator, open.name) },
                 onOpenFile = { actions.openFile(open.locator, open.mimeType) },
                 onClose = { image = null }
             )
         }
     }
 
-    uiState.incomingShare?.let {
-        ShareDialog(it, uiState.isInitialized, uiState.peers.size, actions)
+    deleting?.let { msg ->
+        val undelivered = rememberDelivery(msg, uiState).let { it != Delivery.Unknown && it != Delivery.Delivered }
+        DeleteDialog(msg, parsed(msg).fileName, undelivered, onDismiss = { deleting = null }) { alsoFile ->
+            deleting = null
+            actions.deleteMessage(msg.msgId, alsoFile)
+        }
+    }
+}
+
+/** Follows the message, and time too: "Enviando…" is not believable for long. */
+@Composable
+private fun rememberDelivery(msg: MessageDto, uiState: ChatUiState): Delivery {
+    var now by remember(msg.msgId) { mutableLongStateOf(System.currentTimeMillis()) }
+    val delivery = Delivery.of(msg, uiState.meta, uiState.peers, uiState.uploads, uiState.interrupted, now)
+    if (delivery == Delivery.Sending) {
+        LaunchedEffect(msg.msgId) {
+            delay(Delivery.SENDING_MS)
+            now = System.currentTimeMillis()
+        }
+    }
+    return delivery
+}
+
+@Composable
+private fun DeleteDialog(
+    msg: MessageDto,
+    fileName: String?,
+    undelivered: Boolean,
+    onDismiss: () -> Unit,
+    onDelete: (Boolean) -> Unit
+) {
+    // Never the person's own original, only what was received.
+    val hasFile = !msg.isLocal && msg.blobState is BlobStateDto.Available && !msg.localLocator.isNullOrBlank()
+    var alsoFile by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("¿Borrar de este equipo?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Se borra solo aquí. Los demás conservan su copia.")
+                if (undelivered) {
+                    Text(
+                        "Aún no llega a todos tus equipos. Si lo borras ahora, puede que ya no lo reciban.",
+                        color = LocalAppColors.current.warn
+                    )
+                }
+                if (hasFile) {
+                    Row(
+                        Modifier.toggleable(alsoFile, role = Role.Checkbox) { alsoFile = it }.heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(checked = alsoFile, onCheckedChange = null)
+                        Text("Borrar también el archivo «${fileName.orEmpty()}»", Modifier.padding(start = 10.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onDelete(alsoFile) }) { Text("Borrar") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
+    )
+}
+
+/**
+ * Long press anywhere inside, before what is under the finger sees it: a link would otherwise open
+ * on lifting the finger. A normal tap still reaches the link.
+ */
+@Composable
+private fun Modifier.longPressFirst(enabled: Boolean, onLongPress: () -> Unit): Modifier {
+    val action by rememberUpdatedState(onLongPress)
+    val haptics = LocalHapticFeedback.current
+    if (!enabled) return this
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val ended = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    val moved = (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    if (!change.pressed || moved || event.changes.size > 1) break
+                }
+            }
+            if (ended == null) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                action()
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    event.changes.forEach { it.consume() }
+                } while (event.changes.any { it.pressed })
+            }
+        }
     }
 }
 
@@ -713,9 +818,9 @@ private fun Composer(
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val persistable = try {
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val files = uris.map { uri ->
+            uri to try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 true
             } catch (_: SecurityException) {
@@ -723,8 +828,8 @@ private fun Composer(
             } catch (_: UnsupportedOperationException) {
                 false
             }
-            actions.sendAttachment(uri, persistable)
         }
+        if (files.isNotEmpty()) actions.sendAttachments(files)
     }
     Row(
         Modifier
@@ -742,9 +847,14 @@ private fun Composer(
             if (uiState.isSendingAttachment) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
             } else {
-                Icon(Icons.Filled.Add, "Adjuntar archivo", tint = colors.ink)
+                Icon(Icons.Filled.Add, "Adjuntar archivos", tint = colors.ink)
             }
         }
+        IconButton(
+            onClick = actions.sendClipboard,
+            enabled = uiState.isInitialized && !uiState.isSendingAttachment,
+            modifier = Modifier.padding(bottom = 4.dp).width(40.dp)
+        ) { Icon(PasteIcon, "Enviar lo copiado", tint = colors.ink) }
         OutlinedTextField(
             value = draft,
             onValueChange = onDraft,
@@ -800,6 +910,11 @@ private fun MessageBubble(
     msg: MessageDto,
     parsed: ParsedMessage,
     sender: String?,
+    delivery: Delivery,
+    cancelled: Boolean,
+    selecting: Boolean,
+    onSelect: (Boolean) -> Unit,
+    onDelete: () -> Unit,
     maxBubble: Dp,
     scale: Float,
     highlight: Highlight,
@@ -826,9 +941,12 @@ private fun MessageBubble(
                     .widthIn(max = maxBubble)
                     .clip(RoundedCornerShape(16.dp))
                     .background(if (msg.isLocal) colors.mine else colors.other)
+                    .longPressFirst(enabled = !selecting) { menu = true }
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
+                        // The long press belongs to the selection.
+                        enabled = !selecting,
                         onLongClickLabel = "Opciones del mensaje",
                         onLongClick = { menu = true },
                         onClick = {}
@@ -837,41 +955,78 @@ private fun MessageBubble(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if (sender != null) {
-                    Text(sender, color = colors.link, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        sender,
+                        color = colors.link,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.combinedClickable(
+                            onClickLabel = "Cambiar el nombre de este equipo",
+                            onLongClick = { menu = true }
+                        ) { actions.rename(msg.originDeviceHex) }
+                    )
                 }
                 if (!isText) {
-                    Attachment(msg, parsed.fileName.orEmpty(), scale, highlight, downloadError, anyPeerOnline, images, actions, { menu = true }, onOpenImage)
+                    Attachment(msg, parsed.fileName.orEmpty(), scale, highlight, downloadError, anyPeerOnline, cancelled, delivery, images, actions, { menu = true }, onOpenImage)
                 }
                 val before = remember(parsed, highlight.needle) {
                     parsed.fileName?.let { ChatSearch.find(it, highlight.needle).size } ?: 0
                 }
-                MessageBlocks(short ?: parsed.blocks, scale, highlight, before, actions.openUrl)
-                if (short != null) SmallLink("Leer completo", onRead)
-                if (onShowInChat != null) SmallLink("Ver en el chat", onShowInChat)
-                Text(
-                    text = remember(msg.createdAtMs) { formatTime(msg.createdAtMs) },
-                    color = colors.muted,
-                    fontSize = 12.sp,
-                    modifier = Modifier.align(Alignment.End)
-                )
-            }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(
-                    text = { Text(if (isText) "Copiar mensaje" else "Copiar nombre") },
-                    onClick = {
-                        menu = false
-                        copy()
+                if (selecting) {
+                    SelectionContainer {
+                        MessageBlocks(parsed.blocks, scale, highlight, before, actions.openUrl)
                     }
-                )
-                if (isText) {
-                    DropdownMenuItem(
-                        text = { Text("Seleccionar una parte") },
-                        onClick = {
-                            menu = false
-                            onRead()
-                        }
+                    SmallLink("Terminar selección", { onSelect(false) })
+                } else {
+                    MessageBlocks(short ?: parsed.blocks, scale, highlight, before, actions.openUrl)
+                }
+                if (short != null && !selecting) SmallLink("Leer completo", onRead)
+                if (onShowInChat != null) SmallLink("Ver en el chat", onShowInChat)
+                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                    delivery.label?.let {
+                        Text(it, color = if (delivery.isProblem) colors.error else colors.muted, fontSize = 12.sp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    if (delivery.canRetry) {
+                        SmallLink("Reintentar", { actions.resend(msg.blake3Hex) })
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = remember(msg.createdAtMs) { formatTime(msg.createdAtMs) },
+                        color = colors.muted,
+                        fontSize = 12.sp
                     )
                 }
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                @Composable
+                fun Item(label: String, action: () -> Unit) = DropdownMenuItem(
+                    text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    onClick = {
+                        menu = false
+                        action()
+                    }
+                )
+                val context = LocalContext.current
+                val links = parsed.links.take(3)
+                for (link in links) {
+                    // With several links, which one is which.
+                    val which = if (links.size > 1) " de ${Uri.parse(link).host.orEmpty()}" else ""
+                    Item("Abrir enlace$which") { actions.openUrl(link) }
+                    Item("Copiar enlace$which") { copyText(context, link, "Enlace copiado") }
+                }
+                val locator = msg.localLocator?.takeIf { msg.blobState is BlobStateDto.Available && it.isNotBlank() }
+                if (locator != null) {
+                    Item("Abrir") { actions.openFile(locator, msg.mimeType) }
+                    if (ImageLoader.looksLikeImage(parsed.fileName.orEmpty(), msg.sizeBytes)) {
+                        Item("Copiar imagen") { actions.copyImage(locator, parsed.fileName.orEmpty()) }
+                    }
+                }
+                Item(if (isText) "Copiar mensaje" else "Copiar nombre", copy)
+                if (parsed.blocks.isNotEmpty()) Item("Seleccionar texto") { onSelect(true) }
+                Item("Borrar de este equipo…", onDelete)
             }
         }
     }
@@ -885,6 +1040,8 @@ private fun Attachment(
     highlight: Highlight,
     downloadError: String?,
     anyPeerOnline: Boolean,
+    cancelled: Boolean,
+    delivery: Delivery,
     images: ImageLoader,
     actions: ChatActions,
     onLongClick: () -> Unit,
@@ -920,6 +1077,15 @@ private fun Attachment(
         }
     }
 
+    if (delivery is Delivery.Uploading) {
+        Progress("Enviando", delivery.sent, delivery.total) { hash?.let(actions.cancelTransfer) }
+        return
+    }
+    if (cancelled && !available) {
+        Text("Descarga cancelada", color = colors.muted, fontSize = 14.sp)
+        RetryButton("Reintentar descarga", hash, actions.retryDownload)
+        return
+    }
     // A failure replaces the progress bar, which would look like it is still advancing.
     if (downloadError != null && !available) {
         DownloadProblem(downloadError, "Reintentar", hash, actions.retryDownload)
@@ -930,17 +1096,8 @@ private fun Attachment(
             Text("Disponible en Descargas", color = colors.muted, fontSize = 13.sp)
         }
         is BlobStateDto.Partial -> {
-            val total = state.totalBytes.toDouble().coerceAtLeast(1.0)
-            LinearProgressIndicator(
-                progress = { (state.receivedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth()
-            )
-            val label = if (anyPeerOnline) "Descargando" else "En pausa hasta reconectar"
-            Text(
-                "$label: ${formatByteSize(state.receivedBytes)} de ${formatByteSize(state.totalBytes)}",
-                color = colors.ink,
-                fontSize = 13.sp
-            )
+            val label = if (anyPeerOnline) "Descargando" else "En pausa, sin conexión"
+            Progress(label, state.receivedBytes, state.totalBytes) { hash?.let(actions.cancelTransfer) }
         }
         is BlobStateDto.Pending, null -> {
             Text("Pendiente de descarga", color = colors.muted, fontSize = 13.sp)
@@ -954,6 +1111,21 @@ private fun Attachment(
             hash,
             actions.retryDownload
         )
+    }
+}
+
+@Composable
+private fun Progress(label: String, done: ULong, total: ULong, onCancel: () -> Unit) {
+    val fraction = (done.toDouble() / total.toDouble().coerceAtLeast(1.0)).toFloat().coerceIn(0f, 1f)
+    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "$label: ${formatByteSize(done)} de ${formatByteSize(total)}",
+            color = LocalAppColors.current.ink,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        SmallLink("Cancelar", onCancel)
     }
 }
 
@@ -1015,32 +1187,6 @@ private fun Reader(
             }
         }
     }
-}
-
-@Composable
-private fun ShareDialog(share: IncomingShare, ready: Boolean, peers: Int, actions: ChatActions) {
-    AlertDialog(
-        onDismissRequest = actions.discardShare,
-        title = { Text(if (share.files.size == 1) "¿Enviar este archivo?" else "¿Enviar ${share.files.size} archivos?") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                share.files.take(6).forEach {
-                    Text(it.name, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                if (share.files.size > 6) Text("y ${share.files.size - 6} más")
-                Text(
-                    if (peers == 0) {
-                        "Aún no tienes equipos emparejados: quedará en el chat y se enviará cuando emparejes uno."
-                    } else {
-                        "Llegará a todos tus equipos emparejados."
-                    }
-                )
-                Text("Se guarda una copia en Descargas para que tus equipos puedan recibirlo más tarde.", fontSize = 13.sp)
-            }
-        },
-        confirmButton = { Button(onClick = actions.confirmShare, enabled = ready) { Text("Enviar") } },
-        dismissButton = { TextButton(onClick = actions.discardShare) { Text("Cancelar") } }
-    )
 }
 
 private val SPANISH: Locale = Locale.forLanguageTag("es")

@@ -62,7 +62,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Switch
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import android.net.Uri
+import android.provider.Settings
 import com.transferencialocal.Appearance
+import com.transferencialocal.Notifier
 import com.transferencialocal.PaletteSlot
 import com.transferencialocal.ThemeMode
 import com.transferencialocal.ui.theme.AppColors
@@ -90,6 +96,10 @@ fun SettingsPanel(
     dark: Boolean,
     peersLabel: String,
     aboutLabel: String,
+    deviceName: String,
+    keepConnected: Boolean,
+    onKeepConnected: (Boolean) -> Unit,
+    onRename: () -> Unit,
     onChange: (Appearance) -> Unit,
     onOpenDevices: () -> Unit,
     onClose: () -> Unit,
@@ -114,6 +124,18 @@ fun SettingsPanel(
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 20.dp)
         ) {
+            Section("General")
+            MoreRow("Equipos", peersLabel, onOpenDevices)
+            MoreRow("Nombre de este equipo", deviceName, onRename)
+            ConnectionRows(keepConnected, onKeepConnected)
+            MoreRow("Archivos recibidos", "Carpeta Descargas") {
+                try {
+                    context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, "Abre la app Archivos y entra a Descargas.", Toast.LENGTH_LONG).show()
+                }
+            }
+
             ZoomRow(appearance, onChange)
 
             Section("Tema")
@@ -161,16 +183,61 @@ fun SettingsPanel(
             OwnColors(appearance, dark, onChange)
 
             Section("Más")
-            MoreRow("Equipos", peersLabel, onOpenDevices)
-            MoreRow("Archivos recibidos", "Carpeta Descargas") {
-                try {
-                    context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, "Abre la app Archivos y entra a Descargas.", Toast.LENGTH_LONG).show()
-                }
-            }
             MoreRow("Acerca de", aboutLabel, null)
         }
+    }
+}
+
+@Composable
+private fun ConnectionRows(keepConnected: Boolean, onChange: (Boolean) -> Unit) {
+    val colors = LocalAppColors.current
+    val context = LocalContext.current
+    fun open(intent: Intent) {
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Búscalo en los ajustes de Android, en Aplicaciones.", Toast.LENGTH_LONG).show()
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(keepConnected, role = Role.Switch, onValueChange = onChange)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("Seguir conectado en segundo plano", color = colors.ink)
+            Text(
+                "Recibe y avisa con la app cerrada. Muestra una notificación fija y usa algo más de batería.",
+                color = colors.muted,
+                fontSize = 13.sp
+            )
+        }
+        Switch(checked = keepConnected, onCheckedChange = null)
+    }
+    HorizontalDivider(color = colors.line)
+    if (!keepConnected) return
+    // Asked again on coming back from the settings of Android.
+    var canNotify by remember { mutableStateOf(Notifier.canShow(context)) }
+    LifecycleResumeEffect(Unit) {
+        canNotify = Notifier.canShow(context)
+        onPauseOrDispose {}
+    }
+    if (!canNotify) {
+        MoreRow("Avisos apagados en Android", "Toca para permitir las notificaciones") {
+            open(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            )
+        }
+    }
+    MoreRow("Si deja de recibir con la pantalla apagada", "En Batería, elige «Sin restricciones»") {
+        open(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.fromParts("package", context.packageName, null))
+        )
     }
 }
 

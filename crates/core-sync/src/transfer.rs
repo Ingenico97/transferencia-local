@@ -28,6 +28,9 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MIN_BYTES: u64 = 1_048_576; // 1 MiB
 const PARTIAL_DB_PERSIST_BYTES: u64 = 1_048_576; // persist .part progress every 1 MiB & on abort
 
+/// Time to verify and save even the largest file.
+const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(300);
+
 const DISK_RECHECK_BYTES: u64 = 16_777_216; // re-check free space every 16 MiB
 
 /// Limits applied to every blob stream. Defaults are used in production; tests shorten them.
@@ -412,6 +415,7 @@ impl TransferManager {
     /// precise `NotYet` / `Busy` / `Changed` answers; v0.1.0 peers get `Unavailable` instead.
     pub async fn handle_incoming_blob_stream(
         self: Arc<Self>,
+        conn: Connection,
         mut send: SendStream,
         mut recv: RecvStream,
         requester: DeviceId,
@@ -686,9 +690,22 @@ impl TransferManager {
             }
         };
         upload.completed = acknowledged;
-        if acknowledged {
-            self.record_receipt(req.blake3, requester).await;
+        if !acknowledged {
+            return;
         }
+        if !peer_is_v2 {
+            self.record_receipt(req.blake3, requester).await;
+            return;
+        }
+        // It has the bytes, but may still fail to verify or save them: it announces the file once
+        // it is safe. If the connection ends before that, having every byte is the best answer.
+        let manager = Arc::clone(&self);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = conn.closed() => manager.record_receipt(req.blake3, requester).await,
+                _ = tokio::time::sleep(ANNOUNCEMENT_WAIT) => {}
+            }
+        });
     }
 
     /// Remember that `peer_id` holds a complete copy of `blake3`.

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.PowerManager
+import android.widget.Toast
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -21,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -29,11 +32,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.core_ffi.BlobStateDto
+import uniffi.core_ffi.ChatMetaDto
 import uniffi.core_ffi.DiscoveredPairingHostDto
 import uniffi.core_ffi.FfiException
 import uniffi.core_ffi.LocalChatNode
 import uniffi.core_ffi.LocalInfoDto
 import uniffi.core_ffi.MessageDto
+import uniffi.core_ffi.MessageKindDto
 import uniffi.core_ffi.NodeConfig
 import uniffi.core_ffi.PairingPayloadDto
 import uniffi.core_ffi.PeerDto
@@ -68,11 +73,18 @@ data class ChatUiState(
     val isLoadingHistory: Boolean = false,
     /** Loading older messages failed; wait for the person before trying again. */
     val historyFailed: Boolean = false,
-    /** Sent by another app and not confirmed yet. */
-    val incomingShare: IncomingShare? = null,
-    /** Text shared by another app, for the message field. */
-    val sharedText: String? = null
+    val meta: ChatMetaDto? = null,
+    /** (file, device) -> bytes sent and total, for what is going out now. */
+    val uploads: Map<Pair<String, String>, Pair<ULong, ULong>> = emptyMap(),
+    /** Files whose last upload stopped halfway. */
+    val interrupted: Set<String> = emptySet(),
+    val keepConnected: Boolean = true
 ) {
+    fun nameOf(deviceIdHex: String): String =
+        meta?.nicknames?.get(deviceIdHex)
+            ?: peers.firstOrNull { it.deviceIdHex == deviceIdHex }?.displayName
+            ?: "Equipo sin nombre"
+
     val keepScreenOn: Boolean
         get() = activeTransferCount > 0
 }
@@ -80,6 +92,8 @@ data class ChatUiState(
 class ChatViewModel(application: Application) : AndroidViewModel(application), DefaultLifecycleObserver {
 
     companion object {
+        private const val KEEP_CONNECTED = "segundo_plano"
+        private const val TRANSFER_WAKE_MS = 10 * 60_000L
         private const val BACKGROUND_GRACE_MS = 20_000L
         private const val PAGE_SIZE = 50u
         /** The largest page the storage gives; used while a search goes through the history. */
@@ -90,7 +104,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     val appearance = AppearanceStore(appContext)
     val images = ImageLoader(appContext.contentResolver)
     private val parsedMessages = ConcurrentHashMap<String, ParsedMessage>()
-    private val _uiState = MutableStateFlow(ChatUiState())
+    private val connectionPrefs = appContext.getSharedPreferences("conexion", Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(
+        ChatUiState(keepConnected = connectionPrefs.getBoolean(KEEP_CONNECTED, true))
+    )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     @Volatile
@@ -99,6 +116,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     @Volatile
     private var processStarted: Boolean = false
 
+    /** [ConnectionService] is alive, so the engine runs with the screen closed too. */
+    @Volatile
+    private var serviceRunning: Boolean = false
+
+    /** Files announced but not downloaded yet, to tell about them once they are complete. */
+    private val expectedFiles = ConcurrentHashMap<String, MessageDto>()
+    private val wakeLock: PowerManager.WakeLock? =
+        appContext.getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TransferenciaLocal:envio")
+            ?.apply { setReferenceCounted(false) }
+
+    private val shouldRun: Boolean get() = processStarted || serviceRunning
+
     private val engineMutex = Mutex()
     private var graceStopJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -106,6 +136,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
 
     private val eventListener = object : UiEventListener {
         override fun onMessageAdded(msg: MessageDto) {
+            announce(msg)
             _uiState.update { state ->
                 val existingIdx = state.messages.indexOfFirst { it.msgId == msg.msgId }
                 val updated = if (existingIdx >= 0) {
@@ -138,6 +169,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             state: BlobStateDto,
             localLocator: String?
         ) {
+            if (state is BlobStateDto.Available) {
+                images.forget(blake3Hex)
+                expectedFiles.remove(blake3Hex)?.let { notifyFile(it, localLocator) }
+            }
             _uiState.update { current ->
                 val updated = current.messages.map { msg ->
                     if (msg.blake3Hex == blake3Hex) {
@@ -216,11 +251,65 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
 
         override fun onActiveTransferCountChanged(count: UInt) {
             _uiState.update { it.copy(activeTransferCount = count.toInt()) }
+            // With the screen off the processor would sleep in the middle of a file.
+            runCatching {
+                if (count > 0u) wakeLock?.acquire(TRANSFER_WAKE_MS) else wakeLock?.release()
+            }
+        }
+
+        override fun onMessageRemoved(msgId: String) {
+            _uiState.update { state -> state.copy(messages = state.messages.filterNot { it.msgId == msgId }) }
+        }
+
+        override fun onChatMetaChanged() {
+            refreshMeta()
+        }
+
+        override fun onUploadProgress(blake3Hex: String, deviceIdHex: String, sentBytes: ULong, totalBytes: ULong) {
+            _uiState.update {
+                it.copy(
+                    uploads = it.uploads + ((blake3Hex to deviceIdHex) to (sentBytes to totalBytes)),
+                    interrupted = it.interrupted - blake3Hex
+                )
+            }
+        }
+
+        override fun onUploadEnded(blake3Hex: String, deviceIdHex: String, completed: Boolean) {
+            _uiState.update {
+                it.copy(
+                    uploads = it.uploads - (blake3Hex to deviceIdHex),
+                    interrupted = if (completed) it.interrupted else it.interrupted + blake3Hex
+                )
+            }
         }
 
         override fun onWarning(message: String) {
             _uiState.update { it.copy(bannerWarning = message) }
         }
+    }
+
+    private fun announce(msg: MessageDto) {
+        if (msg.isLocal) return
+        if (msg.kind == MessageKindDto.ATTACHMENT) {
+            val hash = msg.blake3Hex ?: return
+            if (msg.blobState is BlobStateDto.Available) notifyFile(msg, msg.localLocator) else expectedFiles[hash] = msg
+        } else if (!processStarted) {
+            val sender = _uiState.value.nameOf(msg.originDeviceHex)
+            Notifier.showText(appContext, msg.msgId, Notifier.textNotice(sender, msg.text.orEmpty()))
+        }
+    }
+
+    private fun notifyFile(msg: MessageDto, locator: String?) {
+        if (processStarted || locator.isNullOrBlank()) return
+        val name = msg.sanitizedName ?: msg.originalName ?: "Archivo"
+        Notifier.showFile(appContext, msg.msgId, _uiState.value.nameOf(msg.originDeviceHex), name, locator, msg.mimeType)
+    }
+
+    private fun refreshMeta() {
+        val meta = runCatching { node?.chatMeta() }.getOrNull() ?: return
+        val renamed = meta.nicknames != _uiState.value.meta?.nicknames
+        _uiState.update { it.copy(meta = meta, interrupted = it.interrupted - meta.receipts.keys) }
+        if (renamed) refreshPeers()
     }
 
     init {
@@ -282,11 +371,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 val messages = created.listMessages(beforeMsgId = null, limit = PAGE_SIZE)
                 val peers = created.listPeers()
                 val info = created.localInfo()
+                val meta = created.chatMeta()
 
                 _uiState.update {
                     it.copy(
                         isInitialized = true,
                         localInfo = info,
+                        meta = meta,
                         messages = messages,
                         peers = peers,
                         hasMoreHistory = messages.size >= PAGE_SIZE.toInt(),
@@ -294,10 +385,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                     )
                 }
 
-                // Start immediately if the process is currently in foreground.
-                if (processStarted) {
+                if (processStarted) keepServiceInStep()
+                // Start immediately if the app is visible or connected in the background.
+                if (shouldRun) {
                     engineMutex.withLock {
-                        if (processStarted) {
+                        if (shouldRun) {
                             startEngineInternal(created)
                         }
                     }
@@ -317,25 +409,61 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         processStarted = true
         graceStopJob?.cancel()
         graceStopJob = null
+        Notifier.clearMessages(appContext)
+        keepServiceInStep()
+        startEngine()
+    }
 
+    private fun startEngine() {
         viewModelScope.launch(Dispatchers.IO) {
             engineMutex.withLock {
-                if (!processStarted) return@withLock
+                if (!shouldRun) return@withLock
                 val activeNode = node ?: return@withLock
                 startEngineInternal(activeNode)
             }
         }
     }
 
+    /** The service follows the setting, and makes no sense without another device. */
+    private fun keepServiceInStep() {
+        val state = _uiState.value
+        if (state.keepConnected && state.peers.isNotEmpty()) {
+            if (processStarted && !serviceRunning) ConnectionService.start(appContext)
+        } else if (serviceRunning && state.isInitialized) {
+            ConnectionService.stop(appContext)
+        }
+    }
+
+    fun onServiceRunning(running: Boolean) {
+        serviceRunning = running
+        if (running) {
+            graceStopJob?.cancel()
+            graceStopJob = null
+            startEngine()
+        } else if (!processStarted) {
+            scheduleStop()
+        }
+    }
+
+    fun setKeepConnected(keep: Boolean) {
+        connectionPrefs.edit().putBoolean(KEEP_CONNECTED, keep).apply()
+        _uiState.update { it.copy(keepConnected = keep) }
+        keepServiceInStep()
+    }
+
     override fun onStop(owner: LifecycleOwner) {
         processStarted = false
+        if (!serviceRunning) scheduleStop()
+    }
+
+    private fun scheduleStop() {
         graceStopJob?.cancel()
         graceStopJob = viewModelScope.launch {
             // 20-second grace period preserves active transfers across OpenDocument picker & rotation.
             delay(BACKGROUND_GRACE_MS)
             withContext(Dispatchers.IO) {
                 engineMutex.withLock {
-                    if (processStarted) return@withLock
+                    if (shouldRun) return@withLock
                     val activeNode = node ?: return@withLock
                     runCatching { activeNode.stop() }
                     releaseMulticastLock()
@@ -381,7 +509,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         if (trimmed.isEmpty()) return
 
         viewModelScope.launch(Dispatchers.IO) {
-            val activeNode = node ?: return@launch
+            val activeNode = awaitNode() ?: return@launch
             try {
                 val dto = activeNode.sendText(trimmed)
                 eventListener.onMessageAdded(dto)
@@ -391,8 +519,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
     }
 
-    fun sendAttachment(uri: Uri, persistableGrantSucceeded: Boolean) {
-        if (!persistableGrantSucceeded) {
+    /** Something shared can arrive before the chat finishes opening. */
+    private suspend fun awaitNode(): LocalChatNode? {
+        node?.let { return it }
+        _uiState.first { it.isInitialized || it.errorMessage != null }
+        return node
+    }
+
+    /** Each file with whether Android lets the app read it again later. */
+    fun sendAttachments(files: List<Pair<Uri, Boolean>>) {
+        if (files.any { (_, persistable) -> !persistable }) {
             _uiState.update {
                 it.copy(
                     bannerWarning = "El proveedor del archivo no permitió permiso persistente; " +
@@ -403,24 +539,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
 
         viewModelScope.launch(Dispatchers.IO) {
             val activeNode = node ?: return@launch
-            _uiState.update { it.copy(isSendingAttachment = true) }
-            try {
-                val originalName = resolveDisplayName(uri)
-                val mimeType = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
-                val dto = activeNode.sendAttachment(
-                    sourceLocator = uri.toString(),
-                    originalName = originalName,
-                    mimeType = mimeType,
+            sendAll(files.map { (uri, _) -> SharedFile(uri, resolveDisplayName(uri)) }) { file ->
+                activeNode.sendAttachment(
+                    sourceLocator = file.uri.toString(),
+                    originalName = file.name,
+                    mimeType = runCatching { appContext.contentResolver.getType(file.uri) }.getOrNull(),
                     caption = null
                 )
-                eventListener.onMessageAdded(dto)
-            } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(errorMessage = formatError("No se pudo enviar el archivo", t))
-                }
-            } finally {
-                _uiState.update { it.copy(isSendingAttachment = false) }
             }
+        }
+    }
+
+    private fun sendAll(files: List<SharedFile>, send: (SharedFile) -> MessageDto) {
+        if (files.isEmpty()) return
+        _uiState.update { it.copy(isSendingAttachment = true) }
+        val problems = mutableListOf<String>()
+        for (file in files) {
+            try {
+                eventListener.onMessageAdded(send(file))
+            } catch (t: Throwable) {
+                problems += formatError("«${file.name}»", t)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                isSendingAttachment = false,
+                errorMessage = if (problems.isEmpty()) it.errorMessage else "No se pudo enviar " + problems.joinToString("; ")
+            )
         }
     }
 
@@ -459,58 +604,84 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
     }
 
+    /** What another app shares goes straight to the chat. */
     fun receiveShare(intent: Intent) {
         viewModelScope.launch(Dispatchers.IO) {
-            val share = IncomingShares.read(appContext, intent, ::resolveDisplayName) ?: return@launch
-            _uiState.update {
-                // Files need a confirmation; text only goes to the message field, still unsent.
-                if (share.files.isEmpty()) it.copy(sharedText = share.text) else it.copy(incomingShare = share)
+            IncomingShares.read(appContext, intent, ::resolveDisplayName)?.let { sendIncoming(it) }
+        }
+    }
+
+    /** Sends what is copied. Call it with the app in front. */
+    fun sendClipboard() {
+        val incoming = runCatching { IncomingClipboard.read(appContext, ::resolveDisplayName) }.getOrNull()
+        if (incoming == null) {
+            Toast.makeText(appContext, "No hay nada copiado que se pueda enviar.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) { sendIncoming(incoming) }
+    }
+
+    private suspend fun sendIncoming(share: IncomingShare) {
+        val activeNode = awaitNode() ?: return
+        share.problem?.let(::reportWarning)
+        // A copy of our own: the permission that comes with it does not last.
+        sendAll(share.files) { file ->
+            val copy = IncomingShares.copyToDownloads(appContext, file)
+            activeNode.sendAttachment(
+                sourceLocator = copy.toString(),
+                originalName = file.name,
+                mimeType = runCatching { appContext.contentResolver.getType(copy) }.getOrNull(),
+                caption = null
+            )
+        }
+        share.text?.let(::sendText)
+    }
+
+    private fun onNode(problem: String, action: (LocalChatNode) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeNode = node ?: return@launch
+            try {
+                action(activeNode)
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(errorMessage = formatError(problem, t)) }
             }
         }
     }
 
-    fun discardShare() {
-        _uiState.update { it.copy(incomingShare = null) }
+    /** Deletes a message here, and its received file too if [alsoFile]. */
+    fun deleteMessage(msgId: String, alsoFile: Boolean) = onNode("No se pudo borrar el mensaje") { activeNode ->
+        val locator = activeNode.deleteMessage(msgId)
+        if (!alsoFile) return@onNode
+        if (locator == null) {
+            reportWarning("Mensaje borrado. El archivo se conserva porque otro mensaje también lo usa.")
+            return@onNode
+        }
+        val deleted = runCatching { appContext.contentResolver.delete(Uri.parse(locator), null, null) }.getOrDefault(0)
+        if (deleted == 0) reportWarning("El mensaje se borró, pero Android no dejó borrar el archivo. Puedes hacerlo desde Descargas.")
     }
 
-    fun consumeSharedText() {
-        _uiState.update { it.copy(sharedText = null) }
+    fun cancelTransfer(blake3Hex: String) {
+        _uiState.update { state -> state.copy(uploads = state.uploads.filterKeys { it.first != blake3Hex }) }
+        onNode("No se pudo cancelar") { it.cancelTransfer(blake3Hex) }
     }
 
-    fun confirmShare() {
-        val share = _uiState.getAndUpdate { it.copy(incomingShare = null) }.incomingShare ?: return
-        if (share.text != null) _uiState.update { it.copy(sharedText = share.text) }
-        viewModelScope.launch(Dispatchers.IO) {
-            val activeNode = node ?: return@launch
-            _uiState.update { it.copy(isSendingAttachment = true) }
-            val problems = mutableListOf<String>()
-            try {
-                for (file in share.files) {
-                    try {
-                        val copy = IncomingShares.copyToDownloads(appContext, file)
-                        val dto = activeNode.sendAttachment(
-                            sourceLocator = copy.toString(),
-                            originalName = file.name,
-                            mimeType = runCatching { appContext.contentResolver.getType(copy) }.getOrNull(),
-                            caption = null
-                        )
-                        eventListener.onMessageAdded(dto)
-                    } catch (t: Throwable) {
-                        problems += formatError("«${file.name}»", t)
-                    }
-                }
-            } finally {
-                _uiState.update {
-                    it.copy(
-                        isSendingAttachment = false,
-                        errorMessage = if (problems.isEmpty()) {
-                            it.errorMessage
-                        } else {
-                            "No se pudo enviar " + problems.joinToString("; ")
-                        }
-                    )
-                }
-            }
+    /** Try again to get a message of ours to the others. */
+    fun resend(blake3Hex: String?) {
+        if (blake3Hex != null) _uiState.update { it.copy(interrupted = it.interrupted - blake3Hex) }
+        onNode("No se pudo reintentar el envío") {
+            it.retryDelivery()
+            if (blake3Hex != null) it.retryBlobDownload(blake3Hex)
+        }
+    }
+
+    /** With `null`, the name of this device. */
+    fun rename(deviceIdHex: String?, name: String) = onNode("No se pudo guardar el nombre") { activeNode ->
+        if (deviceIdHex == null) {
+            activeNode.setDisplayName(name)
+            val info = activeNode.localInfo()
+            _uiState.update { it.copy(localInfo = info) }
+        } else {
+            activeNode.setNickname(deviceIdHex, name)
         }
     }
 
@@ -635,6 +806,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             val activeNode = node ?: return@launch
             val peers = runCatching { activeNode.listPeers() }.getOrNull() ?: return@launch
             _uiState.update { it.copy(peers = peers) }
+            withContext(Dispatchers.Main) { keepServiceInStep() }
         }
     }
 

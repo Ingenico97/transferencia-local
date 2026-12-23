@@ -1884,8 +1884,9 @@ impl EngineCore {
                             Ok((b_send, b_recv)) => {
                                 let tm = Arc::clone(&blob_transfer);
                                 let sd = blob_shutdown.clone();
+                                let conn = blob_conn.clone();
                                 tokio::spawn(async move {
-                                    tm.handle_incoming_blob_stream(b_send, b_recv, peer_id, is_v2, sd)
+                                    tm.handle_incoming_blob_stream(conn, b_send, b_recv, peer_id, is_v2, sd)
                                         .await;
                                 });
                             }

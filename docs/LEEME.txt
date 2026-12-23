@@ -20,5 +20,9 @@
    Hazlo solo con equipos tuyos o de total confianza.
 
 5. Los archivos recibidos llegan a Documentos\Transferencia local.
+   Puedes elegir otra carpeta en Ajustes.
+
+6. Al cerrar la ventana, la app puede seguir junto al reloj para recibir.
+   Para cerrarla de verdad: clic derecho en su ícono y "Salir".
 
 Guía completa: https://github.com/Ingenico97/transferencia-local

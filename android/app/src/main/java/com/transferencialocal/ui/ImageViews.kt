@@ -82,7 +82,7 @@ fun Thumbnail(
 
 /** Whole image: two fingers or a double tap to zoom, one finger to move. */
 @Composable
-fun ImageViewer(images: ImageLoader, open: OpenImage, onOpenFile: () -> Unit, onClose: () -> Unit) {
+fun ImageViewer(images: ImageLoader, open: OpenImage, onCopy: () -> Unit, onOpenFile: () -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val colors = LocalAppColors.current
     var image by remember(open) { mutableStateOf<ImageBitmap?>(null) }
@@ -95,7 +95,10 @@ fun ImageViewer(images: ImageLoader, open: OpenImage, onOpenFile: () -> Unit, on
     FullScreen(
         title = open.name,
         onClose = onClose,
-        action = { TextButton(onClick = onOpenFile) { Text("Abrir archivo") } }
+        action = {
+            TextButton(onClick = onCopy) { Text("Copiar") }
+            TextButton(onClick = onOpenFile) { Text("Abrir") }
+        }
     ) { modifier ->
         var zoom by remember(open) { mutableFloatStateOf(1f) }
         var offset by remember(open) { mutableStateOf(Offset.Zero) }

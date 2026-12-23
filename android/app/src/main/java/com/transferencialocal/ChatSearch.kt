@@ -11,7 +11,8 @@ class ParsedMessage(msg: MessageDto) {
 
     /** Shortened version of a long message. */
     val preview: List<Block>? = Markdown.preview(blocks)
-    val hasLinks: Boolean = blocks.any { it.hasLinks }
+    val links: List<String> = blocks.flatMap { it.spans }.mapNotNull { it.link }.distinct()
+    val hasLinks: Boolean = links.isNotEmpty()
 
     fun countHits(needle: String): Int =
         (fileName?.let { ChatSearch.find(it, needle).size } ?: 0) +

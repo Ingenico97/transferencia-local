@@ -21,7 +21,7 @@ Instala la **misma versión en todos tus equipos**: los que tengan versiones dis
 
 Si en el paso 4 pulsaste *Cancelar*, abre *Seguridad de Windows → Firewall y protección de red → Permitir una aplicación a través del firewall*, busca `TransferenciaLocal.exe` y marca **Privada**. Si mueves el programa a otra carpeta, Windows lo preguntará de nuevo.
 
-Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`**. Las fotos, videos, audios y documentos comunes se abren con un clic; cualquier otro tipo (programas, comprimidos, scripts) se muestra seleccionado en su carpeta para que decidas tú.
+Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`**, o a la carpeta que elijas en **Ajustes**. Las fotos, videos, audios y documentos comunes se abren con un clic; cualquier otro tipo (programas, comprimidos, scripts) se muestra seleccionado en su carpeta para que decidas tú.
 
 ### 2. Android 10 o superior (celular y tablet, 64 o 32 bits)
 1. Descarga **`TransferenciaLocal-android.apk`** en tu dispositivo desde la [última versión en Releases](https://github.com/Ingenico97/transferencia-local/releases/latest).
@@ -48,7 +48,11 @@ Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
 Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipos se mantengan al día aunque uno esté apagado, empareja los 3 pares entre sí (`PC ↔ Celular`, `PC ↔ Tablet`, `Tablet ↔ Celular`).
 
 ### 4. Lo que conviene saber al usarla
-- **La sincronización ocurre con la app abierta en ambos equipos.** En Android se detiene unos 20 segundos después de salir de la app o apagar la pantalla, y sigue donde quedó al volver a abrirla. Para archivos grandes, déjala en pantalla.
+- **La app puede quedarse conectada en segundo plano.** En Windows, al cerrar la ventana sigue junto al reloj; para cerrarla de verdad, haz clic derecho en su ícono y elige **Salir**. En Android muestra una notificación fija mientras está conectada. Las dos cosas se apagan en **Ajustes**; sin ellas, la sincronización ocurre solo con la app abierta y sigue donde quedó al volver.
+- **Si Android deja de recibir con la pantalla apagada**, abre los ajustes de la app en Android y, en *Batería*, elige **Sin restricciones**. En los Samsung suele hacer falta.
+- **Si no ves los avisos en Windows**, revisa *Configuración → Sistema → Notificaciones*. La app te lo dice en **Ajustes** cuando están apagadas.
+- **Bajo cada mensaje tuyo ves si llegó:** *Enviando*, *Entregado*, *Entregado a 1 de 2*, *Pendiente* o *Envío interrumpido*, con **Reintentar** cuando hace falta. Los archivos muestran su avance y se pueden cancelar.
+- **Borrar es solo en ese equipo.** Si borras un mensaje en todos, un equipo que emparejes después ya no lo recibirá. Si lo borraste en uno y otro lo conserva, el equipo nuevo recibe lo que tenga el primero que se conecte con él.
 - **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
 - **Si un archivo falla**, su tarjeta muestra el motivo y un botón **Reintentar**. La app deja siempre un mínimo de 512 MiB libres en el disco.
 - **Si envías un archivo y luego lo modificas** antes de que el otro termine de descargarlo, el otro verá *"El archivo original cambió"*. Envíalo otra vez.
@@ -66,10 +70,13 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Temas:** en **Ajustes** eliges tema claro, oscuro o el del sistema, y una paleta para el día y otra para la noche (Catppuccin, Dracula, Everforest, Gruvbox Material, Monokai, Nord, One, Tokyo Night, Solarized, Vesper y la original). También puedes ajustar tus propios colores. Se guarda en cada dispositivo.
 - **Tamaño de lectura:** dos dedos sobre el chat en Android; `Ctrl` y la rueda, `Ctrl` `+`, `Ctrl` `−` o `Ctrl` `0` en Windows. El texto se reacomoda al ancho de la pantalla.
 - **Buscar:** la lupa (o `Ctrl` `F`) busca en todo el historial, sin importar mayúsculas ni tildes, y puede mostrar solo enlaces o solo archivos.
-- **Imágenes:** las PNG y JPEG se ven en el chat. Tócalas para abrirlas y acercarte a un detalle.
+- **Imágenes:** las PNG, JPEG, WebP, GIF, BMP y HEIC se ven en el chat (en Windows, las HEIC necesitan el lector de Microsoft). Tócalas para acercarte a un detalle o copiarlas.
 - **Texto con formato:** se muestran títulos (`# `), listas (`- `), citas (`> `), `**negrita**`, `*cursiva*` y código entre acentos graves. Al copiar obtienes siempre el texto original.
-- **Compartir desde Android:** en la galería, el navegador u otra app toca **Compartir → Transferencia Local**. Antes de enviar un archivo te pide confirmarlo, y guarda una copia en `Descargas`.
-- **Copiar en Android:** mantén presionado un mensaje.
+- **Compartir desde Android:** en la galería, el navegador u otra app toca **Compartir → Transferencia Local**. Acepta texto, enlaces y varios archivos a la vez, y los envía directo al chat. De los archivos guarda una copia en `Descargas`.
+- **Copiar, abrir enlaces y borrar:** mantén presionado un mensaje en Android, o haz clic derecho en Windows.
+- **Enviar lo copiado:** el botón del portapapeles, junto a la caja de mensajes, envía de un toque el texto o enlace que tengas copiado.
+- **En Windows:** pega con `Ctrl` `V` capturas y archivos copiados del Explorador, o arrástralos a la ventana; verás una vista previa antes de enviarlos. `Enter` envía, `Shift` `Enter` baja de línea y `Esc` cierra lo que esté abierto.
+- **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes** y lo ven todos.
 
 ---
 
@@ -85,11 +92,11 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 
 ## Arquitectura
 
-- **`crates/core-storage`**: base embebida ACID `redb` (100% Rust, sin C), log *append-only* ordenado por UUIDv7/HLC, vector de versiones contiguo, saneamiento de rutas y streaming `BLAKE3`.
+- **`crates/core-storage`**: base embebida ACID `redb` (100% Rust, sin C), log ordenado por UUIDv7/HLC, vector de versiones contiguo, saneamiento de rutas y streaming `BLAKE3`.
 - **`crates/core-sync`**: transporte QUIC LAN-only (`quinn`), `rustls 0.23` (`ring`), descubrimiento `mdns-sd`, emparejamiento en puerto UDP efímero separado, sincronización delta acotada por bytes y transferencias reanudables con verificación de ventana final de 64 KiB.
 - **`crates/desktop-app`**: interfaz nativa Windows en `egui`/`eframe`.
 - **`crates/core-ffi`**: puente UniFFI `0.28` (`arm64-v8a`, `armeabi-v7a` y `x86_64`, con alineación ELF de 16 KB en 64 bits).
-- **`android/`**: aplicación Jetpack Compose con `MediaStore.Downloads`, CameraX/ZXing local, `ProcessLifecycleOwner` y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
+- **`android/`**: aplicación Jetpack Compose con `MediaStore.Downloads`, CameraX/ZXing local, servicio en primer plano `connectedDevice` opcional y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
 
 La especificación técnica completa está en [docs/designs/local_chat.md](docs/designs/local_chat.md).
 

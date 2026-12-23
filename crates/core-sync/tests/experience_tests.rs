@@ -62,6 +62,27 @@ async fn messages_and_files_are_confirmed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_the_other_could_not_save_is_not_delivered() {
+    let (a, b) = pair().await;
+    b.sink.fail_publications.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut b_rx = b.engine.subscribe();
+    let hash = send_file(&a, "foto.bin", &sample_data(9, 200_000)).await;
+    wait_for_event(&mut b_rx, WAIT, |e| match e {
+        EngineEvent::BlobDownloadFailed { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.engine.chat_meta().await.unwrap().receipts.is_empty());
+
+    b.engine.retry_blob_download(hash).await.unwrap();
+    eventually("delivered after retrying", async || {
+        a.engine.chat_meta().await.unwrap().receipts.contains_key(&hash)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_history_is_not_sent_over_and_over() {
     let (a, b) = pair().await;
     restart_disconnected(&[&a, &b]).await;

@@ -8,13 +8,18 @@ import androidx.compose.ui.graphics.toArgb
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.viewModels
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.transferencialocal.ui.RenameDialog
+import com.transferencialocal.ui.copyImage
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,7 +57,7 @@ private enum class ActiveScreen {
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: ChatViewModel by viewModels()
+    private val viewModel: ChatViewModel get() = (application as TransferApp).chat
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,11 +85,44 @@ class MainActivity : ComponentActivity() {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     val uiState by viewModel.uiState.collectAsState()
                     var currentScreen by rememberSaveable { mutableStateOf(ActiveScreen.CHAT) }
+                    /** Device being named; empty is this one. */
+                    var renaming by rememberSaveable { mutableStateOf<String?>(null) }
+
+                    // Asked once, when there is someone to receive from.
+                    val askNotifications = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) {}
+                    val wantsNotices = uiState.keepConnected && uiState.peers.isNotEmpty()
+                    LaunchedEffect(wantsNotices) {
+                        val prefs = getSharedPreferences("conexion", MODE_PRIVATE)
+                        if (wantsNotices && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !Notifier.canShow(this@MainActivity) && !prefs.getBoolean("permiso_pedido", false)
+                        ) {
+                            prefs.edit().putBoolean("permiso_pedido", true).apply()
+                            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                    renaming?.let { device ->
+                        RenameDialog(
+                            own = device.isEmpty(),
+                            initial = if (device.isEmpty()) {
+                                uiState.localInfo?.displayName.orEmpty()
+                            } else {
+                                uiState.meta?.nicknames?.get(device).orEmpty()
+                            },
+                            announced = uiState.peers.firstOrNull { it.deviceIdHex == device }?.deviceName.orEmpty(),
+                            onSave = {
+                                renaming = null
+                                viewModel.rename(device.ifEmpty { null }, it)
+                            },
+                            onDismiss = { renaming = null }
+                        )
+                    }
 
                     val actions = remember {
                         ChatActions(
                             sendText = viewModel::sendText,
-                            sendAttachment = viewModel::sendAttachment,
+                            sendAttachments = viewModel::sendAttachments,
                             loadOlder = viewModel::loadOlderMessages,
                             openFile = ::openReceivedFile,
                             retryDownload = viewModel::retryBlobDownload,
@@ -93,9 +131,13 @@ class MainActivity : ComponentActivity() {
                             dismissWarning = viewModel::dismissWarning,
                             dismissError = viewModel::dismissError,
                             setAppearance = viewModel.appearance::set,
-                            confirmShare = viewModel::confirmShare,
-                            discardShare = viewModel::discardShare,
-                            consumeSharedText = viewModel::consumeSharedText
+                            sendClipboard = viewModel::sendClipboard,
+                            deleteMessage = viewModel::deleteMessage,
+                            cancelTransfer = viewModel::cancelTransfer,
+                            resend = viewModel::resend,
+                            copyImage = { locator, name -> copyImage(this@MainActivity, locator, name) },
+                            rename = { renaming = it },
+                            setKeepConnected = viewModel::setKeepConnected
                         )
                     }
 
@@ -192,6 +234,7 @@ class MainActivity : ComponentActivity() {
                                 onPairWithManual = viewModel::pairWithManual,
                                 onRefreshPairingHosts = viewModel::refreshPairingHosts,
                                 onRevokePeer = viewModel::revokePeer,
+                                onRenamePeer = { renaming = it },
                                 onDismissError = viewModel::dismissError,
                                 onClearPairingStatus = viewModel::clearPairingStatus
                             )

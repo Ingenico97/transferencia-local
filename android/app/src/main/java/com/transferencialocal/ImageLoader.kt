@@ -16,8 +16,7 @@ import kotlinx.coroutines.withContext
 import java.util.Collections
 
 /**
- * Thumbnails and full view of images already on this device. Only PNG and JPEG, decided by content
- * and not by name, shrunk while decoding so a huge image never fills the memory.
+ * Thumbnails and full view of images already on this device. Decided by content and not by name, shrunk while decoding so a huge image never fills the memory.
  */
 class ImageLoader(private val resolver: ContentResolver) {
     private val thumbs = object : LruCache<String, ImageBitmap>(24 * 1024 * 1024) {
@@ -29,6 +28,11 @@ class ImageLoader(private val resolver: ContentResolver) {
     fun cachedThumb(hash: String): ImageBitmap? = thumbs.get(hash)
 
     fun hasFailed(hash: String): Boolean = hash in failed
+
+    /** Try again, for example after the file was downloaded again. */
+    fun forget(hash: String) {
+        failed -= hash
+    }
 
     /** `null` if it cannot be shown: the normal file card is used. */
     suspend fun thumb(hash: String, locator: String): ImageBitmap? {
@@ -76,11 +80,15 @@ class ImageLoader(private val resolver: ContentResolver) {
         private const val FULL_SIDE = 4_096
         private const val MAX_SOURCE_SIDE = 16_384
         private const val MAX_FILE_BYTES = 64L * 1024 * 1024
-        private val ALLOWED = setOf("image/png", "image/jpeg")
+        private val ALLOWED = setOf(
+            "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/x-ms-bmp",
+            "image/heic", "image/heif"
+        )
+        private val EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
 
         /** Cheap check by name, only to know whether it is worth trying. */
         fun looksLikeImage(name: String, sizeBytes: ULong?): Boolean =
             (sizeBytes ?: 0u) <= MAX_FILE_BYTES.toULong() &&
-                name.substringAfterLast('.', "").lowercase() in setOf("png", "jpg", "jpeg")
+                name.substringAfterLast('.', "").lowercase() in EXTENSIONS
     }
 }

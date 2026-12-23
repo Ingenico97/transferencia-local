@@ -10,8 +10,8 @@ import android.provider.MediaStore
 import androidx.core.content.IntentCompat
 import java.io.IOException
 
-/** What another app sent with "Compartir", waiting for the person to confirm. */
-data class IncomingShare(val files: List<SharedFile>, val text: String?)
+/** What another app sent with "Compartir". [problem] is what had to be left out, for the person. */
+data class IncomingShare(val files: List<SharedFile>, val text: String?, val problem: String?)
 
 data class SharedFile(val uri: Uri, val name: String)
 
@@ -41,14 +41,30 @@ object IncomingShares {
                 .orEmpty()
             else -> return null
         }
-        val files = uris
+        val valid = uris
             .filter { isAcceptable(it.scheme, it.authority, context.packageName) }
             .distinct()
+        val files = valid
             .take(MAX_FILES)
             .map { SharedFile(it, nameOf(it)) }
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
-            ?.takeIf { it.isNotEmpty() && it.toByteArray().size <= MAX_TEXT_BYTES }
-        return if (files.isEmpty() && text == null) null else IncomingShare(files, text)
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val textPart = text?.let(::ofText)
+        val problem = when {
+            valid.size > MAX_FILES -> "Se enviaron los primeros $MAX_FILES archivos de ${valid.size}. Comparte el resto aparte."
+            uris.size > valid.size -> "La otra app no dio acceso a ${uris.size - valid.size} de los archivos."
+            else -> textPart?.problem
+        }
+        return if (files.isEmpty() && textPart?.text == null && problem == null) {
+            null
+        } else {
+            IncomingShare(files, textPart?.text, problem)
+        }
+    }
+
+    fun ofText(text: String): IncomingShare = if (text.toByteArray().size <= MAX_TEXT_BYTES) {
+        IncomingShare(emptyList(), text, null)
+    } else {
+        IncomingShare(emptyList(), null, "El texto es demasiado largo para un mensaje (máximo 64 KiB).")
     }
 
     /**

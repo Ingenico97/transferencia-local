@@ -726,3 +726,14 @@ winget install Google.OSVScanner
 --------------------------------------------------------------------------------
 
 *Drafted with Elephant-Goldfish Model (EGM)*
+
+---
+
+## Cambios de la v0.3.0
+
+La v0.3.0 reemplaza dos límites de este documento, sin cambiar los mensajes del protocolo ni `DB_SCHEMA_VERSION`:
+
+*   **Borrado local.** El registro conserva `msg_id`, `origin_device` y `origin_seq`, porque la sincronización exige secuencias sin huecos, pero su contenido pasa a ser `DELETED_MARK`. Eso es lo que recibe quien se sincroniza después. Si se encuentran la marca y el original, cada equipo conserva lo suyo. La v0.2.0 muestra la marca como «Mensaje borrado».
+*   **Segundo plano en Android.** Un servicio en primer plano opcional (`connectedDevice`) mantiene el motor activo; el `ChatViewModel` vive en `TransferApp`, no en la pantalla.
+*   **Confirmaciones.** Tras recibir, un equipo envía un `DeltaRequest` con su vector de versiones. Quien no tiene nada nuevo no responde, y quien lo recibe sabe qué mensajes propios llegaron. Un archivo se da por entregado con `BlobAvailable`; si la conexión se corta justo antes, basta con que QUIC haya confirmado todos sus bytes. La v0.2.0 no confirma al recibir: su entrega se conoce al reconectarse.
+*   **Tablas nuevas**, que se crean al abrir una base anterior y que la v0.2.0 ignora: `peer_acks`, `blob_receipts`, `cancelled_blobs` y `nicknames`.

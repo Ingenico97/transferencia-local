@@ -245,7 +245,7 @@ fn render_host_section(
                 );
                 ui.add_space(8.0);
 
-                ui.label(RichText::new("← Escanea este código con la app de Android (recomendado)").strong());
+                ui.label(RichText::new("Escanea este código con la app de Android (recomendado)").strong());
                 ui.add_space(8.0);
                 ui.small("Si no puedes escanear, escribe estos datos en el otro equipo:");
                 ui.label("Dirección de emparejamiento (IP:puerto):");
@@ -410,7 +410,7 @@ fn render_peers_section(
                 } else {
                     (Color32::GRAY, "Desconectado")
                 };
-                ui.colored_label(dot_color, "●");
+                ui.colored_label(dot_color, "⏺");
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&peer.display_name).strong());
@@ -497,7 +497,7 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgba_unmultiplied(230, 160, 40, 35))
                 .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(200, 120, 20), SHARED_HISTORY_NOTICE);
+                    ui.label(RichText::new(SHARED_HISTORY_NOTICE).strong());
                     if pending.previously_revoked {
                         ui.add_space(4.0);
                         ui.colored_label(
@@ -558,6 +558,17 @@ mod tests {
         assert_eq!(img.pixels[0], Color32::WHITE);
         // Must contain dark QR modules as well.
         assert!(img.pixels.contains(&Color32::BLACK));
+    }
+
+    #[test]
+    fn symbols_used_in_the_interface_exist_in_the_bundled_fonts() {
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for (symbol, size) in [('⏺', 14.0), ('✖', 10.0), ('«', 14.0), ('·', 10.0)] {
+                let font = egui::FontId::proportional(size);
+                assert!(ctx.fonts(|f| f.has_glyph(&font, symbol)), "{symbol}");
+            }
+        });
     }
 
     #[test]

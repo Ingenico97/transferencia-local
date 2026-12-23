@@ -896,7 +896,7 @@ impl RunningApp {
                         } else {
                             Color32::GRAY
                         };
-                        let badge_text = format!("● {}", peer.display_name);
+                        let badge_text = format!("⏺ {}", peer.display_name);
                         let resp = ui.colored_label(dot_color, badge_text);
                         resp.on_hover_text(if peer.online {
                             "Conectado en la red local (mTLS)"
@@ -985,7 +985,7 @@ impl RunningApp {
                     ui.horizontal(|ui| {
                         ui.colored_label(fg, &banner.text);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("✖").clicked() {
                                 self.banner = None;
                             }
                         });

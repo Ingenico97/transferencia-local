@@ -21,8 +21,8 @@ pub use identity::{
     load_tls_credentials, GeneratedIdentity,
 };
 pub use pairing::{
-    compute_pairing_hmac, compute_sas_code, derive_manual_code, export_pairing_ekm, format_qr_uri,
-    generate_pairing_token, normalize_manual_code, parse_qr_uri, verify_pairing_hmac,
+    derive_manual_code, export_pairing_ekm, format_qr_uri,
+    generate_pairing_token, normalize_manual_code, parse_qr_uri,
     PairedPeerInfo, PairingPayload, ParsedQrUri, PAIRING_EXPORTER_LABEL, PAIRING_IP_COOLDOWN,
 };
 pub use protocol::{
@@ -38,9 +38,10 @@ pub use sync_engine::{
 pub use tls::{
     build_pairing_manual_client_config, build_pairing_qr_client_config,
     build_pairing_server_config, build_pairing_transport_config, build_sync_client_config,
-    build_sync_server_config, build_sync_transport_config, ring_crypto_provider, TrustStore,
+    build_sync_server_config, build_sync_transport_config, negotiated_sync_v2, ring_crypto_provider,
+    TrustStore,
     TrustedCertEntry, FIXED_SNI, KEEP_ALIVE_INTERVAL, MAX_CONCURRENT_BIDI_STREAMS,
     MAX_CONCURRENT_UNI_STREAMS, MAX_IDLE_TIMEOUT, PAIRING_ALPN, RECEIVE_WINDOW, SEND_WINDOW,
-    STREAM_RECEIVE_WINDOW, SYNC_ALPN,
+    STREAM_RECEIVE_WINDOW, SYNC_ALPN, SYNC_ALPN_V2,
 };
-pub use transfer::{compute_reader_tail_blake3, hash_blob_reader, DownloadOutcome, TransferManager};
+pub use transfer::{compute_reader_tail_blake3, hash_blob_reader, DownloadOutcome, TransferConfig, TransferManager};

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use core_storage::{
-    check_free_space, compute_file_tail_blake3, hash_file, now_unix_ms, part_file_name,
-    sanitize_filename, sanitize_mime_type, write_chunk_at, AttachmentMeta, BlobState, DeviceId,
-    LocalBlobEntry, Storage, CHUNK_SIZE_BYTES, MAX_CONCURRENT_BLOB_STREAMS, MAX_FILE_SIZE_BYTES,
+    available_space, check_free_space_with_reserve, compute_file_tail_blake3, hash_file, now_unix_ms, part_file_name,
+    same_volume, sanitize_filename, sanitize_mime_type, write_chunk_at, AttachmentMeta, BlobState, DeviceId,
+    LocalBlobEntry, Storage, CHUNK_SIZE_BYTES, DISK_RESERVE_BYTES, MAX_CONCURRENT_BLOB_STREAMS, MAX_FILE_SIZE_BYTES,
     MAX_RESUME_RESETS,
 };
 use quinn::{Connection, RecvStream, SendStream};
@@ -28,6 +28,43 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MIN_BYTES: u64 = 1_048_576; // 1 MiB
 const PARTIAL_DB_PERSIST_BYTES: u64 = 1_048_576; // persist .part progress every 1 MiB & on abort
 
+const DISK_RECHECK_BYTES: u64 = 16_777_216; // re-check free space every 16 MiB
+
+/// Limits applied to every blob stream. Defaults are used in production; tests shorten them.
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    /// Free space that downloads must always leave untouched.
+    pub disk_reserve_bytes: u64,
+    /// Longest wait for the peer to answer a blob request.
+    pub response_timeout: Duration,
+    /// Longest pause tolerated in the middle of a transfer, in either direction.
+    pub stall_timeout: Duration,
+    /// How long an upload waits for a free slot before answering `Busy`.
+    pub upload_slot_wait: Duration,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            disk_reserve_bytes: DISK_RESERVE_BYTES,
+            response_timeout: Duration::from_secs(30),
+            stall_timeout: Duration::from_secs(45),
+            upload_slot_wait: Duration::from_secs(10),
+        }
+    }
+}
+
+/// What a peer last told us about a blob it could not serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerMark {
+    /// It does not have the blob.
+    Unavailable,
+    /// It is still receiving the blob itself.
+    NotYet,
+    /// Its file no longer matches the announced hash.
+    Changed,
+}
+
 /// Outcome of attempting to download a blob from a single peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadOutcome {
@@ -37,6 +74,12 @@ pub enum DownloadOutcome {
     AlreadyInProgress,
     /// Peer reported `Unavailable` (recorded in per-peer negative cache).
     PeerUnavailable,
+    /// Peer knows the attachment but is still receiving it.
+    PeerNotReady,
+    /// Peer has every upload slot taken.
+    PeerBusy,
+    /// The peer's copy no longer matches the announced hash.
+    SourceChanged,
     /// Blob verified with full-file `BLAKE3` and published via [`BlobSink::publish_verified_blob`].
     Published(String),
 }
@@ -65,20 +108,25 @@ impl Drop for ActiveTransferGuard {
 }
 
 type BlobLockMap = Arc<Mutex<HashMap<[u8; 32], Arc<Mutex<()>>>>>;
-type NegativePeerCache = Arc<RwLock<HashSet<([u8; 32], DeviceId)>>>;
+type PeerMarks = Arc<RwLock<HashMap<([u8; 32], DeviceId), PeerMark>>>;
 
 /// Manages bounded-memory streaming blob uploads & downloads, per-`blake3` staging locks,
-/// global stream concurrency (`MAX_CONCURRENT_BLOB_STREAMS = 2`), O(1) `.part` resume,
+/// stream concurrency (`MAX_CONCURRENT_BLOB_STREAMS = 2` in each direction), O(1) `.part` resume,
 /// and the in-memory per-peer negative cache.
+///
+/// Uploads and downloads have separate slots: with a shared pool, two devices sending to each
+/// other could each hold every slot while waiting for the other one forever.
 pub struct TransferManager {
     storage: Arc<Storage>,
     blob_sink: Arc<dyn BlobSink>,
     staging_dir: PathBuf,
     events_tx: broadcast::Sender<EngineEvent>,
-    stream_semaphore: Arc<Semaphore>,
+    config: TransferConfig,
+    upload_slots: Arc<Semaphore>,
+    download_slots: Arc<Semaphore>,
     active_transfers: Arc<AtomicU32>,
     blob_locks: BlobLockMap,
-    negative_cache: NegativePeerCache,
+    peer_marks: PeerMarks,
 }
 
 impl TransferManager {
@@ -88,15 +136,33 @@ impl TransferManager {
         staging_dir: PathBuf,
         events_tx: broadcast::Sender<EngineEvent>,
     ) -> Self {
+        Self::with_config(
+            storage,
+            blob_sink,
+            staging_dir,
+            events_tx,
+            TransferConfig::default(),
+        )
+    }
+
+    pub fn with_config(
+        storage: Arc<Storage>,
+        blob_sink: Arc<dyn BlobSink>,
+        staging_dir: PathBuf,
+        events_tx: broadcast::Sender<EngineEvent>,
+        config: TransferConfig,
+    ) -> Self {
         Self {
             storage,
             blob_sink,
             staging_dir,
             events_tx,
-            stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_STREAMS)),
+            config,
+            upload_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_STREAMS)),
+            download_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_STREAMS)),
             active_transfers: Arc::new(AtomicU32::new(0)),
             blob_locks: Arc::new(Mutex::new(HashMap::new())),
-            negative_cache: Arc::new(RwLock::new(HashSet::new())),
+            peer_marks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -104,92 +170,193 @@ impl TransferManager {
         self.active_transfers.load(Ordering::SeqCst)
     }
 
-    /// Returns `true` if `(blake3, peer_id)` previously returned `Unavailable` in this session.
+    /// Returns `true` if asking `peer_id` for `blake3` again in this session is pointless.
     pub fn is_peer_unavailable(&self, blake3: &[u8; 32], peer_id: &DeviceId) -> bool {
-        self.negative_cache
+        matches!(
+            self.peer_mark(blake3, peer_id),
+            Some(PeerMark::Unavailable | PeerMark::Changed)
+        )
+    }
+
+    fn peer_mark(&self, blake3: &[u8; 32], peer_id: &DeviceId) -> Option<PeerMark> {
+        self.peer_marks
             .read()
-            .map(|g| g.contains(&(*blake3, *peer_id)))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|g| g.get(&(*blake3, *peer_id)).copied())
+    }
+
+    fn set_peer_mark(&self, blake3: [u8; 32], peer_id: DeviceId, mark: PeerMark) {
+        if let Ok(mut guard) = self.peer_marks.write() {
+            guard.insert((blake3, peer_id), mark);
+        }
     }
 
     /// Record that `peer_id` does not have `blake3`.
     pub fn mark_peer_unavailable(&self, blake3: [u8; 32], peer_id: DeviceId) {
-        if let Ok(mut guard) = self.negative_cache.write() {
-            guard.insert((blake3, peer_id));
-        }
+        self.set_peer_mark(blake3, peer_id, PeerMark::Unavailable);
     }
 
-    /// Clear all per-peer negative cache entries for `blake3` (invoked by `retry_blob_download`).
+    /// Clear all per-peer marks for `blake3` (invoked by `retry_blob_download`).
     pub fn clear_negative_cache_for(&self, blake3: &[u8; 32]) {
-        if let Ok(mut guard) = self.negative_cache.write() {
-            guard.retain(|(hash, _)| hash != blake3);
+        if let Ok(mut guard) = self.peer_marks.write() {
+            guard.retain(|(hash, _), _| hash != blake3);
         }
     }
 
-    /// Clear all negative cache entries for a revoked peer.
+    /// Clear all marks for a revoked peer.
     pub fn clear_negative_cache_for_peer(&self, peer_id: &DeviceId) {
-        if let Ok(mut guard) = self.negative_cache.write() {
-            guard.retain(|(_, id)| id != peer_id);
+        if let Ok(mut guard) = self.peer_marks.write() {
+            guard.retain(|(_, id), _| id != peer_id);
         }
     }
 
-    /// If EVERY currently trusted peer has reported `Unavailable` for `blake3`, transition
-    /// the local blob entry to [`BlobState::UnavailableAtSource`] and emit an event.
+    /// Forget "does not have it" answers when a peer reconnects: it may have received the blob in
+    /// the meantime. A changed source file stays marked until the user retries or it is re-sent.
+    pub fn clear_transient_marks_for_peer(&self, peer_id: &DeviceId) {
+        if let Ok(mut guard) = self.peer_marks.write() {
+            guard.retain(|(_, id), mark| id != peer_id || *mark == PeerMark::Changed);
+        }
+    }
+
+    /// `peer_id` announced that it now holds `blake3`.
+    pub fn clear_mark(&self, blake3: &[u8; 32], peer_id: &DeviceId) {
+        if let Ok(mut guard) = self.peer_marks.write() {
+            guard.remove(&(*blake3, *peer_id));
+        }
+    }
+
+    /// Settle the visible state of a blob nobody can serve right now:
+    /// - [`BlobState::SourceChanged`] as soon as a peer served different bytes, or
+    /// - [`BlobState::UnavailableAtSource`] once EVERY trusted peer said it does not have it.
+    async fn settle_unavailable(
+        &self,
+        blake3: [u8; 32],
+        size_bytes: u64,
+        only_if_changed: bool,
+    ) -> Result<bool, SyncError> {
+        let storage = Arc::clone(&self.storage);
+        let peer_marks = Arc::clone(&self.peer_marks);
+
+        let new_state = tokio::task::spawn_blocking(move || -> Result<Option<BlobState>, SyncError> {
+            let existing = storage.get_blob(&blake3)?.map(|e| e.state);
+            // Never downgrade an already available blob.
+            if existing == Some(BlobState::Available) {
+                return Ok(None);
+            }
+
+            let trusted = storage.trusted_peers()?;
+            let marks: Vec<Option<PeerMark>> = {
+                let guard = peer_marks
+                    .read()
+                    .map_err(|_| SyncError::Network("peer marks poisoned".into()))?;
+                trusted
+                    .iter()
+                    .map(|p| guard.get(&(blake3, p.device_id)).copied())
+                    .collect()
+            };
+
+            let state = if marks.contains(&Some(PeerMark::Changed)) {
+                BlobState::SourceChanged
+            } else if !only_if_changed
+                && !marks.is_empty()
+                && marks.iter().all(|m| *m == Some(PeerMark::Unavailable))
+            {
+                BlobState::UnavailableAtSource
+            } else {
+                return Ok(None);
+            };
+            if existing.as_ref() == Some(&state) {
+                return Ok(None);
+            }
+
+            storage.upsert_blob(&LocalBlobEntry {
+                blake3,
+                size_bytes,
+                local_locator: String::new(),
+                state: state.clone(),
+                updated_at_ms: now_unix_ms(),
+            })?;
+            Ok(Some(state))
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+
+        let Some(state) = new_state else {
+            return Ok(false);
+        };
+        let _ = self.events_tx.send(EngineEvent::BlobStateChanged {
+            blake3,
+            state,
+            local_locator: None,
+        });
+        Ok(true)
+    }
+
+    /// If EVERY currently trusted peer reported it cannot serve `blake3`, transition the local
+    /// blob entry accordingly and emit an event.
     pub async fn evaluate_unavailable_at_source(
         &self,
         blake3: [u8; 32],
         size_bytes: u64,
     ) -> Result<bool, SyncError> {
-        let storage = Arc::clone(&self.storage);
-        let negative_cache = Arc::clone(&self.negative_cache);
+        self.settle_unavailable(blake3, size_bytes, false).await
+    }
 
-        let became_unavailable = tokio::task::spawn_blocking(move || -> Result<bool, SyncError> {
-            // Never downgrade an already available blob.
-            if let Some(existing) = storage.get_blob(&blake3)? {
-                if existing.state == BlobState::Available {
-                    return Ok(false);
+    /// Show the attachment as changed at its source if any peer served different bytes.
+    pub async fn settle_source_changed(
+        &self,
+        blake3: [u8; 32],
+        size_bytes: u64,
+    ) -> Result<bool, SyncError> {
+        self.settle_unavailable(blake3, size_bytes, true).await
+    }
+
+    /// `true` if this device still expects to receive `blake3` from someone other than
+    /// `requester`. Ignoring the requester (and peers that are waiting too) prevents devices from
+    /// waiting for each other forever once the source is gone.
+    fn is_expecting(
+        storage: &Storage,
+        peer_marks: &PeerMarks,
+        blake3: &[u8; 32],
+        requester: &DeviceId,
+    ) -> bool {
+        let Ok(trusted) = storage.trusted_peers() else {
+            return false;
+        };
+        let Ok(marks) = peer_marks.read() else {
+            return false;
+        };
+        trusted
+            .iter()
+            .any(|p| p.device_id != *requester && !marks.contains_key(&(*blake3, p.device_id)))
+    }
+
+    /// Verify that `remaining` more bytes in staging plus the final `total` byte copy in the
+    /// destination folder leave the reserve untouched.
+    fn check_space_blocking(
+        staging_dir: &Path,
+        sink: &dyn BlobSink,
+        remaining: u64,
+        total: u64,
+        reserve: u64,
+    ) -> Result<(), SyncError> {
+        match sink.destination_dir() {
+            Some(dest) if !same_volume(staging_dir, &dest) => {
+                check_free_space_with_reserve(staging_dir, remaining, reserve)?;
+                // A destination we cannot inspect (e.g. unplugged drive) fails on publish instead.
+                if available_space(&dest).is_ok() {
+                    check_free_space_with_reserve(&dest, total, reserve)?;
                 }
             }
-
-            let trusted = storage.trusted_peers()?;
-            if trusted.is_empty() {
-                return Ok(false);
+            _ => {
+                check_free_space_with_reserve(
+                    staging_dir,
+                    remaining.saturating_add(total),
+                    reserve,
+                )?;
             }
-
-            let all_reported = {
-                let guard = negative_cache
-                    .read()
-                    .map_err(|_| SyncError::Network("negative cache poisoned".into()))?;
-                trusted
-                    .iter()
-                    .all(|p| guard.contains(&(blake3, p.device_id)))
-            };
-
-            if !all_reported {
-                return Ok(false);
-            }
-
-            let entry = LocalBlobEntry {
-                blake3,
-                size_bytes,
-                local_locator: String::new(),
-                state: BlobState::UnavailableAtSource,
-                updated_at_ms: now_unix_ms(),
-            };
-            storage.upsert_blob(&entry)?;
-            Ok(true)
-        })
-        .await
-        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
-
-        if became_unavailable {
-            let _ = self.events_tx.send(EngineEvent::BlobStateChanged {
-                blake3,
-                state: BlobState::UnavailableAtSource,
-                local_locator: None,
-            });
         }
-        Ok(became_unavailable)
+        Ok(())
     }
 
     async fn acquire_blob_lock(&self, blake3: [u8; 32]) -> Arc<Mutex<()>> {
@@ -199,17 +366,25 @@ impl TransferManager {
         Arc::clone(map.entry(blake3).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
-    /// Serve an incoming blob request stream on `localchat/1`.
+    /// Serve an incoming blob request stream.
     ///
-    /// Serves `Unavailable` whenever the local blob is missing, `Partial`, `UnavailableAtSource`,
-    /// or its backing file was moved/deleted/resized externally.
+    /// Never serves partial content. `peer_is_v2` tells whether the peer understands the more
+    /// precise `NotYet` / `Busy` / `Changed` answers; v0.1.0 peers get `Unavailable` instead.
     pub async fn handle_incoming_blob_stream(
         self: Arc<Self>,
         mut send: SendStream,
         mut recv: RecvStream,
+        requester: DeviceId,
+        peer_is_v2: bool,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        let req = match read_frame::<_, BlobRequest>(&mut recv).await {
+        let request = tokio::time::timeout(
+            self.config.response_timeout,
+            read_frame::<_, BlobRequest>(&mut recv),
+        )
+        .await
+        .unwrap_or_else(|_| Err(FrameError::Transport("request timed out".into())));
+        let req = match request {
             Ok(r) => r,
             Err(FrameError::CleanEof) => return,
             Err(FrameError::Protocol { code, message }) => {
@@ -237,6 +412,7 @@ impl TransferManager {
         // Lookup blob metadata and open reader + validate offset and O(1) trailing 64 KiB hash.
         let storage = Arc::clone(&self.storage);
         let blob_sink = Arc::clone(&self.blob_sink);
+        let peer_marks = Arc::clone(&self.peer_marks);
         let req_clone = req.clone();
 
         enum PrepResult {
@@ -249,12 +425,31 @@ impl TransferManager {
         }
 
         let prep = tokio::task::spawn_blocking(move || -> PrepResult {
+            let not_yet_or_unavailable = || {
+                let expecting = peer_is_v2
+                    && Self::is_expecting(&storage, &peer_marks, &req_clone.blake3, &requester);
+                PrepResult::Respond(if expecting {
+                    BlobResponse::NotYet
+                } else {
+                    BlobResponse::Unavailable
+                })
+            };
             let entry = match storage.get_blob(&req_clone.blake3) {
                 Ok(Some(e)) => e,
+                Ok(None)
+                    if matches!(
+                        storage.find_attachment_by_blake3(&req_clone.blake3),
+                        Ok(Some(_))
+                    ) =>
+                {
+                    return not_yet_or_unavailable();
+                }
                 _ => return PrepResult::Respond(BlobResponse::Unavailable),
             };
 
-            // Partial and UnavailableAtSource MUST serve Unavailable.
+            if matches!(entry.state, BlobState::Partial { .. }) {
+                return not_yet_or_unavailable();
+            }
             if entry.state != BlobState::Available || entry.local_locator.is_empty() {
                 return PrepResult::Respond(BlobResponse::Unavailable);
             }
@@ -273,7 +468,11 @@ impl TransferManager {
             }
             if total_size != entry.size_bytes {
                 // Backing file changed on disk; refuse to serve mismatched content.
-                return PrepResult::Respond(BlobResponse::Unavailable);
+                return PrepResult::Respond(if peer_is_v2 {
+                    BlobResponse::Changed
+                } else {
+                    BlobResponse::Unavailable
+                });
             }
             if req_clone.offset > total_size {
                 return PrepResult::Respond(BlobResponse::InvalidOffset);
@@ -317,13 +516,18 @@ impl TransferManager {
             }
         };
 
-        // Acquire global concurrency permit (max 2 concurrent blob streams across the node).
+        // Wait briefly for an upload slot; the peer releases its own slot and asks again if busy.
         let _permit = tokio::select! {
             _ = shutdown_rx.changed() => {
                 let _ = send.reset(quinn::VarInt::from_u32(0));
                 return;
             }
-            res = self.stream_semaphore.clone().acquire_owned() => {
+            _ = tokio::time::sleep(self.config.upload_slot_wait), if peer_is_v2 => {
+                let _ = write_frame(&mut send, &BlobResponse::Busy).await;
+                let _ = send.finish();
+                return;
+            }
+            res = self.upload_slots.clone().acquire_owned() => {
                 match res {
                     Ok(p) => p,
                     Err(_) => return,
@@ -380,15 +584,22 @@ impl TransferManager {
                     return;
                 }
                 Ok(n) => {
-                    let write_fut = send.write_all(&buf[..n]);
+                    let write_fut =
+                        tokio::time::timeout(self.config.stall_timeout, send.write_all(&buf[..n]));
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
                             let _ = send.reset(quinn::VarInt::from_u32(0));
                             return;
                         }
                         res = write_fut => {
-                            if res.is_err() {
-                                return;
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => return,
+                                Err(_) => {
+                                    debug!("peer stopped reading a blob; releasing the slot");
+                                    let _ = send.reset(quinn::VarInt::from_u32(0));
+                                    return;
+                                }
                             }
                         }
                     }
@@ -483,12 +694,15 @@ impl TransferManager {
             }
         }
 
-        // Acquire global concurrency semaphore permit (max 2 concurrent blob streams).
+        // Acquire a download slot (max 2 concurrent downloads).
         let _permit = tokio::select! {
             _ = shutdown_rx.changed() => {
                 return Err(SyncError::Network("download cancelled on shutdown".into()));
             }
-            res = self.stream_semaphore.clone().acquire_owned() => {
+            _ = conn.closed() => {
+                return Err(SyncError::Network("connection closed while waiting for a slot".into()));
+            }
+            res = self.download_slots.clone().acquire_owned() => {
                 res.map_err(|_| SyncError::Network("transfer semaphore closed".into()))?
             }
         };
@@ -510,6 +724,8 @@ impl TransferManager {
             let staging_dir_clone = self.staging_dir.clone();
             let part_path_clone = part_path.clone();
             let expected_size = meta.size_bytes;
+            let sink = Arc::clone(&self.blob_sink);
+            let reserve = self.config.disk_reserve_bytes;
 
             let (offset, tail_blake3) = tokio::task::spawn_blocking(
                 move || -> Result<(u64, Option<[u8; 32]>), SyncError> {
@@ -537,7 +753,13 @@ impl TransferManager {
                     }
 
                     let remaining = expected_size.saturating_sub(offset);
-                    check_free_space(&staging_dir_clone, remaining)?;
+                    Self::check_space_blocking(
+                        &staging_dir_clone,
+                        &*sink,
+                        remaining,
+                        expected_size,
+                        reserve,
+                    )?;
 
                     let tail = if offset > 0 {
                         Some(compute_file_tail_blake3(&part_path_clone, offset)?)
@@ -552,9 +774,9 @@ impl TransferManager {
             .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
 
             // Open dedicated QUIC bidirectional stream for this blob attempt.
-            let (mut send, mut recv) = conn
-                .open_bi()
+            let (mut send, mut recv) = tokio::time::timeout(self.config.response_timeout, conn.open_bi())
                 .await
+                .map_err(|_| SyncError::Network("opening a blob stream timed out".into()))?
                 .map_err(|e| SyncError::Network(format!("failed to open blob stream: {e}")))?;
 
             write_frame(
@@ -572,6 +794,10 @@ impl TransferManager {
                 _ = shutdown_rx.changed() => {
                     let _ = recv.stop(quinn::VarInt::from_u32(0));
                     return Err(SyncError::Network("download cancelled on shutdown".into()));
+                }
+                _ = tokio::time::sleep(self.config.response_timeout) => {
+                    let _ = recv.stop(quinn::VarInt::from_u32(0));
+                    return Err(SyncError::Network("peer did not answer the blob request".into()));
                 }
                 res = read_frame::<_, BlobResponse>(&mut recv) => {
                     res.map_err(|e| {
@@ -591,6 +817,16 @@ impl TransferManager {
                         .await;
                     return Ok(DownloadOutcome::PeerUnavailable);
                 }
+                BlobResponse::NotYet => {
+                    self.set_peer_mark(meta.blake3, peer_id, PeerMark::NotYet);
+                    return Ok(DownloadOutcome::PeerNotReady);
+                }
+                BlobResponse::Busy => return Ok(DownloadOutcome::PeerBusy),
+                BlobResponse::Changed => {
+                    self.discard_changed_part(&part_path).await;
+                    self.set_peer_mark(meta.blake3, peer_id, PeerMark::Changed);
+                    return Ok(DownloadOutcome::SourceChanged);
+                }
                 BlobResponse::SizeExceeded => {
                     return Err(SyncError::LimitExceeded(
                         "peer reported SizeExceeded".into(),
@@ -607,20 +843,25 @@ impl TransferManager {
                             .await?;
                         continue;
                     }
-                    let msg = format!(
+                    let _ = self.events_tx.send(EngineEvent::Warning {
+                        message: format!("No se pudo reanudar la descarga de «{}».", meta.original_name),
+                    });
+                    return Err(SyncError::Network(format!(
                         "blob {} exceeded MAX_RESUME_RESETS ({MAX_RESUME_RESETS})",
                         hex::encode(&meta.blake3[..6])
-                    );
-                    let _ = self.events_tx.send(EngineEvent::Warning {
-                        message: msg.clone(),
-                    });
-                    return Err(SyncError::Network(msg));
+                    )));
                 }
                 BlobResponse::Ok {
                     total_size,
                     start_offset,
                 } => {
-                    if total_size != meta.size_bytes || start_offset != offset {
+                    if total_size != meta.size_bytes {
+                        let _ = recv.stop(quinn::VarInt::from_u32(0));
+                        self.discard_changed_part(&part_path).await;
+                        self.set_peer_mark(meta.blake3, peer_id, PeerMark::Changed);
+                        return Ok(DownloadOutcome::SourceChanged);
+                    }
+                    if start_offset != offset {
                         let _ = recv.stop(quinn::VarInt::from_u32(ERR_INVALID_FRAME));
                         if resets < MAX_RESUME_RESETS {
                             resets += 1;
@@ -635,7 +876,7 @@ impl TransferManager {
                         }
                         return Err(SyncError::Protocol {
                             code: ERR_INVALID_FRAME,
-                            message: "peer returned mismatched total_size or start_offset".into(),
+                            message: "peer returned a mismatched start_offset".into(),
                         });
                     }
 
@@ -668,8 +909,10 @@ impl TransferManager {
                             "full-file BLAKE3 verification failed for {}",
                             hex::encode(&meta.blake3[..6])
                         );
-                        if resets < MAX_RESUME_RESETS {
-                            resets += 1;
+                        // A resumed `.part` may mix bytes from two versions: start over once.
+                        // The stream itself is authenticated, so a whole copy that does not match
+                        // means the peer's file is no longer the one that was sent.
+                        if start_offset > 0 {
                             self.reset_part_file(
                                 &part_path,
                                 &staging_file_name,
@@ -679,16 +922,9 @@ impl TransferManager {
                             .await?;
                             continue;
                         }
-                        let part_rm = part_path.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = fs::remove_file(&part_rm);
-                        })
-                        .await;
-                        let msg = "downloaded file failed BLAKE3 integrity verification".to_string();
-                        let _ = self.events_tx.send(EngineEvent::Warning {
-                            message: msg.clone(),
-                        });
-                        return Err(SyncError::Network(msg));
+                        self.discard_changed_part(&part_path).await;
+                        self.set_peer_mark(meta.blake3, peer_id, PeerMark::Changed);
+                        return Ok(DownloadOutcome::SourceChanged);
                     }
 
                     // Re-sanitize locally (NEVER trust remote sanitized_name / mime_type).
@@ -734,6 +970,11 @@ impl TransferManager {
                 }
             }
         }
+    }
+
+    async fn discard_changed_part(&self, part_path: &Path) {
+        let part = part_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || fs::remove_file(part)).await;
     }
 
     async fn reset_part_file(
@@ -795,6 +1036,7 @@ impl TransferManager {
 
         let mut received = start_offset;
         let mut last_persisted = start_offset;
+        let mut last_space_check = start_offset;
         let mut last_progress_at = Instant::now() - PROGRESS_MIN_INTERVAL;
         let mut last_progress_bytes = start_offset;
         let mut net_buf = vec![0u8; CHUNK_SIZE_BYTES];
@@ -831,7 +1073,17 @@ impl TransferManager {
                     });
                     return Err(SyncError::Network("blob transfer aborted on shutdown".into()));
                 }
-                res = recv.read(&mut net_buf[..max_chunk]) => res,
+                res = tokio::time::timeout(
+                    self.config.stall_timeout,
+                    recv.read(&mut net_buf[..max_chunk]),
+                ) => res,
+            };
+            let read_res = match read_res {
+                Ok(res) => res.map_err(|e| e.to_string()),
+                Err(_) => {
+                    let _ = recv.stop(quinn::VarInt::from_u32(0));
+                    Err("peer stopped sending".to_string())
+                }
             };
 
             let n = match read_res {
@@ -893,6 +1145,32 @@ impl TransferManager {
                 last_persisted = received;
             }
 
+            // Other downloads or programs may be filling the disk meanwhile.
+            if received.saturating_sub(last_space_check) >= DISK_RECHECK_BYTES {
+                last_space_check = received;
+                let staging_dir = self.staging_dir.clone();
+                let sink = Arc::clone(&self.blob_sink);
+                let reserve = self.config.disk_reserve_bytes;
+                let space = tokio::task::spawn_blocking(move || {
+                    Self::check_space_blocking(
+                        &staging_dir,
+                        &*sink,
+                        total_size - received,
+                        total_size,
+                        reserve,
+                    )
+                })
+                .await
+                .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?;
+                if let Err(e) = space {
+                    let _ = recv.stop(quinn::VarInt::from_u32(0));
+                    Self::sync_and_drop_file(file).await;
+                    self.persist_partial(blake3, total_size, staging_file_name, received)
+                        .await;
+                    return Err(e);
+                }
+            }
+
             let now = Instant::now();
             if received < total_size
                 && (now.duration_since(last_progress_at) >= PROGRESS_MIN_INTERVAL
@@ -910,7 +1188,12 @@ impl TransferManager {
 
         // Verify no excess trailing bytes beyond `total_size`.
         let mut extra = [0u8; 1];
-        if let Ok(n) = AsyncReadExt::read(recv, &mut extra).await {
+        let tail_read = tokio::time::timeout(
+            self.config.stall_timeout,
+            AsyncReadExt::read(recv, &mut extra),
+        )
+        .await;
+        if let Ok(Ok(n)) = tail_read {
             if n > 0 {
                 let _ = recv.stop(quinn::VarInt::from_u32(ERR_LIMIT_EXCEEDED));
                 Self::sync_and_drop_file(file).await;

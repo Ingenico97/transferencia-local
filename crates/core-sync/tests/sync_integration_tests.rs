@@ -1,23 +1,22 @@
+mod common;
+
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use core_storage::{
-    now_unix_ms, part_file_name, publish_staging_to_dir, AttachmentMeta, BlobState, DeviceId,
+    now_unix_ms, part_file_name, AttachmentMeta, BlobState, DeviceId,
     LocalBlobEntry, MessageBody, MessageRecord, TrustedPeer, MAX_CONTROL_FRAME_BYTES,
     MAX_FILE_SIZE_BYTES, MAX_RESUME_RESETS, MAX_TEXT_MESSAGE_BYTES,
 };
 use core_sync::{
     build_pairing_manual_client_config, build_pairing_qr_client_config, build_sync_client_config,
     build_sync_server_config, cert_sha256, generate_ed25519_identity, read_frame, write_frame,
-    BlobReader, BlobRequest, BlobResponse, BlobSink, ControlMessage, DiscoveredPeer,
-    DownloadOutcome, EngineConfig, EngineEvent, LocalChatEngine, PairingMessage, PairingMode,
-    SinkError, TransferManager, TrustStore, ERR_LIMIT_EXCEEDED, ERR_PAIRING_AUTH_FAILED,
+    BlobRequest, BlobResponse, ControlMessage, DiscoveredPeer, DownloadOutcome, EngineEvent,
+    PairingMessage, PairingMode, TransferManager, TrustStore, ERR_LIMIT_EXCEEDED, ERR_PAIRING_AUTH_FAILED,
     ERR_PAIRING_BUSY, FIXED_SNI,
 };
 use quinn::{ConnectionError, Endpoint, VarInt};
@@ -28,364 +27,7 @@ use rcgen::{
 use tempfile::TempDir;
 use tokio::sync::{broadcast, watch};
 
-/// File-backed `BlobReader` that optionally tracks the minimum read offset for O(1) resume proofs.
-struct TrackedFileReader {
-    file: File,
-    len: u64,
-    min_offset_tracker: Option<Arc<AtomicU64>>,
-}
-
-impl BlobReader for TrackedFileReader {
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(ref tracker) = self.min_offset_tracker {
-            tracker.fetch_min(offset, Ordering::SeqCst);
-        }
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read(buf)
-    }
-
-    fn len(&self) -> u64 {
-        self.len
-    }
-}
-
-/// Test `BlobSink` writing published files into a temp inbox directory via `publish_staging_to_dir`.
-struct TestBlobSink {
-    inbox_dir: PathBuf,
-    min_offset_tracker: Arc<RwLock<Option<Arc<AtomicU64>>>>,
-}
-
-impl TestBlobSink {
-    fn new(inbox_dir: PathBuf) -> Self {
-        fs::create_dir_all(&inbox_dir).unwrap();
-        Self {
-            inbox_dir,
-            min_offset_tracker: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    fn track_reads(&self) -> Arc<AtomicU64> {
-        let tracker = Arc::new(AtomicU64::new(u64::MAX));
-        *self.min_offset_tracker.write().unwrap() = Some(Arc::clone(&tracker));
-        tracker
-    }
-}
-
-impl BlobSink for TestBlobSink {
-    fn publish_verified_blob(
-        &self,
-        staging_path: &Path,
-        sanitized_name: &str,
-        _mime_type: &str,
-        blake3: &[u8; 32],
-    ) -> Result<String, SinkError> {
-        let dest = publish_staging_to_dir(staging_path, &self.inbox_dir, sanitized_name, blake3)
-            .map_err(|e| SinkError::Io(e.to_string()))?;
-        Ok(dest.to_string_lossy().to_string())
-    }
-
-    fn blob_exists_with_size(&self, local_locator: &str, expected_size: u64) -> bool {
-        fs::metadata(local_locator)
-            .map(|m| m.is_file() && m.len() == expected_size)
-            .unwrap_or(false)
-    }
-
-    fn open_blob_reader(&self, local_locator: &str) -> Result<Box<dyn BlobReader>, SinkError> {
-        let file = File::open(local_locator)?;
-        let len = file.metadata()?.len();
-        let tracker = self.min_offset_tracker.read().unwrap().clone();
-        Ok(Box::new(TrackedFileReader {
-            file,
-            len,
-            min_offset_tracker: tracker,
-        }))
-    }
-
-    fn resolve_source_meta(&self, source_locator: &str) -> Result<u64, SinkError> {
-        let meta = fs::metadata(source_locator)?;
-        if !meta.is_file() {
-            return Err(SinkError::NotFound("source is not a file".into()));
-        }
-        Ok(meta.len())
-    }
-}
-
-struct TestNode {
-    _tmp: TempDir,
-    staging_dir: PathBuf,
-    inbox_dir: PathBuf,
-    sink: Arc<TestBlobSink>,
-    engine: LocalChatEngine,
-}
-
-impl TestNode {
-    fn new(name: &str) -> Self {
-        Self::with_config(name, |_| {})
-    }
-
-    fn with_config(name: &str, f: impl FnOnce(&mut EngineConfig)) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let data_dir = tmp.path().join("data");
-        let staging_dir = tmp.path().join("staging");
-        let inbox_dir = tmp.path().join("inbox");
-        let sink = Arc::new(TestBlobSink::new(inbox_dir.clone()));
-
-        let mut cfg = EngineConfig::new(data_dir, staging_dir.clone(), name);
-        cfg.sync_port = Some(0);
-        cfg.bind_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        cfg.advertise_ip = Some("127.0.0.1".to_string());
-        cfg.enable_mdns = false;
-        f(&mut cfg);
-
-        let engine = LocalChatEngine::new(cfg, Arc::clone(&sink) as Arc<dyn BlobSink>).unwrap();
-        Self {
-            _tmp: tmp,
-            staging_dir,
-            inbox_dir,
-            sink,
-            engine,
-        }
-    }
-
-    fn device_id(&self) -> DeviceId {
-        self.engine.local_info().device_id
-    }
-
-    fn sync_addr(&self) -> SocketAddr {
-        SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            self.engine.local_info().sync_port,
-        )
-    }
-}
-
-async fn wait_for_event<F, T>(rx: &mut broadcast::Receiver<EngineEvent>, timeout: Duration, mut pred: F) -> T
-where
-    F: FnMut(EngineEvent) -> Option<T>,
-{
-    tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok(evt) => {
-                    if let Some(val) = pred(evt) {
-                        return val;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => panic!("event channel closed"),
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for expected EngineEvent")
-}
-
-/// Pair two running nodes via real QR pairing + mutual SAS verification.
-async fn pair_nodes_via_qr(host: &TestNode, client: &TestNode) {
-    let mut host_rx = host.engine.subscribe();
-    let mut client_rx = client.engine.subscribe();
-
-    let payload = host.engine.start_pairing().await.unwrap();
-    let client_sid = client.engine.pair_with_qr(&payload.qr_uri).await.unwrap();
-
-    let (host_sas, client_sas) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PairingConfirmationNeeded {
-                session_id,
-                sas_code,
-                ..
-            } if session_id == payload.session_id => Some(sas_code),
-            _ => None,
-        }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PairingConfirmationNeeded {
-                session_id,
-                sas_code,
-                ..
-            } if session_id == client_sid => Some(sas_code),
-            _ => None,
-        })
-    );
-    assert_eq!(host_sas, client_sas, "host and client SAS must match");
-
-    host.engine
-        .confirm_pairing(&payload.session_id, true)
-        .await
-        .unwrap();
-    client.engine.confirm_pairing(&client_sid, true).await.unwrap();
-
-    let (host_ok, client_ok) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PairingFinished {
-                session_id,
-                success,
-                ..
-            } if session_id == payload.session_id => Some(success),
-            _ => None,
-        }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PairingFinished {
-                session_id,
-                success,
-                ..
-            } if session_id == client_sid => Some(success),
-            _ => None,
-        })
-    );
-    assert!(host_ok && client_ok);
-}
-
-/// Connect two already-paired, running nodes by injecting each other's loopback sync address
-/// and waiting until both observe the other online.
-async fn connect_paired_nodes(a: &TestNode, b: &TestNode) {
-    let mut a_rx = a.engine.subscribe();
-    let mut b_rx = b.engine.subscribe();
-
-    a.engine
-        .inject_discovered_peer(DiscoveredPeer {
-            device_id: b.device_id(),
-            display_name: Some(b.engine.local_info().display_name),
-            sync_addr: b.sync_addr(),
-            pair_addr: None,
-        })
-        .await;
-    b.engine
-        .inject_discovered_peer(DiscoveredPeer {
-            device_id: a.device_id(),
-            display_name: Some(a.engine.local_info().display_name),
-            sync_addr: a.sync_addr(),
-            pair_addr: None,
-        })
-        .await;
-
-    let a_id = a.device_id();
-    let b_id = b.device_id();
-
-    // Check if already online before awaiting event.
-    let a_already = a
-        .engine
-        .list_peers()
-        .await
-        .unwrap()
-        .iter()
-        .any(|p| p.device_id == b_id && p.online);
-    let b_already = b
-        .engine
-        .list_peers()
-        .await
-        .unwrap()
-        .iter()
-        .any(|p| p.device_id == a_id && p.online);
-
-    if !a_already {
-        wait_for_event(&mut a_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PeerStatusChanged { device_id, online }
-                if device_id == b_id && online =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-    }
-    if !b_already {
-        wait_for_event(&mut b_rx, Duration::from_secs(5), |e| match e {
-            EngineEvent::PeerStatusChanged { device_id, online }
-                if device_id == a_id && online =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-    }
-}
-
-async fn wait_until_message_count(node: &TestNode, expected: usize, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let msgs = node.engine.list_messages(None, 200).await.unwrap();
-        if msgs.len() >= expected {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {expected} messages, only have {}",
-            msgs.len()
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-}
-
-async fn wait_until_blob_state(
-    node: &TestNode,
-    blake3: [u8; 32],
-    timeout: Duration,
-    pred: impl Fn(&LocalBlobEntry) -> bool,
-) -> LocalBlobEntry {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Some(entry) = node.engine.get_blob(blake3).await.unwrap() {
-            if pred(&entry) {
-                return entry;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for blob state on {}",
-            hex::encode(&blake3[..6])
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-}
-
-/// Assert that a QUIC connection is rejected at the TLS 1.3 handshake layer (either immediately
-/// in `Connecting::await` or via a QUIC `CRYPTO_ERROR` 0x0100..=0x01ff alert on client auth).
-async fn assert_rejected_by_tls_handshake(connecting: quinn::Connecting, context: &str) {
-    match tokio::time::timeout(Duration::from_secs(3), connecting).await {
-        Ok(Err(_)) => (),
-        Ok(Ok(conn)) => {
-            // In TLS 1.3 client-auth, the client may finish 1-RTT before receiving the server's
-            // TLS alert rejecting the client certificate. Verify the server rejects with a QUIC
-            // CRYPTO_ERROR (0x0100..=0x01ff) without ever accepting application traffic.
-            let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
-                .await
-                .unwrap_or_else(|_| panic!("{context}: connection was not closed by server"));
-            match err {
-                ConnectionError::ConnectionClosed(frame) => {
-                    let code = u64::from(frame.error_code);
-                    assert!(
-                        (0x0100..=0x01ff).contains(&code),
-                        "{context}: expected QUIC TLS CRYPTO_ERROR (0x0100..=0x01ff), got 0x{code:x} ({frame:?})"
-                    );
-                }
-                other => {
-                    panic!("{context}: expected TLS CRYPTO_ERROR ConnectionClosed, got {other:?}")
-                }
-            }
-        }
-        Err(_) => panic!("{context}: timed out waiting for TLS rejection"),
-    }
-}
-
-/// Probe whether a pairing UDP endpoint is unreachable/closed.
-async fn assert_pairing_port_closed(addr: SocketAddr) {
-    let id = generate_ed25519_identity(&[0x99; 16]).unwrap();
-    let cfg = build_pairing_manual_client_config(&id.cert_der, &id.key_pkcs8_der).unwrap();
-    let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    ep.set_default_client_config(cfg);
-
-    let res = tokio::time::timeout(
-        Duration::from_millis(400),
-        ep.connect(addr, FIXED_SNI).unwrap(),
-    )
-    .await;
-    ep.close(VarInt::from_u32(0), b"probe done");
-    assert!(
-        !matches!(res, Ok(Ok(_))),
-        "expected ephemeral pairing port {addr} to be closed, but connection succeeded"
-    );
-}
+use common::*;
 
 #[tokio::test]
 async fn test_qr_pairing_sas_match_port_closure_and_sync() {
@@ -806,7 +448,17 @@ async fn test_pairing_expired_cancelled_busy_cooldown_and_five_fail_lockout() {
                     mode: PairingMode::Manual,
                     peer_device_id: [0xAA; 16],
                     display_name: "Attacker".into(),
-                    hmac_proof: [0x00; 32],
+                    sync_port: 41720,
+                    nonce_commitment: [0x00; 32],
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut send,
+                &PairingMessage::PairReveal {
+                    peer_nonce: [0x22; 32],
+                    proof: [0x33; 32],
                 },
             )
             .await
@@ -846,7 +498,17 @@ async fn test_pairing_expired_cancelled_busy_cooldown_and_five_fail_lockout() {
                     mode: PairingMode::Manual,
                     peer_device_id: [0xAA; 16],
                     display_name: "Attacker".into(),
-                    hmac_proof: [0x11; 32],
+                    sync_port: 41720,
+                    nonce_commitment: [0x11; 32],
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut send,
+                &PairingMessage::PairReveal {
+                    peer_nonce: [0x22; 32],
+                    proof: [0x33; 32],
                 },
             )
             .await
@@ -964,6 +626,7 @@ async fn test_o1_part_resume_and_prefix_mismatch_reset_limit() {
         sender.engine.start().await.unwrap();
         receiver.engine.start().await.unwrap();
         pair_nodes_via_qr(&sender, &receiver).await;
+        restart_disconnected(&[&sender, &receiver]).await;
 
         let total_size = 512 * 1024usize;
         let data: Vec<u8> = (0..total_size)
@@ -1042,6 +705,7 @@ async fn test_o1_part_resume_and_prefix_mismatch_reset_limit() {
         sender.engine.start().await.unwrap();
         receiver.engine.start().await.unwrap();
         pair_nodes_via_qr(&sender, &receiver).await;
+        restart_disconnected(&[&sender, &receiver]).await;
 
         let data: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
         let src_path = sender.inbox_dir.join("doc.bin");
@@ -1160,7 +824,7 @@ async fn test_o1_part_resume_and_prefix_mismatch_reset_limit() {
 }
 
 #[tokio::test]
-async fn test_multi_peer_unavailable_at_source_partial_serves_unavailable_and_retry() {
+async fn test_multi_peer_unavailable_at_source_partial_serves_not_yet_and_retry() {
     let node_a = TestNode::new("Unavail-A");
     let node_b = TestNode::new("Unavail-B");
     let node_c = TestNode::new("Unavail-C");
@@ -1208,7 +872,7 @@ async fn test_multi_peer_unavailable_at_source_partial_serves_unavailable_and_re
     node_b.engine.stop().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Verify a node holding a `Partial` blob serves `Unavailable` (not partial bytes).
+    // Verify a node holding a `Partial` blob answers `NotYet` (never partial bytes).
     {
         let partial_hash = [0xEE; 32];
         node_a
@@ -1276,8 +940,8 @@ async fn test_multi_peer_unavailable_at_source_partial_serves_unavailable_and_re
         let resp: BlobResponse = read_frame(&mut brecv).await.unwrap();
         assert_eq!(
             resp,
-            BlobResponse::Unavailable,
-            "Partial blob MUST serve BlobResponse::Unavailable"
+            BlobResponse::NotYet,
+            "a Partial blob is announced as pending, never served"
         );
         conn.close(VarInt::from_u32(0), b"done");
         ep.close(VarInt::from_u32(0), b"done");
@@ -1746,6 +1410,7 @@ async fn test_download_deduplication_skips_network_if_already_available() {
     sender.engine.start().await.unwrap();
     receiver.engine.start().await.unwrap();
     pair_nodes_via_qr(&sender, &receiver).await;
+    restart_disconnected(&[&sender, &receiver]).await;
 
     let data = b"identical file content already present locally".to_vec();
     let src_sender = sender.inbox_dir.join("same.txt");
@@ -1880,6 +1545,7 @@ async fn test_discovery_flood_cap_ignores_public_ip_and_avoids_pre_mtls_last_add
     // Pair first so `host` trusts `peer`, then clear `last_addr` to assert unauthenticated
     // discovery events do NOT overwrite `redb` before mTLS succeeds.
     pair_nodes_via_qr(&host, &peer).await;
+    peer.engine.stop().await;
     let mut stored = host
         .engine
         .storage()

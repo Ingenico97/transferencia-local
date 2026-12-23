@@ -17,10 +17,15 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use crate::error::SyncError;
 use crate::identity::{cert_sha256, fingerprint_eq, load_tls_credentials};
 
-/// ALPN protocol identifier for the authenticated main sync channel.
+/// ALPN of the authenticated main sync channel as spoken by v0.1.0.
 pub const SYNC_ALPN: &[u8] = b"localchat/1";
-/// ALPN protocol identifier for the ephemeral pairing channel.
-pub const PAIRING_ALPN: &[u8] = b"localchat-pair/1";
+/// ALPN offered first since v0.1.1. Same framing and messages as [`SYNC_ALPN`], plus
+/// `ControlMessage::BlobAvailable`, `BlobResponse::NotYet` and `BlobResponse::Busy`, which are
+/// only ever sent on connections that negotiated this protocol.
+pub const SYNC_ALPN_V2: &[u8] = b"localchat/2";
+/// ALPN protocol identifier for the ephemeral pairing channel (commit-then-reveal handshake).
+/// v0.1.0 (`localchat-pair/1`) is refused on purpose so an attacker cannot force a downgrade.
+pub const PAIRING_ALPN: &[u8] = b"localchat-pair/2";
 /// Fixed TLS SNI used on all QUIC connections.
 pub const FIXED_SNI: &str = "localchat.internal";
 
@@ -117,6 +122,16 @@ impl TrustStore {
         }
     }
 
+    /// Trust a peer after a mutually confirmed pairing, lifting any previous revocation of that
+    /// device or fingerprint.
+    pub fn trust_paired(&self, device_id: DeviceId, cert_sha256: [u8; 32]) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.revoked_devices.remove(&device_id);
+            guard.revoked_fps.retain(|fp| !fingerprint_eq(fp, &cert_sha256));
+        }
+        self.upsert_trusted(device_id, cert_sha256);
+    }
+
     /// Returns `true` if `device_id` is currently trusted and not revoked.
     pub fn is_trusted(&self, device_id: &DeviceId) -> bool {
         self.inner
@@ -137,13 +152,11 @@ impl TrustStore {
     }
 
     /// Returns `true` if `device_id` can be paired without exceeding `MAX_TRUSTED_PEERS`.
+    /// A revoked device may be paired again: both users must accept it explicitly.
     pub fn can_accept_peer(&self, device_id: &DeviceId) -> bool {
         self.inner
             .read()
             .map(|g| {
-                if g.revoked_devices.contains(device_id) {
-                    return false;
-                }
                 g.trusted.iter().any(|e| &e.device_id == device_id)
                     || g.trusted.len() < MAX_TRUSTED_PEERS
             })
@@ -208,6 +221,17 @@ impl TrustStore {
             ))
         }
     }
+}
+
+/// Returns `true` if an established sync connection negotiated [`SYNC_ALPN_V2`].
+pub fn negotiated_sync_v2(conn: &quinn::Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|data| {
+            data.downcast::<quinn::crypto::rustls::HandshakeData>()
+                .ok()
+        })
+        .and_then(|data| data.protocol)
+        .is_some_and(|p| p == SYNC_ALPN_V2)
 }
 
 /// Parse an end-entity certificate without enforcing `notBefore`/`notAfter` calendar bounds.
@@ -556,7 +580,7 @@ pub fn build_sync_server_config(
         .with_single_cert(certs, key)
         .map_err(|e| SyncError::Tls(format!("failed to load server identity: {e}")))?;
 
-    tls.alpn_protocols = vec![SYNC_ALPN.to_vec()];
+    tls.alpn_protocols = vec![SYNC_ALPN_V2.to_vec(), SYNC_ALPN.to_vec()];
     tls.max_early_data_size = 0;
 
     let quic_crypto = QuicServerConfig::try_from(tls)
@@ -591,7 +615,7 @@ pub fn build_sync_client_config(
         .with_client_auth_cert(certs, key)
         .map_err(|e| SyncError::Tls(format!("failed to load client identity: {e}")))?;
 
-    tls.alpn_protocols = vec![SYNC_ALPN.to_vec()];
+    tls.alpn_protocols = vec![SYNC_ALPN_V2.to_vec(), SYNC_ALPN.to_vec()];
     tls.enable_early_data = false;
 
     let quic_crypto = QuicClientConfig::try_from(tls)

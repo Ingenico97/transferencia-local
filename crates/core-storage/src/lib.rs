@@ -7,8 +7,8 @@ pub mod sanitizer;
 pub mod types;
 
 pub use blob::{
-    check_free_space, cleanup_stale_part_files, compute_file_tail_blake3, compute_tail_blake3,
-    copy_with_blake3_and_sync, hash_file, hash_reader, part_file_name, verify_tail_blake3,
+    available_space, check_free_space, check_free_space_with_reserve, cleanup_stale_part_files, compute_file_tail_blake3, compute_tail_blake3,
+    copy_with_blake3_and_sync, hash_file, hash_reader, part_file_name, same_volume, verify_tail_blake3,
     write_chunk_and_sync, write_chunk_at,
 };
 pub use db::Storage;
@@ -23,9 +23,10 @@ pub use types::{
     msg_id_from_uuid_string, msg_id_to_uuid_string, now_unix_ms, uuidv7_timestamp_ms,
     AttachmentMeta, BlobState, DeviceId, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody,
     MessageRecord, TrustedPeer, CHUNK_SIZE_BYTES, DB_SCHEMA_VERSION, DEFAULT_SYNC_PORT,
+    DISK_RESERVE_BYTES,
     MAX_CAPTION_BYTES, MAX_CERT_DER_BYTES, MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CONCURRENT_BLOB_STREAMS,
     MAX_CONTROL_FRAME_BYTES, MAX_DELTA_BATCH_BYTES, MAX_DELTA_BATCH_COUNT, MAX_DISPLAY_NAME_BYTES,
-    MAX_FILENAME_BYTES, MAX_FILENAME_EXT_BYTES, MAX_FILE_SIZE_BYTES, MAX_LIST_MESSAGES_LIMIT,
+    MAX_FILENAME_BYTES, MAX_FILENAME_EXT_BYTES, MAX_FILE_SIZE_BYTES, MAX_HLC_AHEAD_MS, MAX_LIST_MESSAGES_LIMIT,
     MAX_MIME_TYPE_BYTES, MAX_ORIGINAL_NAME_BYTES, MAX_PAIRING_ATTEMPTS, MAX_RESUME_RESETS,
     MAX_TEXT_MESSAGE_BYTES, MAX_TRUSTED_PEERS, MAX_UUID_V7_MS, MAX_VERSION_VECTOR_ENTRIES,
     PAIRING_CONFIRM_TIMEOUT_SECS, PAIRING_IP_FAIL_LIMIT, PAIRING_TTL_SECS, PROTOCOL_VERSION,

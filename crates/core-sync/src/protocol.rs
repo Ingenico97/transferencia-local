@@ -38,6 +38,10 @@ pub enum ControlMessage {
         from_vector: Vec<(DeviceId, u64)>,
     },
     NewMessage(MessageRecord),
+    /// `localchat/2` only: the sender now holds a complete, verified copy of this blob.
+    BlobAvailable {
+        blake3: [u8; 32],
+    },
 }
 
 /// Request sent on a dedicated blob stream in `localchat/1`.
@@ -57,6 +61,13 @@ pub enum BlobResponse {
     InvalidOffset,
     PrefixMismatch,
     SizeExceeded,
+    /// `localchat/2` only: the sender knows the attachment but is still receiving it itself and
+    /// will announce `ControlMessage::BlobAvailable` once it is complete.
+    NotYet,
+    /// `localchat/2` only: every upload slot is taken; ask again later.
+    Busy,
+    /// `localchat/2` only: the file behind this blob is no longer the one that was sent.
+    Changed,
 }
 
 /// Pairing mode discriminant for `localchat-pair/1`.
@@ -66,18 +77,35 @@ pub enum PairingMode {
     Manual = 1,
 }
 
-/// Messages exchanged on the bidirectional stream of `localchat-pair/1` (fixed variant order).
+/// Messages exchanged on the bidirectional stream of `localchat-pair/2` (fixed variant order):
+/// `PairInit` -> `PairChallenge` -> `PairReveal` -> `PairAccept` -> `PairCommit` both ways.
+///
+/// The client commits to its nonce before seeing the host's, so neither side (nor someone in the
+/// middle) can search for values that make the 6-digit codes of two different sessions match.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PairingMessage {
     PairInit {
         mode: PairingMode,
         peer_device_id: DeviceId,
         display_name: String,
-        hmac_proof: [u8; 32],
+        /// UDP port of the client's main sync endpoint (address fallback when mDNS is filtered).
+        sync_port: u16,
+        nonce_commitment: [u8; 32],
     },
     PairChallenge {
         host_device_id: DeviceId,
         host_display_name: String,
+        host_sync_port: u16,
+        host_nonce: [u8; 32],
+    },
+    /// Opens the commitment and proves the client knows the QR token or manual code.
+    PairReveal {
+        peer_nonce: [u8; 32],
+        proof: [u8; 32],
+    },
+    /// Proves to the client that the host knows the same secret.
+    PairAccept {
+        proof: [u8; 32],
     },
     PairCommit {
         accepted: bool,
@@ -379,6 +407,7 @@ pub fn validate_control_message(msg: &ControlMessage) -> Result<(), (u32, String
             Ok(())
         }
         ControlMessage::NewMessage(rec) => validate_message_record(rec),
+        ControlMessage::BlobAvailable { .. } => Ok(()),
     }
 }
 

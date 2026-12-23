@@ -23,10 +23,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::error::SyncError;
-use crate::identity::{cert_sha256, extract_peer_cert_and_fingerprint};
+use crate::identity::{cert_sha256, extract_peer_cert_and_fingerprint, fingerprint_eq};
 use crate::protocol::{
     read_frame, reset_bidi_stream, write_frame, FrameError, PairingMessage, PairingMode,
-    ERR_INVALID_FRAME, ERR_PAIRING_AUTH_FAILED, ERR_PAIRING_CLOSED, ERR_REVOKED,
+    ERR_INVALID_FRAME, ERR_PAIRING_AUTH_FAILED, ERR_PAIRING_CLOSED,
 };
 use crate::tls::{
     build_pairing_manual_client_config, build_pairing_qr_client_config,
@@ -35,8 +35,16 @@ use crate::tls::{
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// TLS keying material exporter label for `localchat-pair/1`.
-pub const PAIRING_EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL-localchat-pair-v1";
+const REASON_CANCELLED: &str = "Emparejamiento cancelado.";
+const REASON_EXPIRED: &str = "Se acabó el tiempo de la ventana de emparejamiento.";
+const REASON_REJECTED: &str = "Uno de los dos equipos rechazó el emparejamiento.";
+const REASON_LIMIT: &str = "Este equipo ya tiene el máximo de equipos emparejados. Revoca uno que \
+                            ya no uses.";
+const REASON_LOST: &str = "Se perdió la conexión con el otro equipo durante el emparejamiento.";
+const CLOSE_PEER_LIMIT: &[u8] = b"trusted peers limit reached";
+
+/// TLS keying material exporter label for `localchat-pair/2`.
+pub const PAIRING_EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL-localchat-pair-v2";
 /// Per-IP cooldown duration after [`PAIRING_IP_FAIL_LIMIT`] failures.
 pub const PAIRING_IP_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -75,6 +83,8 @@ pub struct PairedPeerInfo {
     pub display_name: String,
     pub cert_sha256: [u8; 32],
     pub cert_der: Vec<u8>,
+    /// Address of the peer's main sync endpoint as seen while pairing.
+    pub sync_addr: Option<SocketAddr>,
 }
 
 /// Request sent from the pairing task to `LocalChatEngine` to ask the user for SAS confirmation.
@@ -82,6 +92,8 @@ pub struct PairingConfirmationRequest {
     pub session_id: String,
     pub peer_name: String,
     pub sas_code: String,
+    /// This device was revoked here before; accepting trusts it again.
+    pub previously_revoked: bool,
     pub respond: oneshot::Sender<bool>,
 }
 
@@ -261,74 +273,143 @@ pub fn export_pairing_ekm(conn: &quinn::Connection) -> Result<Zeroizing<[u8; 32]
     Ok(buf)
 }
 
-fn build_pairing_mac(
-    mode: PairingMode,
-    secret: &[u8],
-    ekm: &[u8; 32],
-    peer_fp: &[u8; 32],
-    host_fp: &[u8; 32],
-) -> Result<HmacSha256, SyncError> {
-    let domain: &[u8] = match mode {
-        PairingMode::Qr => b"pair-qr-v1",
-        PairingMode::Manual => b"pair-manual-v1",
-    };
-    let mut mac = HmacSha256::new_from_slice(secret)
+/// Rounds applied to the 40-bit manual code. The result is salted with the TLS exporter, so
+/// guessing the code offline from an intercepted proof cannot finish inside the 60 s window.
+const MANUAL_CODE_ROUNDS: u32 = 60_000;
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<HmacSha256, SyncError> {
+    let mut mac = HmacSha256::new_from_slice(key)
         .map_err(|_| SyncError::Tls("failed to initialize HMAC-SHA256".into()))?;
-    mac.update(domain);
-    mac.update(ekm);
-    mac.update(peer_fp);
-    mac.update(host_fp);
+    for part in parts {
+        mac.update(part);
+    }
     Ok(mac)
 }
 
-/// Compute the 32-byte pairing `hmac_proof`.
-pub fn compute_pairing_hmac(
-    mode: PairingMode,
-    secret: &[u8],
-    ekm: &[u8; 32],
-    peer_fp: &[u8; 32],
-    host_fp: &[u8; 32],
-) -> Result<[u8; 32], SyncError> {
-    let mac = build_pairing_mac(mode, secret, ekm, peer_fp, host_fp)?;
-    let bytes = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+fn random_nonce() -> [u8; 32] {
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    nonce
 }
 
-/// Verify the pairing `hmac_proof` in constant time via `hmac::Mac::verify_slice`.
-pub fn verify_pairing_hmac(
+/// Commitment the client sends before learning the host's nonce.
+fn commit_nonce(ekm: &[u8; 32], peer_nonce: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pair-commit-v2");
+    hasher.update(ekm);
+    hasher.update(peer_nonce);
+    hasher.finalize().into()
+}
+
+/// Derive the proof key from the shared secret. The QR token already has 128 random bits; the
+/// short manual code is stretched (CPU-bound: call from a blocking thread).
+fn derive_proof_key(
     mode: PairingMode,
     secret: &[u8],
     ekm: &[u8; 32],
-    peer_fp: &[u8; 32],
-    host_fp: &[u8; 32],
-    proof: &[u8; 32],
-) -> bool {
-    match build_pairing_mac(mode, secret, ekm, peer_fp, host_fp) {
-        Ok(mac) => mac.verify_slice(proof).is_ok(),
-        Err(_) => false,
+) -> Result<Zeroizing<[u8; 32]>, SyncError> {
+    let (domain, rounds): (&[u8], u32) = match mode {
+        PairingMode::Qr => (b"pair-qr-v2", 0),
+        PairingMode::Manual => (b"pair-manual-v2", MANUAL_CODE_ROUNDS),
+    };
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&hmac_sha256(secret, &[domain, ekm])?.finalize().into_bytes());
+    let keyed = hmac_sha256(secret, &[])?;
+    for _ in 0..rounds {
+        let mut mac = keyed.clone();
+        mac.update(&*key);
+        key.copy_from_slice(&mac.finalize().into_bytes());
+    }
+    Ok(key)
+}
+
+/// Everything both sides must agree on; any difference changes the proofs and the 6-digit code.
+struct PairingTranscript<'a> {
+    mode: PairingMode,
+    ekm: &'a [u8; 32],
+    host_fp: &'a [u8; 32],
+    peer_fp: &'a [u8; 32],
+    host_device_id: &'a DeviceId,
+    peer_device_id: &'a DeviceId,
+    host_sync_port: u16,
+    peer_sync_port: u16,
+    host_nonce: &'a [u8; 32],
+    peer_nonce: &'a [u8; 32],
+}
+
+impl PairingTranscript<'_> {
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"pair-transcript-v2");
+        hasher.update([self.mode as u8]);
+        hasher.update(self.ekm);
+        hasher.update(self.host_fp);
+        hasher.update(self.peer_fp);
+        hasher.update(self.host_device_id);
+        hasher.update(self.peer_device_id);
+        hasher.update(self.host_sync_port.to_be_bytes());
+        hasher.update(self.peer_sync_port.to_be_bytes());
+        hasher.update(self.host_nonce);
+        hasher.update(self.peer_nonce);
+        hasher.finalize().into()
+    }
+
+    /// 6-digit code both users compare, formatted as `"{:03}-{:03}"`.
+    fn sas_code(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"sas-v2");
+        hasher.update(self.digest());
+        let digest = hasher.finalize();
+        let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+        format!("{:03}-{:03}", raw / 1_000, raw % 1_000)
     }
 }
 
-/// Compute the deterministic exporter-bound 6-digit SAS formatted as `"{:03}-{:03}"`.
-pub fn compute_sas_code(
-    ekm: &[u8; 32],
-    host_fp: &[u8; 32],
-    peer_fp: &[u8; 32],
-    host_device_id: &DeviceId,
-    peer_device_id: &DeviceId,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"sas-v1");
-    hasher.update(ekm);
-    hasher.update(host_fp);
-    hasher.update(peer_fp);
-    hasher.update(host_device_id);
-    hasher.update(peer_device_id);
-    let digest = hasher.finalize();
-    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
-    format!("{:03}-{:03}", raw / 1_000, raw % 1_000)
+#[derive(Clone, Copy)]
+enum ProofSide {
+    Peer,
+    Host,
+}
+
+impl ProofSide {
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Peer => b"proof-peer-v2",
+            Self::Host => b"proof-host-v2",
+        }
+    }
+}
+
+fn compute_proof(
+    key: &[u8; 32],
+    side: ProofSide,
+    transcript: &[u8; 32],
+) -> Result<[u8; 32], SyncError> {
+    Ok(hmac_sha256(key, &[side.domain(), transcript])?
+        .finalize()
+        .into_bytes()
+        .into())
+}
+
+/// Constant-time proof check.
+fn verify_proof(key: &[u8; 32], side: ProofSide, transcript: &[u8; 32], proof: &[u8; 32]) -> bool {
+    hmac_sha256(key, &[side.domain(), transcript])
+        .map(|mac| mac.verify_slice(proof).is_ok())
+        .unwrap_or(false)
+}
+
+async fn derive_proof_key_blocking(
+    mode: PairingMode,
+    secret: Zeroizing<Vec<u8>>,
+    ekm: Zeroizing<[u8; 32]>,
+) -> Result<Zeroizing<[u8; 32]>, SyncError> {
+    tokio::task::spawn_blocking(move || derive_proof_key(mode, &secret, &ekm))
+        .await
+        .map_err(|e| SyncError::Tls(format!("key derivation failed: {e}")))?
+}
+
+fn peer_sync_addr(conn: &quinn::Connection, sync_port: u16) -> Option<SocketAddr> {
+    (sync_port != 0).then(|| SocketAddr::new(conn.remote_address().ip(), sync_port))
 }
 
 /// Parameters for launching an ephemeral host pairing window.
@@ -337,6 +418,8 @@ pub struct PairingHostParams {
     pub advertise_ip: IpAddr,
     pub local_device_id: DeviceId,
     pub local_display_name: String,
+    /// Port of the running main sync endpoint, shared with the peer as an address fallback.
+    pub local_sync_port: u16,
     pub local_cert_der: Vec<u8>,
     pub local_key_pkcs8_der: Zeroizing<Vec<u8>>,
     pub trust_store: Arc<TrustStore>,
@@ -347,7 +430,7 @@ pub struct PairingHostParams {
     pub event_tx: mpsc::UnboundedSender<PairingTaskEvent>,
 }
 
-/// Handle to an active ephemeral pairing host window (`localchat-pair/1`).
+/// Handle to an active ephemeral pairing host window (`localchat-pair/2`).
 pub struct PairingHostHandle {
     pub session_id: String,
     pub ephemeral_port: u16,
@@ -404,18 +487,22 @@ struct IpFailState {
 /// starvation of the single active pairing slot.
 const PRE_PAIR_INIT_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Deadline for each later step that needs no user action (includes the manual-code stretching).
+const PAIRING_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Per-IP cooldown applied after a pre-`PairInit` timeout (does not consume the 5-attempt cap).
 const PRE_PAIR_INIT_COOLDOWN: Duration = Duration::from_secs(5);
 
 enum HostSessionOutcome {
     Success(PairedPeerInfo),
-    /// Malformed `PairInit` or invalid HMAC post-handshake (counts toward the 5-attempt cap & IP cooldown).
+    /// Malformed message, invalid proof, or walking away after seeing the host's nonce (counts
+    /// toward the 5-attempt cap & IP cooldown).
     PostHandshakeFail { ip: IpAddr, reason: String },
     /// Pre-`PairInit` timeout (applies short per-IP cooldown without consuming global 5-attempt cap).
     PreInitTimeout { ip: IpAddr },
     /// User rejected or confirmation timed out (does NOT count toward the 5-attempt cap).
     UserOrPeerRejected { reason: String },
-    /// Pre-`PairInit` drop, busy, or revoked (does NOT count toward the 5-attempt cap).
+    /// Pre-`PairInit` drop or busy (does NOT count toward the 5-attempt cap).
     NonPenalizingDrop,
 }
 
@@ -426,7 +513,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Open an ephemeral UDP port `0` dedicated to `localchat-pair/1` for `params.ttl` (default 60 s).
+/// Open an ephemeral UDP port `0` dedicated to `localchat-pair/2` for `params.ttl` (default 60 s).
 pub fn spawn_pairing_host(
     params: PairingHostParams,
 ) -> Result<(PairingPayload, PairingHostHandle), SyncError> {
@@ -490,12 +577,12 @@ pub fn spawn_pairing_host(
                 biased;
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        close_reason = Some("pairing cancelled".to_string());
+                        close_reason = Some(REASON_CANCELLED.to_string());
                         break;
                     }
                 }
                 _ = tokio::time::sleep_until(deadline), if allow_ttl_expiry => {
-                    close_reason = Some("pairing window expired".to_string());
+                    close_reason = Some(REASON_EXPIRED.to_string());
                     break;
                 }
                 Some(outcome) = outcome_rx.recv() => {
@@ -526,7 +613,7 @@ pub fn spawn_pairing_host(
                             );
                             if post_handshake_fails >= MAX_PAIRING_ATTEMPTS {
                                 close_reason = Some(
-                                    "pairing window closed after maximum failed attempts".to_string()
+                                    "Se cerró la ventana de emparejamiento por demasiados intentos fallidos.".to_string()
                                 );
                                 break;
                             }
@@ -538,7 +625,7 @@ pub fn spawn_pairing_host(
                             });
                             // If TTL already elapsed while confirming, close now.
                             if tokio::time::Instant::now() >= deadline {
-                                close_reason = Some("pairing window expired".to_string());
+                                close_reason = Some(REASON_EXPIRED.to_string());
                                 break;
                             }
                         }
@@ -552,13 +639,13 @@ pub fn spawn_pairing_host(
                             entry.cooldown_until = Some(Instant::now() + timeout_cd);
                             debug!("pairing pre-PairInit timeout from {ip}; applied {timeout_cd:?} cooldown");
                             if tokio::time::Instant::now() >= deadline {
-                                close_reason = Some("pairing window expired".to_string());
+                                close_reason = Some(REASON_EXPIRED.to_string());
                                 break;
                             }
                         }
                         HostSessionOutcome::NonPenalizingDrop => {
                             if tokio::time::Instant::now() >= deadline {
-                                close_reason = Some("pairing window expired".to_string());
+                                close_reason = Some(REASON_EXPIRED.to_string());
                                 break;
                             }
                         }
@@ -566,7 +653,7 @@ pub fn spawn_pairing_host(
                 }
                 incoming_opt = endpoint.accept() => {
                     let Some(incoming) = incoming_opt else {
-                        close_reason = Some("pairing endpoint closed".to_string());
+                        close_reason = Some("Se cerró la ventana de emparejamiento.".to_string());
                         break;
                     };
                     let remote_ip = incoming.remote_address().ip();
@@ -600,6 +687,7 @@ pub fn spawn_pairing_host(
                     let session_id_clone = session_id_task.clone();
                     let local_display_clone = local_display_name.clone();
                     let local_device_id = params.local_device_id;
+                    let local_sync_port = params.local_sync_port;
                     let mut session_cancel_rx = cancel_rx.clone();
 
                     tokio::spawn(async move {
@@ -609,6 +697,7 @@ pub fn spawn_pairing_host(
                             host_fp,
                             local_device_id,
                             local_display_clone,
+                            local_sync_port,
                             tok_clone,
                             manual_clone,
                             trust_store,
@@ -661,6 +750,7 @@ async fn handle_host_pairing_connection(
     host_fp: [u8; 32],
     local_device_id: DeviceId,
     local_display_name: String,
+    local_sync_port: u16,
     tok: Zeroizing<[u8; 16]>,
     manual_code_secret: Zeroizing<Vec<u8>>,
     trust_store: Arc<TrustStore>,
@@ -741,13 +831,14 @@ async fn handle_host_pairing_connection(
         }
     };
 
-    let (mode, peer_device_id, peer_raw_name, hmac_proof) = match first_msg {
+    let (mode, peer_device_id, peer_raw_name, peer_sync_port, nonce_commitment) = match first_msg {
         PairingMessage::PairInit {
             mode,
             peer_device_id,
             display_name,
-            hmac_proof,
-        } => (mode, peer_device_id, display_name, hmac_proof),
+            sync_port,
+            nonce_commitment,
+        } => (mode, peer_device_id, display_name, sync_port, nonce_commitment),
         _ => {
             reset_bidi_stream(&mut send, &mut recv, ERR_INVALID_FRAME);
             conn.close(
@@ -761,49 +852,19 @@ async fn handle_host_pairing_connection(
         }
     };
 
-    // Verify HMAC in constant time.
-    let secret: &[u8] = match mode {
-        PairingMode::Qr => tok.as_slice(),
-        PairingMode::Manual => manual_code_secret.as_slice(),
-    };
-    if !verify_pairing_hmac(mode, secret, &ekm, &peer_fp, &host_fp, &hmac_proof) {
-        reset_bidi_stream(&mut send, &mut recv, ERR_PAIRING_AUTH_FAILED);
-        conn.close(
-            VarInt::from_u32(ERR_PAIRING_AUTH_FAILED),
-            b"invalid pairing HMAC",
-        );
-        return HostSessionOutcome::PostHandshakeFail {
-            ip: remote_ip,
-            reason: "HMAC verification failed".into(),
-        };
-    }
-
     if peer_device_id == local_device_id {
         conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"cannot pair with self");
         return HostSessionOutcome::NonPenalizingDrop;
     }
-    if trust_store.is_revoked(&peer_device_id) {
-        conn.close(VarInt::from_u32(ERR_REVOKED), b"peer revoked");
-        return HostSessionOutcome::NonPenalizingDrop;
-    }
-    if !trust_store.can_accept_peer(&peer_device_id) {
-        conn.close(
-            VarInt::from_u32(ERR_PAIRING_CLOSED),
-            b"trusted peers limit reached",
-        );
-        return HostSessionOutcome::UserOrPeerRejected {
-            reason: "trusted peers limit reached".into(),
-        };
-    }
 
-    let peer_display_name = sanitize_display_name(&peer_raw_name);
-
-    // Send PairChallenge.
+    let host_nonce = random_nonce();
     if write_frame(
         &mut send,
         &PairingMessage::PairChallenge {
             host_device_id: local_device_id,
             host_display_name: local_display_name,
+            host_sync_port: local_sync_port,
+            host_nonce,
         },
     )
     .await
@@ -812,8 +873,74 @@ async fn handle_host_pairing_connection(
         return HostSessionOutcome::NonPenalizingDrop;
     }
 
-    // Derive deterministic 6-digit SAS and request local user confirmation.
-    let sas_code = compute_sas_code(&ekm, &host_fp, &peer_fp, &local_device_id, &peer_device_id);
+    // From here on the client knows our nonce and could compute the 6-digit code. Leaving without
+    // a valid proof therefore counts as a failed attempt, so codes cannot be fished for.
+    let reveal = tokio::time::timeout(PAIRING_STEP_TIMEOUT, read_frame::<_, PairingMessage>(&mut recv))
+        .await;
+    let (peer_nonce, peer_proof) = match reveal {
+        Ok(Ok(PairingMessage::PairReveal { peer_nonce, proof })) => (peer_nonce, proof),
+        _ => {
+            conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"expected PairReveal");
+            return HostSessionOutcome::PostHandshakeFail {
+                ip: remote_ip,
+                reason: "client left before proving the pairing secret".into(),
+            };
+        }
+    };
+
+    let secret = match mode {
+        PairingMode::Qr => Zeroizing::new(tok.to_vec()),
+        PairingMode::Manual => manual_code_secret,
+    };
+    let transcript = PairingTranscript {
+        mode,
+        ekm: &ekm,
+        host_fp: &host_fp,
+        peer_fp: &peer_fp,
+        host_device_id: &local_device_id,
+        peer_device_id: &peer_device_id,
+        host_sync_port: local_sync_port,
+        peer_sync_port,
+        host_nonce: &host_nonce,
+        peer_nonce: &peer_nonce,
+    };
+    let digest = transcript.digest();
+    let key = derive_proof_key_blocking(mode, secret, ekm.clone()).await.ok();
+    let host_proof = key
+        .filter(|key| {
+            fingerprint_eq(&commit_nonce(&ekm, &peer_nonce), &nonce_commitment)
+                && verify_proof(key, ProofSide::Peer, &digest, &peer_proof)
+        })
+        .and_then(|key| compute_proof(&key, ProofSide::Host, &digest).ok());
+    let Some(host_proof) = host_proof else {
+        reset_bidi_stream(&mut send, &mut recv, ERR_PAIRING_AUTH_FAILED);
+        conn.close(
+            VarInt::from_u32(ERR_PAIRING_AUTH_FAILED),
+            b"invalid pairing proof",
+        );
+        return HostSessionOutcome::PostHandshakeFail {
+            ip: remote_ip,
+            reason: "pairing proof verification failed".into(),
+        };
+    };
+
+    if !trust_store.can_accept_peer(&peer_device_id) {
+        conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), CLOSE_PEER_LIMIT);
+        return HostSessionOutcome::UserOrPeerRejected {
+            reason: REASON_LIMIT.into(),
+        };
+    }
+
+    let peer_display_name = sanitize_display_name(&peer_raw_name);
+    if write_frame(&mut send, &PairingMessage::PairAccept { proof: host_proof })
+        .await
+        .is_err()
+    {
+        return HostSessionOutcome::NonPenalizingDrop;
+    }
+
+    let sas_code = transcript.sas_code();
+    let previously_revoked = trust_store.is_revoked(&peer_device_id);
     in_confirmation.store(true, Ordering::SeqCst);
 
     let (user_tx, user_rx) = oneshot::channel();
@@ -822,6 +949,7 @@ async fn handle_host_pairing_connection(
             session_id,
             peer_name: peer_display_name.clone(),
             sas_code,
+            previously_revoked,
             respond: user_tx,
         })
         .is_err()
@@ -829,6 +957,8 @@ async fn handle_host_pairing_connection(
         conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"engine dropped");
         return HostSessionOutcome::NonPenalizingDrop;
     }
+
+    let sync_addr = peer_sync_addr(&conn, peer_sync_port);
 
     // Exchange bidirectional PairCommit within confirm_timeout (30s).
     match exchange_pair_commit(&mut send, &mut recv, user_rx, confirm_timeout, cancel_rx).await {
@@ -842,6 +972,7 @@ async fn handle_host_pairing_connection(
                 display_name: peer_display_name,
                 cert_sha256: peer_fp,
                 cert_der: peer_cert_der,
+                sync_addr,
             })
         }
         Ok(false) => {
@@ -849,7 +980,7 @@ async fn handle_host_pairing_connection(
             tokio::time::sleep(Duration::from_millis(30)).await;
             conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"rejected");
             HostSessionOutcome::UserOrPeerRejected {
-                reason: "pairing rejected".into(),
+                reason: REASON_REJECTED.into(),
             }
         }
         Err(reason) => {
@@ -863,6 +994,8 @@ async fn handle_host_pairing_connection(
 pub struct PairingClientParams {
     pub local_device_id: DeviceId,
     pub local_display_name: String,
+    /// Port of the running main sync endpoint, shared with the peer as an address fallback.
+    pub local_sync_port: u16,
     pub local_cert_der: Vec<u8>,
     pub local_key_pkcs8_der: Zeroizing<Vec<u8>>,
     pub trust_store: Arc<TrustStore>,
@@ -880,7 +1013,7 @@ pub enum PairingClientTarget {
     },
 }
 
-/// Spawn an outgoing client pairing task over `localchat-pair/1`.
+/// Spawn an outgoing client pairing task over `localchat-pair/2`.
 pub fn spawn_pairing_client(
     params: PairingClientParams,
     target: PairingClientTarget,
@@ -976,6 +1109,68 @@ pub fn spawn_pairing_client(
     })
 }
 
+const REASON_NO_ANSWER: &str = "El otro equipo no respondió. Revisa que ambos estén en la misma red \
+                                Wi-Fi, que la ventana de emparejamiento siga abierta y que el \
+                                firewall permita la app.";
+
+fn describe_connect_error(err: &quinn::ConnectionError) -> String {
+    debug!("pairing handshake failed: {err}");
+    match err {
+        quinn::ConnectionError::TimedOut => REASON_NO_ANSWER.to_string(),
+        quinn::ConnectionError::ConnectionClosed(close)
+            if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+        {
+            "El otro equipo está ocupado con otro intento. Espera unos segundos y prueba otra vez."
+                .to_string()
+        }
+        _ => "No se pudo abrir una conexión segura con el otro equipo. Genera un código nuevo y \
+              comprueba que ambos tengan la misma versión de la app."
+            .to_string(),
+    }
+}
+
+/// Explain why the host closed the pairing connection.
+fn describe_close(conn: &quinn::Connection) -> String {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+            if close.reason.as_ref() == CLOSE_PEER_LIMIT {
+                "El otro equipo ya tiene el máximo de equipos emparejados.".to_string()
+            } else if close.error_code == VarInt::from_u32(ERR_PAIRING_AUTH_FAILED) {
+                "El código no es correcto o ya venció.".to_string()
+            } else {
+                REASON_LOST.to_string()
+            }
+        }
+        _ => REASON_LOST.to_string(),
+    }
+}
+
+/// Read the host's next message, honoring cancellation and [`PAIRING_STEP_TIMEOUT`].
+async fn read_client_step(
+    conn: &quinn::Connection,
+    recv: &mut quinn::RecvStream,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<PairingMessage, String> {
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"cancelled");
+            Err(REASON_CANCELLED.to_string())
+        }
+        res = tokio::time::timeout(PAIRING_STEP_TIMEOUT, read_frame::<_, PairingMessage>(recv)) => {
+            match res {
+                Ok(Ok(msg)) => Ok(msg),
+                Ok(Err(e)) => {
+                    debug!("pairing step failed: {e:?}");
+                    // The stream reset can arrive just before the connection close.
+                    let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
+                    Err(describe_close(conn))
+                }
+                Err(_) => Err(REASON_NO_ANSWER.to_string()),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_pairing(
     endpoint: &quinn::Endpoint,
@@ -989,94 +1184,105 @@ async fn run_client_pairing(
 ) -> Result<PairedPeerInfo, String> {
     let connecting = endpoint
         .connect(addr, FIXED_SNI)
-        .map_err(|e| format!("pairing connect failed: {e}"))?;
+        .map_err(|_| "La dirección del otro equipo no es válida.".to_string())?;
 
     let conn = tokio::select! {
         _ = cancel_rx.changed() => {
-            return Err("pairing cancelled".to_string());
+            return Err(REASON_CANCELLED.to_string());
         }
         res = tokio::time::timeout(Duration::from_secs(10), connecting) => {
             match res {
                 Ok(Ok(c)) => c,
-                Ok(Err(e)) => return Err(format!("pairing handshake failed: {e}")),
-                Err(_) => return Err("pairing connection timed out".to_string()),
+                Ok(Err(e)) => return Err(describe_connect_error(&e)),
+                Err(_) => return Err(REASON_NO_ANSWER.to_string()),
             }
         }
     };
 
-    let (host_cert_der, host_fp) =
-        extract_peer_cert_and_fingerprint(&conn).map_err(|e| e.to_string())?;
+    let internal = |e: SyncError| {
+        warn!("pairing failed locally: {e}");
+        "Error interno al emparejar. Inténtalo otra vez.".to_string()
+    };
+    let (host_cert_der, host_fp) = extract_peer_cert_and_fingerprint(&conn).map_err(internal)?;
     let peer_fp = cert_sha256(&params.local_cert_der);
-    let ekm = export_pairing_ekm(&conn).map_err(|e| e.to_string())?;
-    let hmac_proof = compute_pairing_hmac(mode, &secret, &ekm, &peer_fp, &host_fp)
-        .map_err(|e| e.to_string())?;
+    let ekm = export_pairing_ekm(&conn).map_err(internal)?;
+    let peer_nonce = random_nonce();
 
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| format!("failed to open pairing stream: {e}"))?;
-
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| describe_close(&conn))?;
     write_frame(
         &mut send,
         &PairingMessage::PairInit {
             mode,
             peer_device_id: params.local_device_id,
             display_name: sanitize_display_name(&params.local_display_name),
-            hmac_proof,
+            sync_port: params.local_sync_port,
+            nonce_commitment: commit_nonce(&ekm, &peer_nonce),
         },
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| describe_close(&conn))?;
 
-    let challenge = tokio::select! {
-        _ = cancel_rx.changed() => {
-            conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"cancelled");
-            return Err("pairing cancelled".to_string());
-        }
-        res = tokio::time::timeout(Duration::from_secs(10), read_frame::<_, PairingMessage>(&mut recv)) => {
-            match res {
-                Ok(Ok(msg)) => msg,
-                Ok(Err(e)) => return Err(format!("pairing challenge failed: {:?}", e)),
-                Err(_) => return Err("pairing challenge timed out".to_string()),
+    let (host_device_id, host_raw_name, host_sync_port, host_nonce) =
+        match read_client_step(&conn, &mut recv, cancel_rx).await? {
+            PairingMessage::PairChallenge {
+                host_device_id,
+                host_display_name,
+                host_sync_port,
+                host_nonce,
+            } => (host_device_id, host_display_name, host_sync_port, host_nonce),
+            _ => {
+                reset_bidi_stream(&mut send, &mut recv, ERR_INVALID_FRAME);
+                return Err(REASON_LOST.to_string());
             }
-        }
-    };
-
-    let (host_device_id, host_raw_name) = match challenge {
-        PairingMessage::PairChallenge {
-            host_device_id,
-            host_display_name,
-        } => (host_device_id, host_display_name),
-        _ => {
-            reset_bidi_stream(&mut send, &mut recv, ERR_INVALID_FRAME);
-            return Err("unexpected message instead of PairChallenge".to_string());
-        }
-    };
+        };
 
     if host_device_id == params.local_device_id {
         conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"cannot pair with self");
-        return Err("cannot pair with self".to_string());
-    }
-    if params.trust_store.is_revoked(&host_device_id) {
-        conn.close(VarInt::from_u32(ERR_REVOKED), b"host revoked");
-        return Err("host device is revoked".to_string());
+        return Err("No puedes emparejar un equipo consigo mismo.".to_string());
     }
     if !params.trust_store.can_accept_peer(&host_device_id) {
-        conn.close(
-            VarInt::from_u32(ERR_PAIRING_CLOSED),
-            b"trusted peers limit reached",
-        );
-        return Err("trusted peers limit reached".to_string());
+        conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), CLOSE_PEER_LIMIT);
+        return Err(REASON_LIMIT.to_string());
+    }
+
+    let transcript = PairingTranscript {
+        mode,
+        ekm: &ekm,
+        host_fp: &host_fp,
+        peer_fp: &peer_fp,
+        host_device_id: &host_device_id,
+        peer_device_id: &params.local_device_id,
+        host_sync_port,
+        peer_sync_port: params.local_sync_port,
+        host_nonce: &host_nonce,
+        peer_nonce: &peer_nonce,
+    };
+    let digest = transcript.digest();
+    let key = derive_proof_key_blocking(mode, secret, ekm.clone())
+        .await
+        .map_err(internal)?;
+    let proof = compute_proof(&key, ProofSide::Peer, &digest).map_err(internal)?;
+    write_frame(&mut send, &PairingMessage::PairReveal { peer_nonce, proof })
+        .await
+        .map_err(|_| describe_close(&conn))?;
+
+    match read_client_step(&conn, &mut recv, cancel_rx).await? {
+        PairingMessage::PairAccept { proof }
+            if verify_proof(&key, ProofSide::Host, &digest, &proof) => {}
+        _ => {
+            conn.close(
+                VarInt::from_u32(ERR_PAIRING_AUTH_FAILED),
+                b"host did not prove the pairing secret",
+            );
+            return Err("El equipo que respondió no conoce el código de emparejamiento. No te \
+                        emparejes con él; prueba con el código QR."
+                .to_string());
+        }
     }
 
     let host_display_name = sanitize_display_name(&host_raw_name);
-    let sas_code = compute_sas_code(
-        &ekm,
-        &host_fp,
-        &peer_fp,
-        &host_device_id,
-        &params.local_device_id,
-    );
+    let sas_code = transcript.sas_code();
+    let sync_addr = peer_sync_addr(&conn, host_sync_port);
 
     let (user_tx, user_rx) = oneshot::channel();
     params
@@ -1085,9 +1291,10 @@ async fn run_client_pairing(
             session_id: session_id.to_string(),
             peer_name: host_display_name.clone(),
             sas_code,
+            previously_revoked: params.trust_store.is_revoked(&host_device_id),
             respond: user_tx,
         })
-        .map_err(|_| "engine unavailable".to_string())?;
+        .map_err(|_| REASON_CANCELLED.to_string())?;
 
     match exchange_pair_commit(&mut send, &mut recv, user_rx, confirm_timeout, cancel_rx).await {
         Ok(true) => {
@@ -1099,13 +1306,14 @@ async fn run_client_pairing(
                 display_name: host_display_name,
                 cert_sha256: host_fp,
                 cert_der: host_cert_der,
+                sync_addr,
             })
         }
         Ok(false) => {
             let _ = send.finish();
             tokio::time::sleep(Duration::from_millis(30)).await;
             conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"rejected");
-            Err("pairing rejected".to_string())
+            Err(REASON_REJECTED.to_string())
         }
         Err(reason) => {
             conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"confirm failed");
@@ -1136,21 +1344,21 @@ async fn exchange_pair_commit(
                     if local_decision.is_none() {
                         let _ = write_frame(send, &PairingMessage::PairCommit { accepted: false }).await;
                     }
-                    return Err("pairing cancelled".to_string());
+                    return Err(REASON_CANCELLED.to_string());
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
                 if local_decision.is_none() {
                     let _ = write_frame(send, &PairingMessage::PairCommit { accepted: false }).await;
                 }
-                return Err("pairing confirmation timed out".to_string());
+                return Err("Se acabó el tiempo para confirmar el código en ambos equipos.".to_string());
             }
             res = &mut user_rx, if local_decision.is_none() => {
                 let accepted = res.unwrap_or(false);
                 local_decision = Some(accepted);
                 if let Err(e) = write_frame(send, &PairingMessage::PairCommit { accepted }).await {
                     warn!("failed to send PairCommit: {e}");
-                    return Err("failed to send pairing confirmation".to_string());
+                    return Err(REASON_LOST.to_string());
                 }
                 if !accepted {
                     return Ok(false);
@@ -1169,10 +1377,11 @@ async fn exchange_pair_commit(
                     }
                     Ok(_) => {
                         reset_bidi_stream(send, recv, ERR_INVALID_FRAME);
-                        return Err("unexpected message during PairCommit".to_string());
+                        return Err(REASON_LOST.to_string());
                     }
                     Err(e) => {
-                        return Err(format!("peer disconnected during confirmation: {:?}", e));
+                        debug!("peer disconnected during confirmation: {e:?}");
+                        return Err(REASON_LOST.to_string());
                     }
                 }
             }
@@ -1210,47 +1419,56 @@ mod tests {
     }
 
     #[test]
-    fn hmac_and_sas_are_deterministic_and_bound() {
-        let tok = [0x11u8; 16];
+    fn proofs_and_sas_are_bound_to_every_transcript_field() {
         let ekm = [0x22u8; 32];
-        let host_fp = [0x33u8; 32];
-        let peer_fp = [0x44u8; 32];
-        let host_id = [0x55u8; 16];
-        let peer_id = [0x66u8; 16];
+        let (host_fp, peer_fp) = ([0x33u8; 32], [0x44u8; 32]);
+        let (host_id, peer_id) = ([0x55u8; 16], [0x66u8; 16]);
+        let (host_nonce, peer_nonce) = ([0x77u8; 32], [0x88u8; 32]);
+        let base = || PairingTranscript {
+            mode: PairingMode::Qr,
+            ekm: &ekm,
+            host_fp: &host_fp,
+            peer_fp: &peer_fp,
+            host_device_id: &host_id,
+            peer_device_id: &peer_id,
+            host_sync_port: 41720,
+            peer_sync_port: 41721,
+            host_nonce: &host_nonce,
+            peer_nonce: &peer_nonce,
+        };
+        let digest = base().digest();
+        let key = derive_proof_key(PairingMode::Qr, &[0x11; 16], &ekm).unwrap();
+        let proof = compute_proof(&key, ProofSide::Peer, &digest).unwrap();
+        assert!(verify_proof(&key, ProofSide::Peer, &digest, &proof));
+        // A client proof cannot be reflected back as the host's.
+        assert!(!verify_proof(&key, ProofSide::Host, &digest, &proof));
+        let other_key = derive_proof_key(PairingMode::Qr, &[0x12; 16], &ekm).unwrap();
+        assert!(!verify_proof(&other_key, ProofSide::Peer, &digest, &proof));
 
-        let proof = compute_pairing_hmac(PairingMode::Qr, &tok, &ekm, &peer_fp, &host_fp).unwrap();
-        assert!(verify_pairing_hmac(
-            PairingMode::Qr,
-            &tok,
-            &ekm,
-            &peer_fp,
-            &host_fp,
-            &proof
-        ));
-        assert!(!verify_pairing_hmac(
-            PairingMode::Manual,
-            &tok,
-            &ekm,
-            &peer_fp,
-            &host_fp,
-            &proof
-        ));
+        let sas = base().sas_code();
+        assert_eq!(sas.len(), 7);
+        assert_eq!(sas.as_bytes()[3], b'-');
+        let other = [0x99u8; 32];
+        for changed in [
+            PairingTranscript { ekm: &other, ..base() },
+            PairingTranscript { host_nonce: &other, ..base() },
+            PairingTranscript { peer_nonce: &other, ..base() },
+            PairingTranscript { host_fp: &other, ..base() },
+            PairingTranscript { host_sync_port: 1, ..base() },
+            PairingTranscript { mode: PairingMode::Manual, ..base() },
+        ] {
+            assert_ne!(changed.digest(), digest);
+        }
+        assert_ne!(commit_nonce(&ekm, &peer_nonce), commit_nonce(&other, &peer_nonce));
+        assert_ne!(commit_nonce(&ekm, &peer_nonce), commit_nonce(&ekm, &host_nonce));
+    }
 
-        let mut wrong_ekm = ekm;
-        wrong_ekm[0] ^= 0xFF;
-        assert!(!verify_pairing_hmac(
-            PairingMode::Qr,
-            &tok,
-            &wrong_ekm,
-            &peer_fp,
-            &host_fp,
-            &proof
-        ));
-
-        let sas1 = compute_sas_code(&ekm, &host_fp, &peer_fp, &host_id, &peer_id);
-        let sas2 = compute_sas_code(&wrong_ekm, &host_fp, &peer_fp, &host_id, &peer_id);
-        assert_eq!(sas1.len(), 7);
-        assert_eq!(sas1.as_bytes()[3], b'-');
-        assert_ne!(sas1, sas2);
+    #[test]
+    fn manual_code_key_is_salted_per_connection() {
+        let a = derive_proof_key(PairingMode::Manual, b"ABCDEFGH", &[1; 32]).unwrap();
+        let b = derive_proof_key(PairingMode::Manual, b"ABCDEFGH", &[2; 32]).unwrap();
+        let a2 = derive_proof_key(PairingMode::Manual, b"ABCDEFGH", &[1; 32]).unwrap();
+        assert_ne!(*a, *b);
+        assert_eq!(*a, *a2);
     }
 }

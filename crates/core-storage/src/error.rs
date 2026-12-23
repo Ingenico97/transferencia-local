@@ -36,6 +36,25 @@ pub enum StorageError {
     NotFound,
 }
 
+impl StorageError {
+    /// `true` si otro proceso (u otra instancia de la app) ya tiene abierta la base de datos.
+    pub fn is_database_already_open(&self) -> bool {
+        matches!(self, Self::Redb(e) if matches!(**e, redb::Error::DatabaseAlreadyOpen))
+    }
+
+    /// `true` si la operación se rechazó por falta de espacio libre en disco.
+    pub fn is_insufficient_space(&self) -> bool {
+        match self {
+            Self::LimitExceeded(field) => *field == "insufficient_disk_space",
+            Self::Io(e) => {
+                e.kind() == std::io::ErrorKind::StorageFull
+                    || matches!(e.raw_os_error(), Some(112) | Some(28))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<redb::Error> for StorageError {
     fn from(err: redb::Error) -> Self {
         Self::Redb(Box::new(err))

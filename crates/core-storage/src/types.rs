@@ -30,6 +30,12 @@ pub const MAX_VERSION_VECTOR_ENTRIES: usize = 32;
 pub const MAX_FILE_SIZE_BYTES: u64 = 4_294_967_296;
 pub const CHUNK_SIZE_BYTES: usize = 65_536;
 pub const STAGING_DISK_MARGIN_BYTES: u64 = 16_777_216;
+/// Espacio libre que las descargas automáticas nunca consumen (512 MiB), para que un equipo
+/// emparejado no pueda llenar el almacenamiento del dispositivo.
+pub const DISK_RESERVE_BYTES: u64 = 536_870_912;
+/// Adelanto máximo (10 años) que el reloj lógico acepta seguir desde marcas de tiempo remotas.
+/// Evita que un valor absurdo sature para siempre los 48 bits de UUIDv7.
+pub const MAX_HLC_AHEAD_MS: u64 = 10 * 366 * 24 * 60 * 60 * 1_000;
 pub const STAGING_PART_TTL_SECS: u64 = 604_800;
 pub const MAX_CONCURRENT_BLOB_STREAMS: usize = 2;
 pub const MAX_TRUSTED_PEERS: usize = 4;
@@ -134,6 +140,10 @@ pub enum BlobState {
         received_bytes: u64,
     },
     UnavailableAtSource,
+    /// El origen entregó bytes que no coinciden con el `blake3` anunciado: el archivo original
+    /// cambió después de enviarse. No se reintenta solo. (Variante añadida al final: `postcard`
+    /// codifica por posición.)
+    SourceChanged,
 }
 
 /// Resultado de intentar insertar un mensaje remoto en el log local.

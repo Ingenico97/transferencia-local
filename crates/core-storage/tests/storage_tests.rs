@@ -173,7 +173,8 @@ fn append_only_local_messages_uuidv7_ordering_and_pagination() {
         // Verificar bits de UUIDv7 RFC 9562
         assert_eq!(rec.msg_id[6] >> 4, 7);
         assert_eq!(rec.msg_id[8] >> 6, 0b10);
-        assert_eq!(uuidv7_timestamp_ms(&rec.msg_id), rec.created_at_ms);
+        // El orden (msg_id) puede adelantarse unos ms sobre la fecha visible en ráfagas.
+        assert!(uuidv7_timestamp_ms(&rec.msg_id) >= rec.created_at_ms);
 
         // Verificar roundtrip UUIDv7 string
         let uuid_str = msg_id_to_uuid_string(&rec.msg_id);
@@ -232,10 +233,11 @@ fn append_only_local_messages_uuidv7_ordering_and_pagination() {
 }
 
 #[test]
-fn hlc_seeds_uuidv7_after_future_remote_clock_skew() {
+fn future_remote_clock_keeps_order_without_changing_local_dates() {
     let (_dir, storage) = open_temp_storage();
     let remote_id = make_device_id(0x22);
-    let future_ms = now_unix_ms() + 3_600_000; // +1 hora de desfase de reloj remoto
+    // Reloj remoto adelantado 4 años.
+    let future_ms = now_unix_ms() + 4 * 365 * 24 * 3_600_000;
 
     let remote_msg = MessageRecord {
         msg_id: make_uuid_v7_bytes(future_ms, 0xFF),
@@ -257,13 +259,41 @@ fn hlc_seeds_uuidv7_after_future_remote_clock_skew() {
         })
         .unwrap();
 
-    assert!(local_reply.created_at_ms > future_ms);
+    // La respuesta queda ordenada después, pero con la fecha real de este equipo.
     assert!(local_reply.msg_id > remote_msg.msg_id);
+    assert!(local_reply.created_at_ms.abs_diff(now_unix_ms()) < 60_000);
 
     let ordered = storage.list_messages(None, 10).unwrap();
     assert_eq!(ordered.len(), 2);
     assert_eq!(ordered[0].msg_id, remote_msg.msg_id);
     assert_eq!(ordered[1].msg_id, local_reply.msg_id);
+}
+
+#[test]
+fn absurd_remote_clock_does_not_saturate_local_ids() {
+    let (_dir, storage) = open_temp_storage();
+    let absurd = MessageRecord {
+        msg_id: make_uuid_v7_bytes((1u64 << 48) - 1, 0xFF),
+        origin_device: make_device_id(0x33),
+        origin_seq: 1,
+        created_at_ms: u64::MAX,
+        body: MessageBody::Text {
+            content: "año 10889".into(),
+        },
+    };
+    assert_eq!(
+        storage.insert_remote_message(&absurd).unwrap(),
+        InsertOutcome::Inserted
+    );
+
+    let first = storage
+        .insert_local_message(MessageBody::Text { content: "a".into() })
+        .unwrap();
+    let second = storage
+        .insert_local_message(MessageBody::Text { content: "b".into() })
+        .unwrap();
+    assert!(uuidv7_timestamp_ms(&first.msg_id).abs_diff(now_unix_ms()) < 60_000);
+    assert!(second.msg_id > first.msg_id);
 }
 
 #[test]
@@ -608,6 +638,9 @@ fn trusted_peers_limit_update_last_addr_and_revocation() {
         storage.upsert_trusted_peer(&updated_p1),
         Err(StorageError::InvalidInput(_))
     ));
+
+    // Reemparejar a propósito levanta la revocación en una sola operación
+    // (se comprueba en `repairing_lifts_revocation_atomically`).
 
     // Nuevo mensaje originado en par revocado (p.ej. reenvío transitivo) -> OriginRevoked
     let post_revoke = MessageRecord {
@@ -1188,4 +1221,51 @@ fn forged_future_local_origin_seq_is_rejected() {
         Some(&1)
     );
     assert_eq!(storage.list_messages(None, 10).unwrap(), vec![genuine]);
+}
+
+#[test]
+fn repairing_lifts_revocation_atomically() {
+    let (_dir, storage) = open_temp_storage();
+    let peer = make_peer(7, "Celular");
+    storage.upsert_trusted_peer(&peer).unwrap();
+    storage.revoke_peer(peer.device_id).unwrap();
+    assert!(storage.upsert_trusted_peer(&peer).is_err());
+
+    assert!(storage.trust_paired_peer(&peer).unwrap());
+    assert!(!storage.is_revoked(peer.device_id).unwrap());
+    assert!(storage.get_trusted_peer(peer.device_id).unwrap().is_some());
+    assert!(!storage.trust_paired_peer(&peer).unwrap());
+
+    // Si no cabe (límite de equipos), la revocación debe seguir intacta.
+    storage.revoke_peer(peer.device_id).unwrap();
+    for i in 20..20 + MAX_TRUSTED_PEERS as u8 {
+        storage.upsert_trusted_peer(&make_peer(i, "Otro")).unwrap();
+    }
+    assert!(matches!(
+        storage.trust_paired_peer(&peer),
+        Err(StorageError::TrustedPeersFull)
+    ));
+    assert!(storage.is_revoked(peer.device_id).unwrap());
+}
+
+#[test]
+fn second_open_is_reported_as_already_open_not_corruption() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("local_chat.redb");
+    let first = Storage::open(&path).unwrap();
+    let err = Storage::open(&path).err().expect("second open must fail");
+    assert!(err.is_database_already_open(), "{err}");
+    drop(first);
+    Storage::open(&path).expect("reopen after closing");
+}
+
+#[test]
+fn disk_reserve_is_enforced() {
+    let dir = TempDir::new().unwrap();
+    let free = core_storage::available_space(dir.path()).unwrap();
+    assert!(free > 0);
+    let err = core_storage::check_free_space_with_reserve(dir.path(), 1, u64::MAX - 1).unwrap_err();
+    assert!(err.is_insufficient_space());
+    core_storage::check_free_space_with_reserve(dir.path(), 0, 0).unwrap();
+    assert!(core_storage::same_volume(dir.path(), &dir.path().join("no-existe")));
 }

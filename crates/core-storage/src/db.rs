@@ -13,7 +13,7 @@ use crate::types::{
     decode_postcard_exact, encode_postcard, now_unix_ms, uuidv7_timestamp_ms, AttachmentMeta,
     BlobState, DeviceId, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody, MessageRecord,
     TrustedPeer, DB_SCHEMA_VERSION, MAX_CAPTION_BYTES, MAX_CERT_DER_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_FILENAME_BYTES, MAX_FILE_SIZE_BYTES, MAX_LIST_MESSAGES_LIMIT, MAX_MIME_TYPE_BYTES,
+    MAX_FILENAME_BYTES, MAX_FILE_SIZE_BYTES, MAX_HLC_AHEAD_MS, MAX_LIST_MESSAGES_LIMIT, MAX_MIME_TYPE_BYTES,
     MAX_ORIGINAL_NAME_BYTES, MAX_TEXT_MESSAGE_BYTES, MAX_TRUSTED_PEERS, MAX_UUID_V7_MS,
 };
 
@@ -194,8 +194,14 @@ impl Storage {
                 .checked_add(1)
                 .ok_or(StorageError::LimitExceeded("origin_seq"))?;
 
-            let prev_hlc_ms = read_last_hlc_ms(&meta)?;
+            // El reloj lógico (HLC) solo ordena: va dentro de `msg_id` y puede adelantarse para que
+            // una respuesta quede después de lo que responde. La fecha visible (`created_at_ms`)
+            // es siempre la del reloj local, aunque otro equipo tenga el suyo adelantado.
             let wall_ms = now_unix_ms().min(MAX_UUID_V7_MS);
+            let prev_hlc_ms = match read_last_hlc_ms(&meta)? {
+                prev if prev > max_trusted_hlc_ms(wall_ms) => 0,
+                prev => prev,
+            };
             let hlc_ms = if prev_hlc_ms == 0 {
                 wall_ms
             } else {
@@ -212,7 +218,7 @@ impl Storage {
                 msg_id,
                 origin_device,
                 origin_seq,
-                created_at_ms: hlc_ms,
+                created_at_ms: wall_ms,
                 body: normalized_body,
             };
             let encoded = encode_postcard(&record)?;
@@ -341,8 +347,10 @@ impl Storage {
             let remote_ms = uuidv7_timestamp_ms(&normalized_record.msg_id)
                 .max(normalized_record.created_at_ms.min(MAX_UUID_V7_MS))
                 .min(MAX_UUID_V7_MS);
-            let new_hlc_ms = prev_hlc_ms.max(remote_ms);
-            meta.insert(META_KEY_LAST_HLC_MS, new_hlc_ms.to_le_bytes().as_slice())?;
+            // Marcas absurdamente futuras se guardan en el historial, pero no arrastran el reloj.
+            if remote_ms > prev_hlc_ms && remote_ms <= max_trusted_hlc_ms(now_unix_ms()) {
+                meta.insert(META_KEY_LAST_HLC_MS, remote_ms.to_le_bytes().as_slice())?;
+            }
 
             InsertOutcome::Inserted
         };
@@ -530,6 +538,23 @@ impl Storage {
     /// Inserta o actualiza un par confiable. Permite actualizar un `device_id` existente cuando
     /// `len == MAX_TRUSTED_PEERS`, y retorna `TrustedPeersFull` para un nuevo par sobre el límite.
     pub fn upsert_trusted_peer(&self, peer: &TrustedPeer) -> Result<(), StorageError> {
+        self.write_trusted_peer(peer, false)
+    }
+
+    /// Confía en `peer` tras un emparejamiento aceptado en ambos equipos. A diferencia de
+    /// [`Storage::upsert_trusted_peer`], levanta en la misma transacción una revocación previa.
+    /// Devuelve `true` si el equipo estaba revocado.
+    pub fn trust_paired_peer(&self, peer: &TrustedPeer) -> Result<bool, StorageError> {
+        let was_revoked = self.is_revoked(peer.device_id)?;
+        self.write_trusted_peer(peer, true)?;
+        Ok(was_revoked)
+    }
+
+    fn write_trusted_peer(
+        &self,
+        peer: &TrustedPeer,
+        lift_revocation: bool,
+    ) -> Result<(), StorageError> {
         if peer.cert_der.is_empty() {
             return Err(StorageError::InvalidInput(
                 "peer cert_der cannot be empty".into(),
@@ -554,8 +579,10 @@ impl Storage {
 
         let write_txn = self.db.begin_write()?;
         {
-            let revoked = write_txn.open_table(REVOKED_PEERS_TABLE)?;
-            if revoked.get(&peer.device_id)?.is_some() {
+            let mut revoked = write_txn.open_table(REVOKED_PEERS_TABLE)?;
+            if lift_revocation {
+                let _ = revoked.remove(&peer.device_id)?;
+            } else if revoked.get(&peer.device_id)?.is_some() {
                 return Err(StorageError::InvalidInput(
                     "cannot trust a revoked device_id".into(),
                 ));
@@ -735,6 +762,11 @@ fn ensure_device_id(meta: &mut redb::Table<'_, &str, &[u8]>) -> Result<DeviceId,
             Ok(id)
         }
     }
+}
+
+/// Mayor marca lógica que se acepta como referencia respecto del reloj local.
+fn max_trusted_hlc_ms(wall_ms: u64) -> u64 {
+    wall_ms.saturating_add(MAX_HLC_AHEAD_MS).min(MAX_UUID_V7_MS - 1)
 }
 
 fn read_last_hlc_ms(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u64, StorageError> {

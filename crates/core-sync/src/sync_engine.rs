@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use core_storage::{
     STAGING_PART_TTL_SECS,
 };
 use quinn::{Connection, Endpoint, VarInt};
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
@@ -38,12 +38,31 @@ use crate::protocol::{
     ERR_INVALID_FRAME, ERR_LIMIT_EXCEEDED, ERR_REVOKED,
 };
 use crate::tls::{
-    build_sync_client_config, build_sync_server_config, TrustStore, FIXED_SNI,
+    build_sync_client_config, build_sync_server_config, negotiated_sync_v2, TrustStore, FIXED_SNI,
 };
-use crate::transfer::{hash_blob_reader, DownloadOutcome, TransferManager};
+use crate::transfer::{hash_blob_reader, DownloadOutcome, TransferConfig, TransferManager};
 
 const ENGINE_EVENT_CAPACITY: usize = 256;
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Reconnect polls after which the device with the larger id dials too. Normally only the smaller
+/// id dials; this covers networks where that side cannot reach or find the other one.
+const FALLBACK_DIAL_TICKS: u32 = 2;
+const NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Network failures in a row before telling the user (short hiccups stay silent).
+const NETWORK_FAILURES_BEFORE_NOTICE: u32 = 3;
+const NOT_YET_RECHECK: Duration = Duration::from_secs(60);
+
+fn network_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.min(6)).min(Duration::from_secs(60))
+}
+
+fn local_retry_delay(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(15),
+        2 => Duration::from_secs(60),
+        _ => Duration::from_secs(300),
+    }
+}
 
 /// Random-access read-only source for streaming an outgoing attachment without loading it into RAM.
 pub trait BlobReader: Send {
@@ -75,6 +94,12 @@ pub trait BlobSink: Send + Sync {
 
     /// Resolve the byte size of an outgoing attachment source before hashing.
     fn resolve_source_meta(&self, source_locator: &str) -> Result<u64, SinkError>;
+
+    /// Folder where received files are published, when it is a real path. `None` means it shares
+    /// the storage volume with the staging directory (Android).
+    fn destination_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Configuration for [`LocalChatEngine`].
@@ -100,6 +125,8 @@ pub struct EngineConfig {
     pub pairing_confirm_timeout: Duration,
     /// Per-IP cooldown duration after `PAIRING_IP_FAIL_LIMIT` failures (defaults to 10 s).
     pub pairing_ip_cooldown: Duration,
+    /// Disk reserve and timeouts applied to attachment transfers.
+    pub transfer: TransferConfig,
 }
 
 impl EngineConfig {
@@ -119,6 +146,7 @@ impl EngineConfig {
             pairing_ttl: Duration::from_secs(PAIRING_TTL_SECS),
             pairing_confirm_timeout: Duration::from_secs(PAIRING_CONFIRM_TIMEOUT_SECS),
             pairing_ip_cooldown: PAIRING_IP_COOLDOWN,
+            transfer: TransferConfig::default(),
         }
     }
 }
@@ -161,6 +189,12 @@ pub enum EngineEvent {
         state: BlobState,
         local_locator: Option<String>,
     },
+    /// An attachment could not be received. `message` is plain Spanish for the UI, which should
+    /// offer a manual retry; automatic retries continue with growing pauses.
+    BlobDownloadFailed {
+        blake3: [u8; 32],
+        message: String,
+    },
     PeerStatusChanged {
         device_id: DeviceId,
         online: bool,
@@ -169,6 +203,8 @@ pub enum EngineEvent {
         session_id: String,
         peer_name: String,
         sas_code: String,
+        /// The user revoked this peer before; accepting trusts it again.
+        previously_revoked: bool,
     },
     PairingFinished {
         session_id: String,
@@ -192,6 +228,37 @@ struct ActivePeerSession {
     /// True iff this connection matches the canonical tie-breaker direction
     /// (`min(local_id, peer_id)` initiated the QUIC connection).
     is_canonical: bool,
+    /// Peer negotiated `localchat/2` and understands `BlobAvailable`.
+    is_v2: bool,
+}
+
+/// The single task responsible for fetching one attachment.
+struct DownloadSlot {
+    /// Bumped by every kick so the task never misses one while finishing a round.
+    generation: u64,
+    /// The user pressed retry: skip any remaining pause.
+    manual: bool,
+    notify: Arc<Notify>,
+}
+
+enum DownloadRound {
+    /// Received, or already present.
+    Done,
+    /// Nobody connected can serve it now; a new connection or announcement restarts it.
+    Idle,
+    /// A connected peer is still receiving it and will announce it.
+    Waiting,
+    /// Peer busy or network problem.
+    Retry { busy: bool, message: String },
+    /// This device could not store the file.
+    LocalFailure(String),
+    Stopped,
+}
+
+#[derive(Default)]
+struct DialState {
+    offline_ticks: u32,
+    attempts: u32,
 }
 
 struct RunningState {
@@ -221,8 +288,12 @@ struct EngineCore {
     discovered_peers: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     active_peers: Mutex<HashMap<DeviceId, ActivePeerSession>>,
     online_peer_ids: RwLock<HashMap<DeviceId, ()>>,
-    dialing_peers: Mutex<HashMap<DeviceId, ()>>,
+    /// Keyed by address too, so a dial to a stale address never delays one to a fresh address.
+    dialing_peers: Mutex<HashSet<(DeviceId, SocketAddr)>>,
+    dial_states: Mutex<HashMap<DeviceId, DialState>>,
     pending_attachments: Mutex<HashMap<[u8; 32], AttachmentMeta>>,
+    downloads: Mutex<HashMap<[u8; 32], DownloadSlot>>,
+    advertised_ip: RwLock<IpAddr>,
     pending_confirmations: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     runtime: Mutex<Option<RunningState>>,
 }
@@ -272,11 +343,12 @@ impl LocalChatEngine {
         }
 
         let (events_tx, _) = broadcast::channel(ENGINE_EVENT_CAPACITY);
-        let transfer = Arc::new(TransferManager::new(
+        let transfer = Arc::new(TransferManager::with_config(
             Arc::clone(&storage),
             Arc::clone(&blob_sink),
             config.staging_dir.clone(),
             events_tx.clone(),
+            config.transfer.clone(),
         ));
 
         let core = Arc::new(EngineCore {
@@ -295,8 +367,11 @@ impl LocalChatEngine {
             discovered_peers: RwLock::new(HashMap::new()),
             active_peers: Mutex::new(HashMap::new()),
             online_peer_ids: RwLock::new(HashMap::new()),
-            dialing_peers: Mutex::new(HashMap::new()),
+            dialing_peers: Mutex::new(HashSet::new()),
+            dial_states: Mutex::new(HashMap::new()),
             pending_attachments: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(HashMap::new()),
+            advertised_ip: RwLock::new(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             pending_confirmations: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
         });
@@ -385,45 +460,49 @@ impl LocalChatEngine {
 
         // Start mDNS if enabled.
         let advertise_ip = select_advertise_ip(self.core.config.advertise_ip.as_deref(), &[]);
+        if let Ok(mut ip) = self.core.advertised_ip.write() {
+            *ip = advertise_ip;
+        }
         let mdns = if self.core.config.enable_mdns {
-            match MdnsHandle::start(
-                self.core.device_id,
-                self.core.display_name.clone(),
-                actual_port,
-                advertise_ip,
-                None,
-            ) {
-                Ok((handle, mut disc_rx)) => {
-                    let core_disc = Arc::clone(&self.core);
-                    let mut disc_shutdown = shutdown_rx.clone();
-                    tasks.push(tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = disc_shutdown.changed() => {
-                                    if *disc_shutdown.borrow() {
-                                        break;
-                                    }
-                                }
-                                evt = disc_rx.recv() => {
-                                    let Some(evt) = evt else { break; };
-                                    core_disc.handle_discovery_event(evt).await;
-                                }
-                            }
-                        }
-                    }));
-                    Some(handle)
-                }
-                Err(e) => {
-                    warn!("mDNS unavailable, falling back to last_addr cache: {e}");
-                    let _ = self.core.events_tx.send(EngineEvent::Warning {
-                        message: format!("mDNS discovery unavailable: {e}"),
-                    });
-                    None
-                }
-            }
+            self.core
+                .start_mdns(actual_port, advertise_ip, None, shutdown_rx.clone())
         } else {
             None
         };
+
+        // Keep this device findable when the Wi-Fi network or local IP changes.
+        if self.core.config.advertise_ip.is_none() && self.core.config.enable_mdns {
+            let core_net = Arc::clone(&self.core);
+            let mut net_shutdown = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(NETWORK_POLL_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = net_shutdown.changed() => {
+                            if *net_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            let Ok(ips) =
+                                tokio::task::spawn_blocking(|| discover_local_lan_ipv4s(&[])).await
+                            else {
+                                continue;
+                            };
+                            let current = core_net
+                                .advertised_ip
+                                .read()
+                                .map(|ip| *ip)
+                                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                            if let Some(new_ip) = changed_lan_ip(current, &ips) {
+                                core_net.apply_network_change(new_ip).await;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         // Main QUIC accept loop for `localchat/1`.
         {
@@ -509,6 +588,7 @@ impl LocalChatEngine {
                                 session_id: req.session_id,
                                 peer_name: req.peer_name,
                                 sas_code: req.sas_code,
+                                previously_revoked: req.previously_revoked,
                             });
                         }
                         Some(evt) = pairing_event_rx.recv() => {
@@ -561,6 +641,8 @@ impl LocalChatEngine {
         }
 
         let _ = state.shutdown_tx.send(true);
+        self.core.downloads.lock().await.clear();
+        self.core.dial_states.lock().await.clear();
 
         // Close all active peer connections and notify UI.
         let closed_peers: Vec<DeviceId> = {
@@ -697,6 +779,8 @@ impl LocalChatEngine {
             blob: Some(blob_entry.clone()),
         });
         self.core.broadcast_new_message(record.clone(), None).await;
+        // Peers may remember that we did not have (or had changed) a file with this content.
+        self.core.announce_blob_available(blob_entry.blake3).await;
         Ok((record, blob_entry))
     }
 
@@ -790,6 +874,7 @@ impl LocalChatEngine {
             advertise_ip,
             local_device_id: self.core.device_id,
             local_display_name: self.core.display_name.clone(),
+            local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
             local_cert_der: self.core.cert_der.clone(),
             local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
             trust_store: Arc::clone(&self.core.trust_store),
@@ -859,6 +944,7 @@ impl LocalChatEngine {
             PairingClientParams {
                 local_device_id: self.core.device_id,
                 local_display_name: self.core.display_name.clone(),
+                local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
                 local_cert_der: self.core.cert_der.clone(),
                 local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
                 trust_store: Arc::clone(&self.core.trust_store),
@@ -901,6 +987,7 @@ impl LocalChatEngine {
             PairingClientParams {
                 local_device_id: self.core.device_id,
                 local_display_name: self.core.display_name.clone(),
+                local_sync_port: self.core.active_sync_port.load(Ordering::SeqCst),
                 local_cert_der: self.core.cert_der.clone(),
                 local_key_pkcs8_der: self.core.key_pkcs8_der.clone(),
                 trust_store: Arc::clone(&self.core.trust_store),
@@ -927,8 +1014,7 @@ impl LocalChatEngine {
         guard
             .values()
             .filter_map(|p| {
-                if p.device_id == self.core.device_id || self.core.trust_store.is_revoked(&p.device_id)
-                {
+                if p.device_id == self.core.device_id {
                     return None;
                 }
                 let pair_addr = p.pair_addr?;
@@ -1004,7 +1090,10 @@ impl LocalChatEngine {
                 .find_attachment_by_blake3(&blake3)?
                 .ok_or_else(|| SyncError::NotFound("attachment metadata not found".into()))?;
             if let Some(existing) = storage.get_blob(&blake3)? {
-                if existing.state == BlobState::UnavailableAtSource {
+                if matches!(
+                    existing.state,
+                    BlobState::UnavailableAtSource | BlobState::SourceChanged
+                ) {
                     let _ = storage.delete_blob(&blake3)?;
                 }
             }
@@ -1018,8 +1107,22 @@ impl LocalChatEngine {
             pending.insert(blake3, meta.clone());
         }
 
-        self.core.trigger_blob_download_across_peers(meta).await;
+        if self.core.connected_peers().await.is_empty() {
+            let _ = self.core.events_tx.send(EngineEvent::BlobDownloadFailed {
+                blake3,
+                message: "No hay otro equipo conectado. La descarga empezará cuando se conecte."
+                    .into(),
+            });
+            return Ok(());
+        }
+        self.core.kick_download(meta, true).await;
         Ok(())
+    }
+
+    /// React to a new local IP address: announce it, drop an open pairing window (its QR points to
+    /// the old address) and reconnect. Called by the network watcher.
+    pub async fn apply_network_change(&self, new_ip: IpAddr) {
+        self.core.apply_network_change(new_ip).await;
     }
 
     /// Inject a discovered peer address (used by loopback integration tests without UDP 5353
@@ -1057,7 +1160,8 @@ impl EngineCore {
                     }
                 }
 
-                // 2. Scan message pages for attachment records not yet Available or UnavailableAtSource.
+                // 2. Scan message pages for attachment records still missing. `UnavailableAtSource`
+                //    is asked again: the source may have the file back, or be reachable now.
                 let mut cursor: Option<[u8; 16]> = None;
                 loop {
                     let page = storage.list_messages(cursor, 200)?;
@@ -1079,7 +1183,8 @@ impl EngineCore {
                                         // User deleted/moved it; do not silently re-download unless retried.
                                     }
                                 }
-                                Some(entry) if entry.state == BlobState::UnavailableAtSource => {}
+                                // Asking again could download the whole changed file each time.
+                                Some(entry) if entry.state == BlobState::SourceChanged => {}
                                 _ => {
                                     found.insert(meta.blake3, meta.clone());
                                 }
@@ -1202,9 +1307,6 @@ impl EngineCore {
         };
 
         for peer in trusted {
-            if !self.should_initiate_outbound(&peer.device_id) {
-                continue;
-            }
             let already_online = {
                 let peers = self.active_peers.lock().await;
                 peers
@@ -1212,23 +1314,43 @@ impl EngineCore {
                     .map(|s| s.conn.close_reason().is_none())
                     .unwrap_or(false)
             };
-            if already_online {
-                continue;
-            }
+            let attempt = {
+                let mut states = self.dial_states.lock().await;
+                if already_online {
+                    states.remove(&peer.device_id);
+                    continue;
+                }
+                let state = states.entry(peer.device_id).or_default();
+                state.offline_ticks = state.offline_ticks.saturating_add(1);
+                if !self.should_initiate_outbound(&peer.device_id)
+                    && state.offline_ticks <= FALLBACK_DIAL_TICKS
+                {
+                    continue;
+                }
+                state.attempts = state.attempts.wrapping_add(1);
+                state.attempts - 1
+            };
 
-            // Prefer live discovered address, falling back to stored `last_addr`.
+            // Alternate between the live discovered address and the stored `last_addr`: either
+            // one may be stale after a router or network change.
+            let mut candidates: Vec<SocketAddr> = Vec::with_capacity(2);
             let discovered_addr = self
                 .discovered_peers
                 .read()
                 .ok()
                 .and_then(|m| m.get(&peer.device_id).map(|d| d.sync_addr));
-            let target_addr = discovered_addr
-                .or_else(|| peer.last_addr.as_deref().and_then(|s| s.parse().ok()));
-
-            if let Some(addr) = target_addr {
-                self.spawn_outbound_dial(endpoint.clone(), peer.device_id, addr, shutdown_rx.clone())
-                    .await;
+            let stored_addr = peer.last_addr.as_deref().and_then(|s| s.parse().ok());
+            for addr in [discovered_addr, stored_addr].into_iter().flatten() {
+                if !candidates.contains(&addr) {
+                    candidates.push(addr);
+                }
             }
+            if candidates.is_empty() {
+                continue;
+            }
+            let addr = candidates[attempt as usize % candidates.len()];
+            self.spawn_outbound_dial(endpoint.clone(), peer.device_id, addr, shutdown_rx.clone())
+                .await;
         }
     }
 
@@ -1252,10 +1374,9 @@ impl EngineCore {
         }
         {
             let mut dialing = self.dialing_peers.lock().await;
-            if dialing.contains_key(&peer_id) {
+            if !dialing.insert((peer_id, addr)) {
                 return;
             }
-            dialing.insert(peer_id, ());
         }
 
         let core = Arc::clone(self);
@@ -1267,7 +1388,7 @@ impl EngineCore {
                         Ok(Ok(conn)) => {
                             {
                                 let mut dialing = core.dialing_peers.lock().await;
-                                dialing.remove(&peer_id);
+                                dialing.remove(&(peer_id, addr));
                             }
                             core.handle_established_connection(conn, true, Some(addr), shutdown_rx)
                                 .await;
@@ -1287,7 +1408,7 @@ impl EngineCore {
             }
 
             let mut dialing = core.dialing_peers.lock().await;
-            dialing.remove(&peer_id);
+            dialing.remove(&(peer_id, addr));
         });
     }
 
@@ -1318,6 +1439,7 @@ impl EngineCore {
         }
 
         let is_canonical = self.is_canonical_connection(&peer_id, is_initiator);
+        let is_v2 = negotiated_sync_v2(&conn);
 
         // Open (client) or accept (server) the dedicated bidirectional control stream first.
         let (mut ctrl_send, mut ctrl_recv) = if is_initiator {
@@ -1430,6 +1552,7 @@ impl EngineCore {
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
                     is_canonical,
+                    is_v2,
                 },
             );
         }
@@ -1445,12 +1568,9 @@ impl EngineCore {
         // Update peer's stored display_name and `last_addr` if dialed or discovered.
         {
             let storage = Arc::clone(&self.storage);
-            let known_addr = dialed_addr.or_else(|| {
-                self.discovered_peers
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&peer_id).map(|d| d.sync_addr))
-            });
+            // Peers dial from their main sync endpoint, so the remote address of an authenticated
+            // incoming connection is also where they can be reached.
+            let known_addr = dialed_addr.unwrap_or_else(|| conn.remote_address());
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(Some(mut peer)) = storage.get_trusted_peer(peer_id) {
                     let mut changed = false;
@@ -1458,12 +1578,10 @@ impl EngineCore {
                         peer.display_name = peer_display_name;
                         changed = true;
                     }
-                    if let Some(addr) = known_addr {
-                        let s = addr.to_string();
-                        if peer.last_addr.as_deref() != Some(s.as_str()) {
-                            peer.last_addr = Some(s);
-                            changed = true;
-                        }
+                    let addr = known_addr.to_string();
+                    if peer.last_addr.as_deref() != Some(addr.as_str()) {
+                        peer.last_addr = Some(addr);
+                        changed = true;
                     }
                     if changed {
                         let _ = storage.upsert_trusted_peer(&peer);
@@ -1522,7 +1640,8 @@ impl EngineCore {
                                 let tm = Arc::clone(&blob_transfer);
                                 let sd = blob_shutdown.clone();
                                 tokio::spawn(async move {
-                                    tm.handle_incoming_blob_stream(b_send, b_recv, sd).await;
+                                    tm.handle_incoming_blob_stream(b_send, b_recv, peer_id, is_v2, sd)
+                                        .await;
                                 });
                             }
                             Err(_) => break,
@@ -1533,8 +1652,8 @@ impl EngineCore {
         });
 
         // Trigger pending/partial attachment downloads from this newly connected peer.
-        self.trigger_pending_blobs_from_peer(peer_id, conn.clone(), shutdown_rx.clone())
-            .await;
+        self.transfer.clear_transient_marks_for_peer(&peer_id);
+        self.kick_pending_downloads().await;
 
         // Main control stream reader loop.
         loop {
@@ -1629,6 +1748,9 @@ impl EngineCore {
                             let _ = control_tx.try_send(ControlMessage::DeltaRequest { from_vector: vv });
                         }
                     }
+                }
+                ControlMessage::BlobAvailable { blake3 } => {
+                    self.handle_blob_available(peer_id, blake3).await;
                 }
                 ControlMessage::NewMessage(rec) => {
                     match self.ingest_remote_record(peer_id, &rec).await {
@@ -1801,12 +1923,14 @@ impl EngineCore {
                         })
                         .unwrap_or(false);
 
-                    if !already_available {
+                    if already_available {
+                        self.announce_blob_available(meta.blake3).await;
+                    } else {
                         {
                             let mut pending = self.pending_attachments.lock().await;
                             pending.insert(meta.blake3, meta.clone());
                         }
-                        self.trigger_blob_download_across_peers(meta).await;
+                        self.kick_download(meta, false).await;
                     }
                 }
 
@@ -1848,87 +1972,332 @@ impl EngineCore {
         }
     }
 
-    async fn trigger_pending_blobs_from_peer(
-        self: &Arc<Self>,
-        peer_id: DeviceId,
-        conn: Connection,
-        shutdown_rx: watch::Receiver<bool>,
-    ) {
+    /// Tell connected peers that this device now holds a complete copy of `blake3`.
+    async fn announce_blob_available(&self, blake3: [u8; 32]) {
+        let senders: Vec<mpsc::Sender<ControlMessage>> = {
+            let peers = self.active_peers.lock().await;
+            peers
+                .values()
+                .filter(|s| s.is_v2)
+                .map(|s| s.control_tx.clone())
+                .collect()
+        };
+        for tx in senders {
+            let _ = tx.try_send(ControlMessage::BlobAvailable { blake3 });
+        }
+    }
+
+    async fn handle_blob_available(self: &Arc<Self>, peer_id: DeviceId, blake3: [u8; 32]) {
+        self.transfer.clear_mark(&blake3, &peer_id);
+        let known = self.pending_attachments.lock().await.get(&blake3).cloned();
+        let meta = match known {
+            Some(meta) => Some(meta),
+            None => {
+                // Not waiting for it in this session: only a changed source is worth reviving.
+                let storage = Arc::clone(&self.storage);
+                tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+                    match storage.get_blob(&blake3)? {
+                        Some(e) if e.state == BlobState::SourceChanged => {
+                            storage.find_attachment_by_blake3(&blake3)
+                        }
+                        _ => Ok(None),
+                    }
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            }
+        };
+        if let Some(meta) = meta {
+            self.pending_attachments
+                .lock()
+                .await
+                .insert(blake3, meta.clone());
+            self.kick_download(meta, false).await;
+        }
+    }
+
+    async fn connected_peers(&self) -> Vec<(DeviceId, Connection)> {
+        self.active_peers
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, s)| s.conn.close_reason().is_none())
+            .map(|(id, s)| (*id, s.conn.clone()))
+            .collect()
+    }
+
+    async fn kick_pending_downloads(self: &Arc<Self>) {
         let pending: Vec<AttachmentMeta> = {
             let map = self.pending_attachments.lock().await;
             map.values().cloned().collect()
         };
         for meta in pending {
-            if self.transfer.is_peer_unavailable(&meta.blake3, &peer_id) {
-                continue;
-            }
-            let core = Arc::clone(self);
-            let conn_clone = conn.clone();
-            let sd_clone = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let res = Arc::clone(&core.transfer)
-                    .download_blob_from_peer(peer_id, conn_clone, meta.clone(), sd_clone)
-                    .await;
-                if matches!(
-                    res,
-                    Ok(DownloadOutcome::Published(_)) | Ok(DownloadOutcome::AlreadyAvailable)
-                ) {
-                    let mut map = core.pending_attachments.lock().await;
-                    map.remove(&meta.blake3);
-                }
-            });
+            self.kick_download(meta, false).await;
         }
     }
 
-    async fn trigger_blob_download_across_peers(self: &Arc<Self>, meta: AttachmentMeta) {
+    /// Start fetching `meta`, or wake the task already responsible for it.
+    async fn kick_download(self: &Arc<Self>, meta: AttachmentMeta, manual: bool) {
         let shutdown_rx = {
             let guard = self.runtime.lock().await;
             let Some(ref state) = *guard else { return };
             state.shutdown_tx.subscribe()
         };
 
-        let connected_peers: Vec<(DeviceId, Connection)> = {
-            let peers = self.active_peers.lock().await;
-            peers
-                .iter()
-                .map(|(id, s)| (*id, s.conn.clone()))
-                .collect()
-        };
-
-        if connected_peers.is_empty() {
+        let mut downloads = self.downloads.lock().await;
+        if let Some(slot) = downloads.get_mut(&meta.blake3) {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.manual |= manual;
+            slot.notify.notify_one();
             return;
         }
+        let notify = Arc::new(Notify::new());
+        downloads.insert(
+            meta.blake3,
+            DownloadSlot {
+                generation: 0,
+                manual,
+                notify: Arc::clone(&notify),
+            },
+        );
+        drop(downloads);
 
         let core = Arc::clone(self);
-        tokio::spawn(async move {
-            for (peer_id, conn) in connected_peers {
-                if *shutdown_rx.borrow() {
-                    break;
+        tokio::spawn(async move { core.run_download(meta, notify, shutdown_rx).await });
+    }
+
+    /// Fetch one attachment, retrying with growing pauses while a connected peer may have it.
+    async fn run_download(
+        self: Arc<Self>,
+        meta: AttachmentMeta,
+        notify: Arc<Notify>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut failures = 0u32;
+        loop {
+            let seen_generation = {
+                let mut downloads = self.downloads.lock().await;
+                let Some(slot) = own_slot(&mut downloads, &meta.blake3, &notify) else {
+                    return;
+                };
+                if std::mem::take(&mut slot.manual) {
+                    failures = 0;
                 }
-                if core.transfer.is_peer_unavailable(&meta.blake3, &peer_id) {
+                slot.generation
+            };
+
+            let round = self.run_download_round(&meta, &shutdown_rx).await;
+            let (delay, only_manual) = match round {
+                DownloadRound::Done => {
+                    self.pending_attachments.lock().await.remove(&meta.blake3);
+                    self.release_slot(&meta.blake3, &notify).await;
+                    self.announce_blob_available(meta.blake3).await;
+                    return;
+                }
+                DownloadRound::Stopped => {
+                    self.release_slot(&meta.blake3, &notify).await;
+                    return;
+                }
+                DownloadRound::Idle => (None, false),
+                DownloadRound::Waiting => (Some(NOT_YET_RECHECK), false),
+                DownloadRound::Retry { busy, message } => {
+                    failures = failures.saturating_add(1);
+                    if !busy && failures == NETWORK_FAILURES_BEFORE_NOTICE {
+                        let _ = self.events_tx.send(EngineEvent::BlobDownloadFailed {
+                            blake3: meta.blake3,
+                            message,
+                        });
+                    }
+                    (Some(network_retry_delay(failures)), false)
+                }
+                DownloadRound::LocalFailure(message) => {
+                    failures = failures.saturating_add(1);
+                    let _ = self.events_tx.send(EngineEvent::BlobDownloadFailed {
+                        blake3: meta.blake3,
+                        message,
+                    });
+                    (Some(local_retry_delay(failures)), true)
+                }
+            };
+
+            {
+                let mut downloads = self.downloads.lock().await;
+                let Some(slot) = own_slot(&mut downloads, &meta.blake3, &notify) else {
+                    return;
+                };
+                // Something happened during the round (e.g. the peer reconnected): go again now.
+                if slot.manual || (!only_manual && slot.generation != seen_generation) {
                     continue;
                 }
-                match Arc::clone(&core.transfer)
-                    .download_blob_from_peer(peer_id, conn, meta.clone(), shutdown_rx.clone())
-                    .await
-                {
-                    Ok(DownloadOutcome::Published(_)) | Ok(DownloadOutcome::AlreadyAvailable) => {
-                        let mut map = core.pending_attachments.lock().await;
-                        map.remove(&meta.blake3);
-                        break;
+                if delay.is_none() {
+                    downloads.remove(&meta.blake3);
+                    return;
+                }
+            }
+
+            let sleep = tokio::time::sleep(delay.unwrap_or_default());
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        self.release_slot(&meta.blake3, &notify).await;
+                        return;
                     }
-                    Ok(DownloadOutcome::AlreadyInProgress) => break,
-                    Ok(DownloadOutcome::PeerUnavailable) => continue,
-                    Err(e) => {
-                        debug!(
-                            "download of {} from peer {} failed: {e}",
-                            hex::encode(&meta.blake3[..6]),
-                            hex::encode(&peer_id[..6])
-                        );
+                    _ = &mut sleep => break,
+                    _ = notify.notified() => {
+                        let mut downloads = self.downloads.lock().await;
+                        let Some(slot) = own_slot(&mut downloads, &meta.blake3, &notify) else {
+                            return;
+                        };
+                        // A full disk or missing folder is not fixed by a peer reconnecting.
+                        if slot.manual || (!only_manual && slot.generation != seen_generation) {
+                            break;
+                        }
                     }
                 }
             }
-        });
+        }
+    }
+
+    async fn release_slot(&self, blake3: &[u8; 32], notify: &Arc<Notify>) {
+        let mut downloads = self.downloads.lock().await;
+        if own_slot(&mut downloads, blake3, notify).is_some() {
+            downloads.remove(blake3);
+        }
+    }
+
+    /// Ask every connected peer once.
+    async fn run_download_round(
+        self: &Arc<Self>,
+        meta: &AttachmentMeta,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) -> DownloadRound {
+        let mut not_ready = false;
+        let mut retry: Option<(bool, String)> = None;
+
+        for (peer_id, conn) in self.connected_peers().await {
+            if *shutdown_rx.borrow() {
+                return DownloadRound::Stopped;
+            }
+            if self.transfer.is_peer_unavailable(&meta.blake3, &peer_id) {
+                continue;
+            }
+            let outcome = Arc::clone(&self.transfer)
+                .download_blob_from_peer(peer_id, conn, meta.clone(), shutdown_rx.clone())
+                .await;
+            match outcome {
+                Ok(DownloadOutcome::Published(_) | DownloadOutcome::AlreadyAvailable) => {
+                    return DownloadRound::Done;
+                }
+                Ok(DownloadOutcome::PeerUnavailable | DownloadOutcome::SourceChanged) => {}
+                Ok(DownloadOutcome::PeerNotReady) => not_ready = true,
+                Ok(DownloadOutcome::PeerBusy | DownloadOutcome::AlreadyInProgress) => {
+                    retry.get_or_insert((true, String::new()));
+                }
+                Err(e) => {
+                    if *shutdown_rx.borrow() {
+                        return DownloadRound::Stopped;
+                    }
+                    warn!(
+                        "download of {} from peer {} failed: {e}",
+                        hex::encode(&meta.blake3[..6]),
+                        hex::encode(&peer_id[..6])
+                    );
+                    if e.is_local_failure() {
+                        return DownloadRound::LocalFailure(e.download_message());
+                    }
+                    retry = Some((false, e.download_message()));
+                }
+            }
+        }
+
+        if let Some((busy, message)) = retry {
+            return DownloadRound::Retry { busy, message };
+        }
+        let _ = self
+            .transfer
+            .settle_source_changed(meta.blake3, meta.size_bytes)
+            .await;
+        if not_ready {
+            DownloadRound::Waiting
+        } else {
+            DownloadRound::Idle
+        }
+    }
+
+    /// Start announcing and browsing. `None` if mDNS is unavailable (e.g. no network yet).
+    fn start_mdns(
+        self: &Arc<Self>,
+        sync_port: u16,
+        advertise_ip: IpAddr,
+        pair_port: Option<u16>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Option<MdnsHandle> {
+        match MdnsHandle::start(
+            self.device_id,
+            self.display_name.clone(),
+            sync_port,
+            advertise_ip,
+            pair_port,
+        ) {
+            Ok((handle, mut disc_rx)) => {
+                let core = Arc::clone(self);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            evt = disc_rx.recv() => {
+                                let Some(evt) = evt else { break; };
+                                core.handle_discovery_event(evt).await;
+                            }
+                        }
+                    }
+                });
+                Some(handle)
+            }
+            Err(e) => {
+                warn!("mDNS unavailable, falling back to last_addr cache: {e}");
+                let _ = self.events_tx.send(EngineEvent::Warning {
+                    message: "No se pudo activar la búsqueda automática de equipos en la red. Se \
+                              usará la última dirección conocida."
+                        .into(),
+                });
+                None
+            }
+        }
+    }
+
+    async fn apply_network_change(self: &Arc<Self>, new_ip: IpAddr) {
+        info!("local network changed; announcing the new address");
+        if let Ok(mut ip) = self.advertised_ip.write() {
+            *ip = new_ip;
+        }
+        self.dial_states.lock().await.clear();
+
+        let mut runtime_guard = self.runtime.lock().await;
+        let Some(state) = runtime_guard.as_mut() else {
+            return;
+        };
+        if let Some(host) = state.pairing_host.take() {
+            host.cancel();
+            let _ = self.events_tx.send(EngineEvent::Warning {
+                message: "La red cambió: genera un código de emparejamiento nuevo.".into(),
+            });
+        }
+        if self.config.enable_mdns {
+            // A fresh daemon joins multicast on the new interface and announces right away.
+            if let Some(old) = state.mdns.take() {
+                let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
+            }
+            let sync_port = self.active_sync_port.load(Ordering::SeqCst);
+            state.mdns = self.start_mdns(sync_port, new_ip, None, state.shutdown_tx.subscribe());
+        }
     }
 
     async fn handle_pairing_task_event(self: &Arc<Self>, evt: PairingTaskEvent) {
@@ -1955,23 +2324,20 @@ impl EngineCore {
                                 ),
                             });
                         }
-                        // Immediately initiate sync if we know this peer's sync address and are tie-breaker initiator.
+                        // Connect right away; the other side takes over after a few seconds
+                        // if this device cannot reach it.
                         if self.should_initiate_outbound(&peer.device_id) {
-                            let discovered_addr = self
-                                .discovered_peers
-                                .read()
-                                .ok()
-                                .and_then(|m| m.get(&peer.device_id).map(|d| d.sync_addr));
-                            if let Some(addr) = discovered_addr {
+                            if let Some(addr) = self.pairing_sync_addr(&peer) {
                                 self.try_dial_peer_if_running(peer.device_id, addr).await;
                             }
                         }
                     }
                     Err(e) => {
+                        warn!("failed to save paired peer: {e}");
                         let _ = self.events_tx.send(EngineEvent::PairingFinished {
                             session_id,
                             success: false,
-                            reason: Some(e.to_string()),
+                            reason: Some(describe_save_error(&e)),
                         });
                     }
                 }
@@ -2035,12 +2401,18 @@ impl EngineCore {
         }
     }
 
+    /// Where to reach a freshly paired peer: the address it was just talking from, else mDNS.
+    fn pairing_sync_addr(&self, peer: &PairedPeerInfo) -> Option<SocketAddr> {
+        peer.sync_addr.or_else(|| {
+            self.discovered_peers
+                .read()
+                .ok()
+                .and_then(|m| m.get(&peer.device_id).map(|d| d.sync_addr))
+        })
+    }
+
     async fn persist_paired_peer(&self, peer: &PairedPeerInfo) -> Result<usize, SyncError> {
-        let last_addr = self
-            .discovered_peers
-            .read()
-            .ok()
-            .and_then(|m| m.get(&peer.device_id).map(|d| d.sync_addr.to_string()));
+        let last_addr = self.pairing_sync_addr(peer).map(|a| a.to_string());
 
         let trusted_peer = TrustedPeer {
             device_id: peer.device_id,
@@ -2055,14 +2427,44 @@ impl EngineCore {
         let peer_id = peer.device_id;
         let fp = peer.cert_sha256;
         let count = tokio::task::spawn_blocking(move || -> Result<usize, SyncError> {
-            storage.upsert_trusted_peer(&trusted_peer)?;
+            // Both users accepted: this also lifts a previous revocation on purpose.
+            storage.trust_paired_peer(&trusted_peer)?;
             Ok(storage.trusted_peers()?.len())
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
 
-        self.trust_store.upsert_trusted(peer_id, fp);
+        self.trust_store.trust_paired(peer_id, fp);
         Ok(count)
+    }
+}
+
+/// The slot of `blake3`, only if it still belongs to the task holding `notify`.
+fn own_slot<'a>(
+    downloads: &'a mut HashMap<[u8; 32], DownloadSlot>,
+    blake3: &[u8; 32],
+    notify: &Arc<Notify>,
+) -> Option<&'a mut DownloadSlot> {
+    downloads
+        .get_mut(blake3)
+        .filter(|slot| Arc::ptr_eq(&slot.notify, notify))
+}
+
+/// New address to announce, or `None` while the current one is still valid or there is no network.
+fn changed_lan_ip(current: IpAddr, available: &[Ipv4Addr]) -> Option<IpAddr> {
+    if available.iter().any(|ip| IpAddr::V4(*ip) == current) {
+        return None;
+    }
+    available.first().copied().map(IpAddr::V4)
+}
+
+fn describe_save_error(err: &SyncError) -> String {
+    match err {
+        SyncError::Storage(StorageError::TrustedPeersFull) => {
+            "Este equipo ya tiene el máximo de equipos emparejados. Revoca uno que ya no uses."
+                .into()
+        }
+        _ => "No se pudo guardar el emparejamiento en este equipo.".into(),
     }
 }
 
@@ -2070,4 +2472,33 @@ enum IngestAction {
     Inserted,
     Ignored,
     GapDetected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_change_is_detected_only_when_the_current_ip_is_gone() {
+        let home = Ipv4Addr::new(192, 168, 1, 20);
+        let office = Ipv4Addr::new(10, 0, 0, 7);
+        let offline = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(changed_lan_ip(IpAddr::V4(home), &[office, home]), None);
+        assert_eq!(changed_lan_ip(IpAddr::V4(home), &[]), None);
+        assert_eq!(
+            changed_lan_ip(IpAddr::V4(home), &[office]),
+            Some(IpAddr::V4(office))
+        );
+        // The app was opened before the Wi-Fi connected.
+        assert_eq!(changed_lan_ip(offline, &[home]), Some(IpAddr::V4(home)));
+    }
+
+    #[test]
+    fn retries_always_pause() {
+        for failures in 1..40 {
+            assert!(network_retry_delay(failures) >= Duration::from_secs(2));
+            assert!(network_retry_delay(failures) <= Duration::from_secs(60));
+            assert!(local_retry_delay(failures) >= Duration::from_secs(15));
+        }
+    }
 }

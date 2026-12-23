@@ -53,8 +53,47 @@ pub enum SyncError {
     InvalidInput(String),
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
+    /// The peer served bytes that do not match the announced BLAKE3: the original file changed.
+    #[error("source file changed after it was sent")]
+    SourceChanged,
     #[error("engine is not running")]
     NotRunning,
     #[error("not found: {0}")]
     NotFound(String),
+}
+
+impl SyncError {
+    /// `true` when the failure comes from this device (disk, permissions, folder) rather than
+    /// from the network or the other peer.
+    pub fn is_local_failure(&self) -> bool {
+        matches!(self, Self::Storage(_) | Self::Sink(_) | Self::Io(_))
+    }
+
+    /// Plain Spanish explanation of a failed attachment download, ready to show in the UI.
+    pub fn download_message(&self) -> String {
+        const NO_SPACE: &str = "No hay espacio suficiente en este dispositivo. Libera espacio y \
+                                pulsa Reintentar.";
+        match self {
+            Self::Storage(e) if e.is_insufficient_space() => NO_SPACE.into(),
+            Self::Sink(SinkError::DiskFull(_)) => NO_SPACE.into(),
+            Self::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => NO_SPACE.into(),
+            Self::Sink(SinkError::PermissionDenied(_)) => {
+                "No se pudo guardar el archivo: no hay permiso para escribir en la carpeta de \
+                 destino."
+                    .into()
+            }
+            Self::Sink(SinkError::NotFound(_)) => {
+                "No se pudo guardar el archivo: no se encuentra la carpeta de destino.".into()
+            }
+            Self::Storage(_) | Self::Sink(_) | Self::Io(_) => {
+                "No se pudo guardar el archivo en este dispositivo.".into()
+            }
+            Self::SourceChanged => {
+                "El archivo original cambió después de enviarse. Pide que lo envíen otra vez."
+                    .into()
+            }
+            Self::LimitExceeded(_) => "El archivo supera el tamaño máximo permitido.".into(),
+            _ => "No se pudo descargar el archivo: el otro equipo no responde.".into(),
+        }
+    }
 }

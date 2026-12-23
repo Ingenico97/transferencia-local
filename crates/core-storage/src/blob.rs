@@ -267,30 +267,63 @@ fn find_existing_ancestor(dir: &Path) -> Result<&Path, StorageError> {
     )))
 }
 
-/// Comprueba que el volumen de `dir` tenga al menos `required_bytes + STAGING_DISK_MARGIN_BYTES`
-/// libres y devuelve los bytes disponibles detectados.
+/// Bytes libres en el volumen que contiene `dir` (o su ancestro existente más cercano).
 ///
 /// Usa `GetDiskFreeSpaceExW` en Windows y `libc::statvfs` en Unix/Android.
-pub fn check_free_space(dir: &Path, required_bytes: u64) -> Result<u64, StorageError> {
-    let needed = required_bytes
-        .checked_add(STAGING_DISK_MARGIN_BYTES)
-        .ok_or(StorageError::LimitExceeded("insufficient_disk_space"))?;
-
+pub fn available_space(dir: &Path) -> Result<u64, StorageError> {
     let existing = find_existing_ancestor(dir)?;
-
     #[cfg(any(windows, unix))]
     {
-        let available = query_available_space(existing)?;
-        if available < needed {
-            return Err(StorageError::LimitExceeded("insufficient_disk_space"));
-        }
-        Ok(available)
+        Ok(query_available_space(existing)?)
     }
-
     #[cfg(not(any(windows, unix)))]
     {
         let _ = fs::metadata(existing)?;
-        let _ = needed;
         Ok(u64::MAX)
+    }
+}
+
+/// Comprueba que el volumen de `dir` tenga al menos `required_bytes + reserve_bytes` libres y
+/// devuelve los bytes disponibles detectados.
+pub fn check_free_space_with_reserve(
+    dir: &Path,
+    required_bytes: u64,
+    reserve_bytes: u64,
+) -> Result<u64, StorageError> {
+    let needed = required_bytes
+        .checked_add(reserve_bytes)
+        .ok_or(StorageError::LimitExceeded("insufficient_disk_space"))?;
+    let available = available_space(dir)?;
+    if available < needed {
+        return Err(StorageError::LimitExceeded("insufficient_disk_space"));
+    }
+    Ok(available)
+}
+
+/// Igual que [`check_free_space_with_reserve`] con el margen mínimo `STAGING_DISK_MARGIN_BYTES`.
+pub fn check_free_space(dir: &Path, required_bytes: u64) -> Result<u64, StorageError> {
+    check_free_space_with_reserve(dir, required_bytes, STAGING_DISK_MARGIN_BYTES)
+}
+
+/// Indica si ambas rutas (o sus ancestros existentes) están en el mismo volumen. Ante la duda
+/// devuelve `false`, para que quien llame compruebe ambos por separado.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (find_existing_ancestor(a), find_existing_ancestor(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca.components().next() == cb.components().next(),
+            _ => false,
+        }
     }
 }

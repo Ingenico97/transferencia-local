@@ -3,10 +3,16 @@ use std::time::{Duration, Instant};
 use core_storage::{now_unix_ms, DeviceId, PAIRING_CONFIRM_TIMEOUT_SECS};
 use core_sync::{DiscoveredPairingHost, LocalInfo, PairingPayload, PeerInfo};
 use egui::{Color32, ColorImage, Context, RichText, TextureHandle, TextureOptions, Ui, Vec2};
+use crate::theme::Colors;
 use qrcode::{Color as QrColor, QrCode};
 
 const SHARED_HISTORY_NOTICE: &str = "Al aceptar, ambos equipos compartirán TODO el historial del chat, incluidos los mensajes y archivos anteriores y los de tus otros equipos. Acepta solo si el otro equipo es tuyo o de alguien de total confianza.";
 const REVOKE_NOTICE: &str = "Revocar solo afecta a este equipo: dejará de conectarse con él, pero no borra lo que ya recibió. Si perdiste el dispositivo, revócalo también en tus otros equipos. Si te equivocas, puedes volver a emparejarlo.";
+
+// Accept and reject keep the same colors in every theme: they decide who is trusted.
+const BUTTON_INK: Color32 = Color32::WHITE;
+const ACCEPT: Color32 = Color32::from_rgb(30, 120, 58);
+const REJECT: Color32 = Color32::from_rgb(178, 42, 42);
 
 /// Pending mutual 6-digit SAS verification request emitted by `LocalChatEngine`.
 #[derive(Debug, Clone)]
@@ -159,7 +165,7 @@ pub fn render_pairing_window(
     ctx.request_repaint_after(Duration::from_millis(500));
 
     let mut is_open = state.open;
-    egui::Window::new("Emparejamiento y dispositivos")
+    egui::Window::new("Equipos")
         .open(&mut is_open)
         .default_width(560.0)
         .min_width(480.0)
@@ -169,9 +175,9 @@ pub fn render_pairing_window(
                 // Status message feedback
                 if let Some((is_err, ref msg)) = state.status_message {
                     let color = if is_err {
-                        Color32::from_rgb(210, 60, 60)
+                        Colors::get(ui.ctx()).error
                     } else {
-                        Color32::from_rgb(40, 150, 75)
+                        Colors::get(ui.ctx()).ok
                     };
                     ui.colored_label(color, msg);
                     ui.add_space(6.0);
@@ -228,7 +234,7 @@ fn render_host_section(
                     ui.image((tex.id(), Vec2::splat(200.0)));
                 }
                 Err(e) => {
-                    ui.colored_label(Color32::from_rgb(210, 60, 60), e);
+                    ui.colored_label(Colors::get(ui.ctx()).error, e);
                 }
             }
 
@@ -238,9 +244,9 @@ fn render_host_section(
                     RichText::new(format!("Tiempo restante: {remaining_secs} s"))
                         .strong()
                         .color(if remaining_secs <= 10 {
-                            Color32::from_rgb(210, 120, 30)
+                            Colors::get(ui.ctx()).warn
                         } else {
-                            Color32::from_rgb(40, 150, 75)
+                            Colors::get(ui.ctx()).ok
                         }),
                 );
                 ui.add_space(8.0);
@@ -384,10 +390,13 @@ fn render_peers_section(
 
     if peers.len() > 2 {
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgba_unmultiplied(230, 160, 40, 35))
+            .fill({
+                let c = Colors::get(ui.ctx());
+                c.tint(c.warn)
+            })
             .show(ui, |ui| {
                 ui.colored_label(
-                    Color32::from_rgb(200, 120, 20),
+                    Colors::get(ui.ctx()).warn,
                     format!(
                         "Aviso: hay {} dispositivos remotos emparejados. Para el uso normal de 3 equipos propios (2 pares remotos), recuerda revocar cualquier dispositivo antiguo que hayas reemplazado.",
                         peers.len()
@@ -406,9 +415,9 @@ fn render_peers_section(
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (dot_color, status_text) = if peer.online {
-                    (Color32::from_rgb(46, 175, 80), "En línea")
+                    (Colors::get(ui.ctx()).ok, "En línea")
                 } else {
-                    (Color32::GRAY, "Desconectado")
+                    (Colors::get(ui.ctx()).muted, "Desconectado")
                 };
                 ui.colored_label(dot_color, "⏺");
                 ui.vertical(|ui| {
@@ -432,9 +441,9 @@ fn render_peers_section(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Confirmar revocación").color(Color32::WHITE),
+                                    RichText::new("Confirmar revocación").color(BUTTON_INK),
                                 )
-                                .fill(Color32::from_rgb(185, 45, 45)),
+                                .fill(REJECT),
                             )
                             .clicked()
                         {
@@ -448,7 +457,7 @@ fn render_peers_section(
             });
             if state.confirm_revoke_peer == Some(peer.device_id) {
                 ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(200, 120, 20), REVOKE_NOTICE);
+                ui.colored_label(Colors::get(ui.ctx()).warn, REVOKE_NOTICE);
             }
         });
         ui.add_space(4.0);
@@ -495,13 +504,16 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
             ui.add_space(10.0);
 
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(230, 160, 40, 35))
+                .fill({
+                let c = Colors::get(ui.ctx());
+                c.tint(c.warn)
+            })
                 .show(ui, |ui| {
                     ui.label(RichText::new(SHARED_HISTORY_NOTICE).strong());
                     if pending.previously_revoked {
                         ui.add_space(4.0);
                         ui.colored_label(
-                            Color32::from_rgb(205, 55, 55),
+                            Colors::get(ui.ctx()).error,
                             "Antes revocaste este equipo. Si aceptas, volverá a ser de confianza.",
                         );
                     }
@@ -511,8 +523,8 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Coincide, emparejar").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(40, 145, 70)),
+                        egui::Button::new(RichText::new("Coincide, emparejar").color(BUTTON_INK))
+                            .fill(ACCEPT),
                     )
                     .clicked()
                 {
@@ -524,8 +536,8 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
 
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Rechazar").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(185, 45, 45)),
+                        egui::Button::new(RichText::new("Rechazar").color(BUTTON_INK))
+                            .fill(REJECT),
                     )
                     .clicked()
                 {

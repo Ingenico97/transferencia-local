@@ -92,14 +92,60 @@ pub fn local_time(unix_ms: u64) -> CivilTime {
     to_local(utc).unwrap_or(utc)
 }
 
-/// `DD-MM-AAAA HH:MM` in local time.
-pub fn format_timestamp(unix_ms: u64) -> String {
+const WEEKDAYS: [&str; 7] = [
+    "lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo",
+];
+const MONTHS: [&str; 12] = [
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+];
+
+impl CivilTime {
+    /// Days since 1970-01-01 (inverse of the algorithm above).
+    pub fn day_number(&self) -> i64 {
+        let y = if self.month <= 2 { self.year - 1 } else { self.year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (i64::from(self.month) + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + i64::from(self.day) - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    }
+}
+
+/// `HH:MM` in local time.
+pub fn format_time(unix_ms: u64) -> String {
     let t = local_time(unix_ms);
     let suffix = if t.is_utc { " UTC" } else { "" };
-    format!(
-        "{:02}-{:02}-{:04} {:02}:{:02}{suffix}",
-        t.day, t.month, t.year, t.hour, t.minute
-    )
+    format!("{:02}:{:02}{suffix}", t.hour, t.minute)
+}
+
+/// Header of a day in the chat: "Hoy", "Ayer" or "Lunes 21 de diciembre" (plus the year if it
+/// is another one).
+pub fn format_day(t: &CivilTime, today: &CivilTime) -> String {
+    match today.day_number() - t.day_number() {
+        0 => return "Hoy".into(),
+        1 => return "Ayer".into(),
+        _ => {}
+    }
+    // 1970-01-01 was a Thursday.
+    let weekday = WEEKDAYS[(t.day_number() + 3).rem_euclid(7) as usize];
+    let month = MONTHS[(t.month.clamp(1, 12) - 1) as usize];
+    let mut out = format!("{weekday} {} de {month}", t.day);
+    if t.year != today.year {
+        out.push_str(&format!(" de {}", t.year));
+    }
+    out[..1].make_ascii_uppercase();
+    out
 }
 
 #[cfg(test)]
@@ -132,6 +178,25 @@ mod tests {
 
     #[test]
     fn absurd_dates_do_not_panic() {
-        assert!(!format_timestamp(u64::MAX).is_empty());
+        assert!(!format_time(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn day_headers() {
+        let day = |ms: u64| utc_from_unix_ms(ms);
+        const DAY: u64 = 86_400_000;
+        let today = day(1_798_002_000_000); // 2026-12-23
+        assert_eq!((today.year, today.month, today.day), (2026, 12, 23));
+        assert_eq!(today.day_number(), (1_798_002_000_000 / DAY) as i64);
+        assert_eq!(format_day(&today, &today), "Hoy");
+        assert_eq!(format_day(&day(1_798_002_000_000 - DAY), &today), "Ayer");
+        assert_eq!(
+            format_day(&day(1_798_002_000_000 - 2 * DAY), &today),
+            "Lunes 21 de diciembre"
+        );
+        assert_eq!(
+            format_day(&day(1_709_210_096_000), &today),
+            "Jueves 29 de febrero de 2024"
+        );
     }
 }

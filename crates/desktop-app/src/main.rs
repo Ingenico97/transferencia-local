@@ -4,12 +4,20 @@
 )]
 
 mod app;
+mod chat_view;
 mod clipboard;
+mod icons;
+mod images;
 mod links;
 mod local_time;
+mod markdown;
 mod pairing_ui;
+mod search;
+mod settings;
+mod settings_panel;
 mod single_instance;
 mod sink;
+mod theme;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -205,8 +213,21 @@ fn redact_key_value_token(input: &str, key: &str) -> String {
     result
 }
 
+/// Debug builds only: with `TRANSFERENCIA_DEV_DIR` the app uses that folder for everything and stays
+/// off the network, to try the interface without touching the real chat.
+pub(crate) fn dev_data_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("TRANSFERENCIA_DEV_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
 /// Resolve `%LOCALAPPDATA%\TransferenciaLocal` (or sensible profile fallback).
 fn resolve_app_data_dir() -> PathBuf {
+    if let Some(dir) = dev_data_dir() {
+        return dir;
+    }
     if let Some(local_app_data) = dirs::data_local_dir() {
         return local_app_data.join(APP_DATA_DIR_NAME);
     }
@@ -260,7 +281,11 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     // Before touching logs or the database, which belong to the instance already running.
-    let Some(_instance) = single_instance::acquire(INSTANCE_NAME) else {
+    let Some(_instance) = single_instance::acquire(if dev_data_dir().is_some() {
+        "TransferenciaLocal-dev"
+    } else {
+        INSTANCE_NAME
+    }) else {
         single_instance::show_already_open(WINDOW_TITLE);
         return Ok(());
     };
@@ -283,7 +308,11 @@ fn main() -> eframe::Result<()> {
             .expect("failed to build Tokio multi-thread runtime"),
     );
 
-    let sink = match DesktopBlobSink::new() {
+    let default_sink = match dev_data_dir() {
+        Some(dir) => DesktopBlobSink::with_inbox_dir(dir.join("recibidos"), false),
+        None => DesktopBlobSink::new(),
+    };
+    let sink = match default_sink {
         Ok(s) => Arc::new(s),
         Err(e) => {
             warn!("failed to resolve default inbox dir ({e}); falling back to app data inbox");

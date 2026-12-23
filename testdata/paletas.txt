@@ -1,0 +1,20 @@
+# Colores calculados por theme.rs (Windows); Palette.kt (Android) debe dar los mismos.
+original|claro|Original|bg=f7f9fb|ink=17212b|accent=1a5276|on_accent=ffffff|mine=cbd8e0|other=e5e8ea|surface=f0f3f5|line=caced1|muted=565d64|link=1a5276|code=d8dbde|ok=1c6930|warn=7d5312|error=a13434
+original|oscuro|Original|bg=12181e|ink=e3e9ee|accent=7fb8dc|on_accent=101010|mine=283844|other=23292f|surface=181e24|line=3c4248|muted=a4aab0|link=7fb8dc|code=2f353b|ok=43b762|warn=d59635|error=e48686
+catppuccin|claro|Catppuccin|bg=eff1f5|ink=4c4f69|accent=8839ef|on_accent=ffffff|mine=daccf4|other=e2e4ea|surface=eaecf1|line=ced1d9|muted=585a67|link=7430cb|code=d8dae1|ok=19602c|warn=724c11|error=a13434
+catppuccin|oscuro|Catppuccin|bg=1e1e2e|ink=cdd6f4|accent=cba6f7|on_accent=101010|mine=413956|other=2c2d3e|surface=232434|line=414356|muted=a3a9c0|link=cba6f7|code=37384a|ok=58bf73|warn=d9a14b|error=e89999
+dracula|claro|Dracula|bg=fffbeb|ink=1f1f1f|accent=644ac9|on_accent=ffffff|mine=e0d8e4|other=ede9db|surface=f8f4e5|line=d2cfc2|muted=5d5c57|link=5f46bf|code=e0dcce|ok=1c6930|warn=7d5312|error=ab3737
+dracula|oscuro|Dracula|bg=282a36|ink=f8f8f2|accent=bd93f9|on_accent=101010|mine=463f5d|other=393a45|surface=2e303c|line=52535c|muted=bababa|link=caa9fa|code=454750|ok=77cb8d|warn=dead62|error=eba2a2
+everforest|claro|Everforest|bg=fdf6e3|ink=57656c|accent=8da101|on_accent=101010|mine=e7e5b6|other=f0ebda|surface=f8f2e0|line=dddacc|muted=5b6060|link=5c6901|code=e6e2d3|ok=1e7234|warn=875a14|error=ab3737
+everforest|oscuro|Everforest|bg=2d353b|ink=d3c6aa|accent=a7c080|on_accent=101010|mine=455149|other=3a4144|surface=32393e|line=4e5251|muted=c7c3b8|link=b4c993|code=44494b|ok=8cd39f|warn=e3b978|error=efb5b5
+gruvbox|claro|Gruvbox Material|bg=fbf1c7|ink=654735|accent=45707a|on_accent=ffffff|mine=d7d7b8|other=efe3bb|surface=f7ecc3|line=ddcfaa|muted=665544|link=3b5f68|code=e6d9b3|ok=1c6930|warn=7d5312|error=a13434
+gruvbox|oscuro|Gruvbox Material|bg=282828|ink=d4be98|accent=a9b665|on_accent=101010|mine=424434|other=363431|surface=2d2d2b|line=4a463e|muted=bdb29f|link=a9b665|code=403d38|ok=62c37c|warn=dca756|error=eba2a2
+monokai|oscuro|Monokai|bg=272822|ink=f8f8f2|accent=a6e22e|on_accent=101010|mine=404d24|other=383933|surface=2d2e28|line=51524c|muted=b9bab4|link=a6e22e|code=44453f|ok=77cb8d|warn=e0b36d|error=edabab
+nord|oscuro|Nord|bg=2e3440|ink=d8dee9|accent=88c0d0|on_accent=101010|mine=40505d|other=3c424e|surface=333945|line=505662|muted=bcc0c8|link=9ac9d7|code=464c58|ok=8cd39f|warn=e3b978|error=efb5b5
+one|claro|One Light|bg=fafafa|ink=383a42|accent=4078f2|on_accent=101010|mine=d5e0f8|other=eaebeb|surface=f4f4f4|line=d3d4d5|muted=616367|link=305ab6|code=dfdfe0|ok=1c6930|warn=875a14|error=ab3737
+one|oscuro|One Dark Pro|bg=282c34|ink=abb2bf|accent=61afef|on_accent=101010|mine=334659|other=32373f|surface=2c3038|line=424750|muted=afb3ba|link=71b7f1|code=3a3f47|ok=6dc785|warn=dead62|error=eba2a2
+tokyo|claro|Tokyo Night|bg=e1e2e7|ink=2f52a2|accent=2e7de9|on_accent=101010|mine=bdcee7|other=d3d8e4|surface=dcdee6|line=bfc8df|muted=40517a|link=1e5197|code=c9d0e1|ok=19602c|warn=724c11|error=963030
+tokyo|oscuro|Tokyo Night|bg=1a1b26|ink=c0caf5|accent=7aa2f7|on_accent=101010|mine=2d3650|other=272937|surface=1f202c|line=3b3e4f|muted=99a1be|link=7aa2f7|code=313443|ok=43b762|warn=d59635|error=e48686
+solarized|claro|Solarized|bg=fdf6e3|ink=4f6369|accent=268bd2|on_accent=101010|mine=d2e1e0|other=f0ebda|surface=f8f2e0|line=dcdbcd|muted=5a6262|link=1b6193|code=e6e3d4|ok=1c6930|warn=7d5312|error=ab3737
+solarized|oscuro|Solarized|bg=002b36|ink=98a6a6|accent=268bd2|on_accent=101010|mine=083e55|other=0c343f|surface=042f39|line=1d434b|muted=9cabad|link=67aee0|code=153c45|ok=4dbb6a|warn=d59635|error=e68f8f
+vesper|oscuro|Vesper|bg=101010|ink=ffffff|accent=ffc799|on_accent=101010|mine=40352b|other=232323|surface=171717|line=404040|muted=b7b7b7|link=ffc799|code=313131|ok=43b762|warn=d59635|error=e48686

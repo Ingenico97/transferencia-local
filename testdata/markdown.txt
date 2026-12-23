@@ -1,0 +1,93 @@
+# Casos compartidos por Windows (Rust) y Android (Kotlin).
+# Entre "=== nombre" y "---" va el mensaje; después, los bloques esperados.
+# ⟦b:negrita⟧ ⟦i:cursiva⟧ ⟦bi:ambas⟧ ⟦c:código⟧ ⟦l:enlace⟧
+=== texto simple
+Hola, ¿cómo va?
+---
+p Hola, ¿cómo va?
+=== titulos
+# Uno
+### Tres
+#sin espacio
+####### siete
+---
+h1 Uno
+h3 Tres
+p #sin espacio
+p ####### siete
+=== listas
+- uno
+* dos
+  - dentro
+1. primero
+12) doce
+2024. no es lista
+-pegado
+---
+b0 uno
+b0 dos
+b1 dentro
+n0 1. primero
+n0 12. doce
+p 2024. no es lista
+p -pegado
+=== cita y vacio
+> citado
+
+final
+---
+q citado
+gap
+p final
+=== enfasis
+**fuerte** y *suave* y _bajo_ y ***ambas***
+---
+p ⟦b:fuerte⟧ y ⟦i:suave⟧ y ⟦i:bajo⟧ y ⟦bi:ambas⟧
+=== no es enfasis
+5*3*2 snake_case_name __init__ 2**3**4 * suelto * a_b
+---
+p 5*3*2 snake_case_name __init__ 2**3**4 * suelto * a_b
+=== sin cerrar
+**abierto y `abierto
+---
+p **abierto y `abierto
+=== codigo en linea
+usa `**no** _toques_` aquí
+---
+p usa ⟦c:**no** _toques_⟧ aquí
+=== bloque de codigo
+antes
+```sh
+echo "**hola**"
+
+# comentario
+```
+después
+---
+p antes
+c echo "**hola**"⏎⏎# comentario
+p después
+=== bloque sin cerrar
+```
+a
+b
+---
+c a⏎b
+=== enlaces
+ver https://example.com/a_b_c, y **https://example.com/x** (https://example.com)
+---
+p ver ⟦l:https://example.com/a_b_c⟧, y ⟦bl:https://example.com/x⟧ (⟦l:https://example.com⟧)
+=== enlace con etiqueta queda a la vista
+[banco](https://example.com/otro)
+---
+p [banco](⟦l:https://example.com/otro⟧)
+=== esquema prohibido
+javascript:alert(1) file:///c:/x
+---
+p javascript:alert(1) file:///c:/x
+=== html y tabla quedan como texto
+<b>hola</b>
+| a | b |
+---
+p <b>hola</b>
+p | a | b |

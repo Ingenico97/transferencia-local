@@ -1,0 +1,10 @@
+# consulta|texto|posiciones de inicio (en caracteres), separadas por coma
+garantia|La garantía del taladro y otra GARANTÍA|3,31
+GARANTÍA|garantia|0
+nino|El niño y el nino|13
+niño|El NIÑO|3
+pingüino|pinguino|0
+aa|aaaa|0,2
+😀 a|x😀 Á|1
+nada|otra cosa|
+a b|A  b a b|5

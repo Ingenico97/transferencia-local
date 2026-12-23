@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use core_storage::{
-    hash_file, now_unix_ms, sanitize_filename, sanitize_mime_type, AttachmentMeta, BlobState,
+    hash_file, now_unix_ms, sanitize_filename, BlobState,
     DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError, DB_SCHEMA_VERSION,
     MAX_TEXT_MESSAGE_BYTES,
 };
@@ -13,25 +13,33 @@ use core_sync::{
     BlobSink, EngineConfig, EngineEvent, LocalChatEngine, LocalInfo, PairingPayload, PeerInfo,
     SinkError, SyncError,
 };
-use egui::{Color32, Context, Id, Key, Modifiers, RichText, Ui, Vec2};
+use egui::{Color32, Context, Id, Key, Modifiers, RichText, Ui};
 use tracing::{info, warn};
 
 use crate::clipboard::{
     cleanup_clipboard_temp, is_ctrl_v_held, read_clipboard_content, read_clipboard_image_only,
     ClipboardContent, PasteShortcut, PreparedClipboardImage,
 };
-use crate::local_time::format_timestamp;
-use crate::links::{extract_segments, open_validated_url, TextSegment};
+use crate::chat_view::{show_reader, ChatAction, ChatInput, ChatView};
+use crate::icons::{accent_icon_button, dot, icon_button, Icon};
+use crate::images::Images;
+use crate::links::open_validated_url;
 use crate::pairing_ui::{
     render_pairing_window, render_sas_modal, PairingUiAction, PairingUiState,
     PendingSasConfirmation,
 };
+use crate::search::{fold, Filter, Hit, SearchState};
+use crate::settings::SettingsStore;
+use crate::settings_panel::{self, PanelAction, PanelInfo};
 use crate::sink::{
     open_inbox_folder, open_received_file, validate_source_file_meta, DesktopBlobSink,
     OpenFileOutcome,
 };
+use crate::theme::{bold, install_fonts, Colors};
 
 const INITIAL_PAGE_LIMIT: usize = 100;
+/// The largest page the storage gives; used while a search goes through the whole history.
+const SEARCH_PAGE_LIMIT: usize = 200;
 
 /// User-facing startup failure classification (never panics on schema mismatch or corruption).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +116,7 @@ pub fn backup_corrupted_database(db_path: &Path) -> std::io::Result<PathBuf> {
 
 /// UI-level attachment transfer/availability state keyed by `blake3`.
 #[derive(Debug, Clone)]
-enum BlobUiState {
+pub enum BlobUiState {
     Available {
         local_locator: String,
     },
@@ -199,7 +207,20 @@ struct RunningApp {
     ui_tx: mpsc::Sender<UiNotification>,
     ui_rx: mpsc::Receiver<UiNotification>,
     egui_ctx: Context,
-    scroll_to_bottom_pending: bool,
+    chat: ChatView,
+    images: Images,
+    search: SearchState,
+    settings_open: bool,
+    /// Message open in the reading view.
+    reading: Option<[u8; 16]>,
+    older_failed: bool,
+    /// Changes whenever the message list does, so searches know when to run again.
+    messages_version: u64,
+    /// Until when the reading-size pill stays on screen.
+    zoom_pill_until: Option<Instant>,
+    /// Wheel or pinch movement not yet turned into a zoom step.
+    zoom_rest: f32,
+    composer_height: f32,
 }
 
 /// Recovery state rendered when `LocalChatEngine::new` fails on startup.
@@ -219,6 +240,7 @@ enum AppMode {
 pub struct TransferenciaApp {
     rt: Arc<tokio::runtime::Runtime>,
     mode: AppMode,
+    settings: SettingsStore,
 }
 
 impl TransferenciaApp {
@@ -232,6 +254,11 @@ impl TransferenciaApp {
         engine_result: Result<LocalChatEngine, SyncError>,
     ) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
+        let settings = SettingsStore::load(&config.data_dir);
+        install_fonts(&egui_ctx);
+        settings.current.apply(&egui_ctx);
+        // Ctrl +/- changes the reading size, not the whole interface.
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mode = match engine_result {
             Ok(engine) => AppMode::Running(Box::new(Self::build_running_app(
                 &rt,
@@ -254,7 +281,7 @@ impl TransferenciaApp {
             }
         };
 
-        Self { rt, mode }
+        Self { rt, mode, settings }
     }
 
     fn build_running_app(
@@ -308,7 +335,9 @@ impl TransferenciaApp {
         let start_tx = ui_tx.clone();
         let start_ctx = egui_ctx.clone();
         rt.spawn(async move {
-            if let Err(e) = start_engine.start().await {
+            if crate::dev_data_dir().is_some() {
+                info!("Development data folder in use: network not started");
+            } else if let Err(e) = start_engine.start().await {
                 let _ = start_tx.send(UiNotification::Banner(
                     BannerKind::Error,
                     format!("No se pudo iniciar la red local (QUIC/mDNS): {e}"),
@@ -359,7 +388,16 @@ impl TransferenciaApp {
             ui_tx,
             ui_rx,
             egui_ctx,
-            scroll_to_bottom_pending: true,
+            chat: ChatView::default(),
+            images: Images::default(),
+            search: SearchState::default(),
+            settings_open: false,
+            reading: None,
+            older_failed: false,
+            messages_version: 0,
+            zoom_pill_until: None,
+            zoom_rest: 0.0,
+            composer_height: 0.0,
         }
     }
 }
@@ -372,7 +410,16 @@ impl eframe::App for TransferenciaApp {
             AppMode::Running(app) => {
                 app.drain_notifications(&self.rt);
                 app.handle_drag_and_drop(ctx, &self.rt);
-                app.render_ui(ctx, &self.rt);
+                let before = self.settings.current.clone();
+                app.render_ui(ctx, &self.rt, &mut self.settings.current);
+                if self.settings.current != before {
+                    self.settings.current.apply(ctx);
+                    ctx.request_repaint();
+                }
+                // Not on every step of a slider or color picker being dragged.
+                if self.settings.is_dirty() && !ctx.input(|i| i.pointer.any_down()) {
+                    self.settings.save_if_changed();
+                }
             }
             AppMode::StartupError(err_state) => {
                 recovered_app = render_startup_error_screen(ctx, &self.rt, err_state);
@@ -386,6 +433,7 @@ impl eframe::App for TransferenciaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.save_if_changed();
         if let AppMode::Running(app) = &self.mode {
             let engine = app.engine.clone();
             info!("Closing desktop window; stopping LocalChatEngine cleanly");
@@ -421,7 +469,7 @@ fn render_startup_error_screen(
                             db_path,
                         } => {
                             ui.colored_label(
-                                Color32::from_rgb(200, 120, 20),
+                                Colors::get(ui.ctx()).warn,
                                 RichText::new("Versión de base de datos incompatible")
                                     .strong()
                                     .size(16.0),
@@ -458,7 +506,7 @@ fn render_startup_error_screen(
                         }
                         StartupErrorKind::CorruptedDatabase { db_path, detail } => {
                             ui.colored_label(
-                                Color32::from_rgb(205, 55, 55),
+                                Colors::get(ui.ctx()).error,
                                 RichText::new("No se pudo abrir la base de datos local")
                                     .strong()
                                     .size(16.0),
@@ -477,7 +525,7 @@ fn render_startup_error_screen(
 
                             if let Some(ref rec_err) = state.recovery_error {
                                 ui.add_space(6.0);
-                                ui.colored_label(Color32::from_rgb(205, 55, 55), rec_err);
+                                ui.colored_label(Colors::get(ui.ctx()).error, rec_err);
                             }
 
                             ui.add_space(14.0);
@@ -488,9 +536,9 @@ fn render_startup_error_screen(
                                             RichText::new(
                                                 "Respaldar base dañada y reiniciar identidad",
                                             )
-                                            .color(Color32::WHITE),
+                                            .color(Colors::get(ui.ctx()).on_accent),
                                         )
-                                        .fill(Color32::from_rgb(185, 95, 25)),
+                                        .fill(Colors::get(ui.ctx()).accent),
                                     )
                                     .clicked()
                                 {
@@ -543,7 +591,7 @@ fn render_startup_error_screen(
                         }
                         StartupErrorKind::Other { detail } => {
                             ui.colored_label(
-                                Color32::from_rgb(205, 55, 55),
+                                Colors::get(ui.ctx()).error,
                                 RichText::new("Error al iniciar Transferencia Local")
                                     .strong()
                                     .size(16.0),
@@ -552,7 +600,7 @@ fn render_startup_error_screen(
                             ui.label(detail);
                             if let Some(ref rec_err) = state.recovery_error {
                                 ui.add_space(6.0);
-                                ui.colored_label(Color32::from_rgb(205, 55, 55), rec_err);
+                                ui.colored_label(Colors::get(ui.ctx()).error, rec_err);
                             }
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
@@ -601,13 +649,14 @@ impl RunningApp {
                 } => {
                     self.messages.clear();
                     self.blobs.clear();
+                    self.chat.clear();
                     for (rec, blob) in messages {
                         self.register_message_and_blob(rec, blob);
                     }
                     self.peers = peers;
                     self.has_more_older = has_more_older;
                     self.loading_older = false;
-                    self.scroll_to_bottom_pending = true;
+                    self.older_failed = false;
                 }
                 UiNotification::OlderLoaded {
                     messages,
@@ -621,6 +670,7 @@ impl RunningApp {
                 }
                 UiNotification::OlderLoadFailed(text) => {
                     self.loading_older = false;
+                    self.older_failed = true;
                     self.banner = Some(UiBanner {
                         kind: BannerKind::Error,
                         text,
@@ -691,8 +741,17 @@ impl RunningApp {
     fn handle_engine_event(&mut self, evt: EngineEvent, need_peer_refresh: &mut bool) {
         match evt {
             EngineEvent::MessageAdded { record, blob } => {
+                let known = self
+                    .messages
+                    .binary_search_by_key(&record.msg_id, |m| m.msg_id)
+                    .is_ok();
+                let mine = record.origin_device == self.local_info.device_id;
                 self.register_message_and_blob(record, blob);
-                self.scroll_to_bottom_pending = true;
+                if mine && !self.search.open {
+                    self.chat.go_to_bottom();
+                } else if !known && !mine && !self.chat.at_bottom {
+                    self.chat.unseen += 1;
+                }
             }
             EngineEvent::BlobProgress {
                 blake3,
@@ -733,6 +792,7 @@ impl RunningApp {
                     BlobState::SourceChanged => BlobUiState::SourceChanged,
                 };
                 self.blob_errors.remove(&blake3);
+                self.images.forget(&blake3);
                 self.blobs.insert(blake3, next_state);
             }
             EngineEvent::BlobDownloadFailed { blake3, message } => {
@@ -830,6 +890,7 @@ impl RunningApp {
             }
         }
 
+        self.messages_version += 1;
         match self
             .messages
             .binary_search_by_key(&record.msg_id, |m| m.msg_id)
@@ -867,377 +928,654 @@ impl RunningApp {
         }
     }
 
-    fn render_ui(&mut self, ctx: &Context, rt: &Arc<tokio::runtime::Runtime>) {
-        // Top bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Transferencia Local");
-                ui.separator();
-
-                let port_label = if self.local_info.sync_port > 0 {
-                    format!(
-                        "{} · UDP {}",
-                        self.local_info.display_name, self.local_info.sync_port
-                    )
-                } else {
-                    self.local_info.display_name.clone()
-                };
-                ui.small(port_label);
-                ui.separator();
-
-                // Peer online badges
-                if self.peers.is_empty() {
-                    ui.colored_label(Color32::GRAY, "Sin pares emparejados");
-                } else {
-                    for peer in &self.peers {
-                        let dot_color = if peer.online {
-                            Color32::from_rgb(46, 175, 80)
-                        } else {
-                            Color32::GRAY
-                        };
-                        let badge_text = format!("⏺ {}", peer.display_name);
-                        let resp = ui.colored_label(dot_color, badge_text);
-                        resp.on_hover_text(if peer.online {
-                            "Conectado en la red local (mTLS)"
-                        } else {
-                            "Desconectado"
-                        });
-                    }
-                }
-
-                if self.active_transfers > 0 {
-                    ui.separator();
-                    ui.spinner();
-                    ui.small(format!("Transferencias activas: {}", self.active_transfers));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Abrir carpeta Transferencia local").clicked() {
-                        if let Err(e) = open_inbox_folder(self.sink.inbox_dir()) {
-                            self.banner = Some(UiBanner {
-                                kind: BannerKind::Error,
-                                text: format!("No se pudo abrir la carpeta buzón: {e}"),
-                            });
-                        }
-                    }
-
-                    let pair_label = if self.pairing_ui.host_payload.is_some()
-                        || self.pairing_ui.pending_sas.is_some()
-                    {
-                        "Emparejar (activo)"
-                    } else if self.peers.len() > 2 {
-                        "Emparejar (!)"
-                    } else {
-                        "Emparejar"
-                    };
-                    if ui.button(pair_label).clicked() {
-                        self.pairing_ui.open = !self.pairing_ui.open;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+    /// Reading size with Ctrl and the wheel, touchpad pinch, or Ctrl with `+`, `-` and `0`.
+    fn handle_zoom_input(&mut self, ctx: &Context, settings: &mut crate::settings::Settings) {
+        const STEP: i64 = 5;
+        let mut zoom = i64::from(settings.zoom);
+        self.zoom_rest += ctx.input(|i| i.zoom_delta()).ln() * 50.0;
+        // Whole steps only: every new size makes egui draw all its letters again.
+        let steps = (self.zoom_rest / STEP as f32).trunc();
+        self.zoom_rest -= steps * STEP as f32;
+        zoom += steps as i64 * STEP;
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::COMMAND, Key::Plus)
+                || i.consume_key(Modifiers::COMMAND, Key::Equals)
+            {
+                zoom += 10;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+                zoom -= 10;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+                zoom = 100;
+            }
         });
+        if zoom != i64::from(settings.zoom) {
+            settings.set_zoom(zoom);
+            self.show_zoom_pill();
+        }
+    }
 
-        // Bottom composer panel
-        egui::TopBottomPanel::bottom("composer_panel").show(ctx, |ui| {
-            self.render_composer(ctx, ui, rt);
-        });
+    fn show_zoom_pill(&mut self) {
+        self.zoom_pill_until = Some(Instant::now() + Duration::from_millis(2_500));
+    }
 
-        // Central chat thread
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.fallback_warning {
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgba_unmultiplied(230, 160, 40, 35))
+    fn render_zoom_pill(&mut self, ctx: &Context, area: egui::Rect, settings: &mut crate::settings::Settings) {
+        let Some(until) = self.zoom_pill_until else {
+            return;
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.zoom_pill_until = None;
+            return;
+        }
+        ctx.request_repaint_after(left);
+        let c = Colors::get(ctx);
+        let before = settings.zoom;
+        let mut reset = false;
+        let r = egui::Area::new(Id::new("zoom_pill"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(area.center_top() + egui::vec2(0.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(c.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, c.line))
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.colored_label(
-                                Color32::from_rgb(200, 120, 20),
-                                format!(
-                                    "Aviso: no se encontró Documentos; los archivos recibidos se guardan en {}",
-                                    self.sink.inbox_dir().display()
-                                ),
-                            );
-                            if ui.small_button("Ocultar").clicked() {
-                                self.fallback_warning = false;
+                            if ui.button("−").on_hover_text("Achicar").clicked() {
+                                settings.set_zoom(i64::from(before) - 10);
+                            }
+                            reset = ui
+                                .button(RichText::new(format!("{before} %")).strong())
+                                .on_hover_text("Volver a 100 %")
+                                .clicked();
+                            if ui.button("+").on_hover_text("Agrandar").clicked() {
+                                settings.set_zoom(i64::from(before) + 10);
                             }
                         });
                     });
-                ui.add_space(4.0);
-            }
+            })
+            .response;
+        if reset {
+            settings.zoom = 100;
+        }
+        if settings.zoom != before || r.contains_pointer() {
+            self.show_zoom_pill();
+        }
+    }
 
-            if let Some(banner) = self.banner.clone() {
-                let (bg, fg) = match banner.kind {
-                    BannerKind::Info => (
-                        Color32::from_rgba_unmultiplied(40, 150, 75, 30),
-                        Color32::from_rgb(35, 135, 65),
-                    ),
-                    BannerKind::Warning => (
-                        Color32::from_rgba_unmultiplied(230, 160, 40, 35),
-                        Color32::from_rgb(195, 115, 20),
-                    ),
-                    BannerKind::Error => (
-                        Color32::from_rgba_unmultiplied(210, 55, 55, 35),
-                        Color32::from_rgb(200, 50, 50),
-                    ),
-                };
-                egui::Frame::group(ui.style()).fill(bg).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(fg, &banner.text);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").clicked() {
-                                self.banner = None;
-                            }
-                        });
-                    });
+    fn render_ui(
+        &mut self,
+        ctx: &Context,
+        rt: &Arc<tokio::runtime::Runtime>,
+        settings: &mut crate::settings::Settings,
+    ) {
+        self.images.poll(ctx);
+        let c = Colors::get(ctx);
+
+        if self.images.is_viewing() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(hash) = self.images.show_viewer(ui) {
+                    if let Some(BlobUiState::Available { local_locator }) = self.blobs.get(&hash) {
+                        let path = local_locator.clone();
+                        self.open_file(hash, &path);
+                    }
+                }
+            });
+            self.render_windows(ctx, rt);
+            return;
+        }
+
+        self.handle_zoom_input(ctx, settings);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && self.reading.is_none() {
+            self.search.open = true;
+            self.search.focus_input = true;
+        }
+
+        let bar = egui::Frame::new()
+            .fill(c.surface)
+            .inner_margin(egui::Margin::symmetric(12, 8));
+        if self.reading.is_none() {
+            egui::TopBottomPanel::top("top_bar")
+                .frame(bar)
+                .show(ctx, |ui| {
+                    if self.search.open {
+                        self.render_search_bar(ui);
+                    } else {
+                        self.render_top_bar(ui);
+                    }
                 });
-                ui.add_space(4.0);
+
+            if self.settings_open {
+                let info = PanelInfo {
+                    peers: match self.peers.len() {
+                        0 => "Ninguno emparejado".into(),
+                        1 => "1 emparejado".into(),
+                        n => format!("{n} emparejados"),
+                    },
+                    inbox: self.sink.inbox_dir().display().to_string(),
+                    device: self.local_info.display_name.clone(),
+                    sync_port: self.local_info.sync_port,
+                };
+                let action = egui::SidePanel::right("settings_panel")
+                    .exact_width(330.0)
+                    .resizable(false)
+                    .frame(bar)
+                    .show(ctx, |ui| settings_panel::show(ui, settings, &info))
+                    .inner;
+                match action {
+                    Some(PanelAction::Close) => self.settings_open = false,
+                    Some(PanelAction::Devices) => self.pairing_ui.open = true,
+                    Some(PanelAction::OpenInbox) => self.open_inbox(),
+                    None => {}
+                }
             }
 
-            self.render_chat_thread(ui, rt);
-        });
+            egui::TopBottomPanel::bottom("composer_panel")
+                .frame(bar)
+                .show(ctx, |ui| self.render_composer(ctx, ui, rt));
+        }
+
+        let central = egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(c.bg)
+                    .inner_margin(egui::Margin::symmetric(4, 6)),
+            )
+            .show(ctx, |ui| {
+                self.render_banners(ui);
+                self.render_chat(ui, rt, settings.scale());
+            });
+        self.render_zoom_pill(ctx, central.response.rect, settings);
 
         // Drag-and-drop hover overlay
-        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering_files {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen_rect = ctx.screen_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 Id::new("dnd_overlay"),
             ));
-            painter.rect_filled(
-                screen_rect,
-                0.0,
-                Color32::from_rgba_unmultiplied(20, 35, 55, 180),
-            );
+            painter.rect_filled(screen_rect, 0.0, Color32::from_black_alpha(190));
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "Suelta los archivos aquí para enviarlos (máx. 4 GiB, sin carpetas)",
-                egui::FontId::proportional(22.0),
+                egui::FontId::proportional(20.0),
                 Color32::WHITE,
             );
         }
 
-        // Pairing & Peers window
+        self.render_windows(ctx, rt);
+    }
+
+    /// Pairing window and 6-digit confirmation, always on top of whatever is open.
+    fn render_windows(&mut self, ctx: &Context, rt: &Arc<tokio::runtime::Runtime>) {
         let actions = render_pairing_window(ctx, &mut self.pairing_ui, &self.local_info, &self.peers);
         for action in actions {
             self.dispatch_pairing_action(rt, action);
         }
-
-        // Mutual 6-digit SAS modal (always shown on top when pending)
         if let Some(sas_action) = render_sas_modal(ctx, &mut self.pairing_ui) {
             self.dispatch_pairing_action(rt, sas_action);
         }
     }
 
-    fn render_chat_thread(&mut self, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>) {
-        let mut retry_hashes: Vec<[u8; 32]> = Vec::new();
-        let mut open_paths: Vec<([u8; 32], String)> = Vec::new();
-        let mut open_urls: Vec<String> = Vec::new();
-        let mut load_older_clicked = false;
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if self.has_more_older {
-                    ui.vertical_centered(|ui| {
-                        let btn = egui::Button::new(if self.loading_older {
-                            "Cargando..."
-                        } else {
-                            "Cargar mensajes anteriores"
-                        });
-                        if ui.add_enabled(!self.loading_older, btn).clicked() {
-                            load_older_clicked = true;
-                        }
-                    });
-                    ui.add_space(8.0);
-                }
-
-                if self.messages.is_empty() {
-                    ui.add_space(48.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Aún no hay mensajes. Escribe una nota, pega una captura (Ctrl+V) o arrastra un archivo aquí.",
-                            )
-                            .color(Color32::GRAY),
-                        );
-                    });
-                }
-
-                let local_id = self.local_info.device_id;
-                let peer_names: HashMap<DeviceId, String> = self
-                    .peers
-                    .iter()
-                    .map(|p| (p.device_id, p.display_name.clone()))
-                    .collect();
-
-                let any_peer_online = self.peers.iter().any(|p| p.online);
-
-                for msg in &self.messages {
-                    let is_local = msg.origin_device == local_id;
-                    let sender_name = if is_local {
-                        "Tú".to_string()
-                    } else {
-                        peer_names
-                            .get(&msg.origin_device)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Equipo {}", hex::encode(&msg.origin_device[..4])))
-                    };
-                    let time_str = format_timestamp(msg.created_at_ms);
-
-                    let card_fill = if is_local {
-                        if ui.visuals().dark_mode {
-                            Color32::from_rgb(32, 54, 78)
-                        } else {
-                            Color32::from_rgb(225, 240, 255)
-                        }
-                    } else if ui.visuals().dark_mode {
-                        Color32::from_rgb(44, 46, 52)
-                    } else {
-                        Color32::from_rgb(242, 243, 246)
-                    };
-
-                    egui::Frame::group(ui.style())
-                        .fill(card_fill)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width().min(540.0));
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&sender_name).strong().size(12.5));
-                                ui.small(RichText::new(&time_str).color(Color32::GRAY));
-
-                                if let MessageBody::Text { content } = &msg.body {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("Copiar").clicked() {
-                                                ui.ctx().copy_text(content.clone());
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-
-                            match &msg.body {
-                                MessageBody::Text { content } => {
-                                    render_text_with_links(ui, content, &mut open_urls);
-                                }
-                                MessageBody::Attachment(meta) => {
-                                    let state = self.blobs.get(&meta.blake3);
-                                    render_attachment_card(
-                                        ui,
-                                        meta,
-                                        state,
-                                        self.blob_errors.get(&meta.blake3).map(String::as_str),
-                                        any_peer_online,
-                                        &mut open_paths,
-                                        &mut retry_hashes,
-                                        &mut open_urls,
-                                    );
-                                }
-                            }
-                        });
-                    ui.add_space(6.0);
-                }
-
-                if self.scroll_to_bottom_pending {
-                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                    self.scroll_to_bottom_pending = false;
-                }
-            });
-
-        if load_older_clicked {
-            if let Some(oldest) = self.messages.first().map(|m| m.msg_id) {
-                self.loading_older = true;
-                let engine = self.engine.clone();
-                let tx = self.ui_tx.clone();
-                let ctx = self.egui_ctx.clone();
-                rt.spawn(async move {
-                    match engine.list_messages(Some(oldest), INITIAL_PAGE_LIMIT).await {
-                        Ok(messages) => {
-                            let has_more_older = messages.len() >= INITIAL_PAGE_LIMIT;
-                            let _ = tx.send(UiNotification::OlderLoaded {
-                                messages,
-                                has_more_older,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiNotification::OlderLoadFailed(format!(
-                                "No se pudieron cargar mensajes anteriores: {e}"
-                            )));
-                        }
-                    }
-                    ctx.request_repaint();
-                });
-            }
-        }
-
-        for href in open_urls {
-            if let Err(err) = open_validated_url(&href) {
-                self.banner = Some(UiBanner {
-                    kind: BannerKind::Error,
-                    text: err,
-                });
-            }
-        }
-
-        for (hash, locator) in open_paths {
-            match open_received_file(Path::new(&locator)) {
-                Ok(OpenFileOutcome::OpenedFile) => {}
-                Ok(OpenFileOutcome::RevealedInFolder) => {
-                    self.banner = Some(UiBanner {
-                        kind: BannerKind::Info,
-                        text: "Por seguridad, este tipo de archivo no se abre directamente. Te lo mostramos seleccionado en su carpeta.".into(),
-                    });
-                }
-                Err(SinkError::NotFound(_)) => {
-                    self.blobs.insert(hash, BlobUiState::MissingLocally);
-                    self.banner = Some(UiBanner {
-                        kind: BannerKind::Warning,
-                        text: "El archivo ya no se encuentra en esa ubicación. Si otro dispositivo aún lo tiene, usa «Reintentar descarga».".into(),
-                    });
-                }
-                Err(err) => {
-                    self.banner = Some(UiBanner {
-                        kind: BannerKind::Error,
-                        text: format!("No se pudo abrir el archivo: {err}"),
-                    });
-                }
-            }
-        }
-
-        for hash in retry_hashes {
-            self.blobs.insert(hash, BlobUiState::Pending);
-            self.blob_errors.remove(&hash);
-            let engine = self.engine.clone();
-            let tx = self.ui_tx.clone();
-            let ctx = self.egui_ctx.clone();
-            rt.spawn(async move {
-                if let Err(e) = engine.retry_blob_download(hash).await {
-                    let _ = tx.send(UiNotification::Banner(
-                        BannerKind::Error,
-                        format!("No se pudo reintentar la descarga: {e}"),
-                    ));
-                }
-                ctx.request_repaint();
+    fn open_inbox(&mut self) {
+        if let Err(e) = open_inbox_folder(self.sink.inbox_dir()) {
+            self.banner = Some(UiBanner {
+                kind: BannerKind::Error,
+                text: format!("No se pudo abrir la carpeta de recibidos: {e}"),
             });
         }
     }
 
+    fn render_top_bar(&mut self, ui: &mut Ui) {
+        let c = Colors::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Settings, "Ajustes").clicked() {
+                    self.settings_open = !self.settings_open;
+                }
+                if icon_button(ui, Icon::Folder, "Abrir carpeta de recibidos").clicked() {
+                    self.open_inbox();
+                }
+                if icon_button(ui, Icon::Search, "Buscar (Ctrl F)").clicked() {
+                    self.search.open = true;
+                    self.search.focus_input = true;
+                }
+                let pairing_active =
+                    self.pairing_ui.host_payload.is_some() || self.pairing_ui.pending_sas.is_some();
+                if self.peers.is_empty() || pairing_active {
+                    let label = if pairing_active { "Emparejando…" } else { "Emparejar" };
+                    let button = egui::Button::new(RichText::new(label).color(c.on_accent)).fill(c.accent);
+                    if ui.add(button).clicked() {
+                        self.pairing_ui.open = !self.pairing_ui.open;
+                    }
+                }
+                if self.active_transfers > 0 {
+                    ui.label(
+                        RichText::new(match self.active_transfers {
+                            1 => "1 transferencia".to_string(),
+                            n => format!("{n} transferencias"),
+                        })
+                        .size(12.5)
+                        .color(c.muted),
+                    );
+                    ui.add(egui::Spinner::new().size(16.0));
+                }
+
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(RichText::new("Transferencia Local").font(bold(15.5))).selectable(false));
+                    let status = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt("peers_status")
+                                .sense(egui::Sense::click()),
+                            |ui| {
+                                ui.spacing_mut().interact_size.y = 18.0;
+                                ui.horizontal(|ui| self.render_peer_status(ui, c));
+                            },
+                        )
+                        .response;
+                    status.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Ver equipos")
+                    });
+                    if status
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Ver equipos y emparejar")
+                        .clicked()
+                    {
+                        self.pairing_ui.open = !self.pairing_ui.open;
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_peer_status(&self, ui: &mut Ui, c: Colors) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let text = |t: String| egui::Label::new(RichText::new(t).size(12.5).color(c.muted)).selectable(false);
+        if self.peers.is_empty() {
+            ui.add(text("Sin equipos emparejados".into()));
+        }
+        for peer in &self.peers {
+            dot(ui, if peer.online { c.ok } else { c.muted });
+            let state = if peer.online { "" } else { " (desconectado)" };
+            ui.add(text(format!("{}{state}", peer.display_name)));
+            ui.add_space(6.0);
+        }
+    }
+
+    fn render_search_bar(&mut self, ui: &mut Ui) {
+        let c = Colors::get(ui.ctx());
+        let input_id = Id::new("chat_search_input");
+        let mut close = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let mut step = 0;
+        // Enter goes back in time, like the arrow up; Shift+Enter comes forward.
+        if ui.ctx().memory(|m| m.has_focus(input_id)) {
+            ui.input_mut(|i| {
+                if i.consume_key(Modifiers::SHIFT, Key::Enter) {
+                    step = 1;
+                } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    step = -1;
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Close, "Cerrar búsqueda (Esc)").clicked() {
+                    close = true;
+                }
+                if !self.search.query.is_empty() {
+                    if icon_button(ui, Icon::Down, "Resultado más nuevo (Shift Enter)").clicked() {
+                        step = 1;
+                    }
+                    if icon_button(ui, Icon::Up, "Resultado más antiguo (Enter)").clicked() {
+                        step = -1;
+                    }
+                    let count = match self.search.position() {
+                        Some(n) => format!("{n} de {}", self.search.hits.len()),
+                        None if self.has_more_older => "Buscando…".into(),
+                        None => "Sin resultados".into(),
+                    };
+                    ui.label(RichText::new(count).color(c.muted));
+                }
+                if self.has_more_older && self.loading_older {
+                    ui.add(egui::Spinner::new().size(16.0))
+                        .on_hover_text("Revisando mensajes antiguos");
+                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.search.query)
+                        .id(input_id)
+                        .hint_text("Buscar en el chat")
+                        .margin(egui::Margin::symmetric(10, 8))
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut self.search.focus_input) {
+                    r.request_focus();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            for (filter, label) in [
+                (Filter::All, "Todo"),
+                (Filter::Links, "Enlaces"),
+                (Filter::Files, "Archivos"),
+            ] {
+                let on = self.search.filter == filter;
+                let text = RichText::new(label).color(if on { c.on_accent } else { c.ink });
+                let button = egui::Button::new(text)
+                    .fill(if on { c.accent } else { c.other })
+                    .corner_radius(15.0);
+                let r = ui.add(button);
+                r.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label)
+                });
+                if r.clicked() && !on {
+                    self.search.filter = filter;
+                    self.chat.go_to_bottom();
+                }
+            }
+        });
+
+        if step != 0 {
+            self.search.step(step);
+            self.go_to_current_hit();
+        }
+        if close {
+            self.close_search();
+        }
+    }
+
+    fn go_to_current_hit(&mut self) {
+        if let Some(hit) = self.search.current {
+            self.chat.go_to(hit.msg_id);
+        }
+    }
+
+    /// Back to the whole chat, staying at the match that was selected.
+    fn close_search(&mut self) {
+        let hit = self.search.current;
+        self.search.close();
+        if let Some(hit) = hit {
+            self.chat.go_to(hit.msg_id);
+        }
+    }
+
+    /// Runs the search again if the query, the filter or the messages changed.
+    fn update_search(&mut self) {
+        if !self.search.open {
+            return;
+        }
+        let stamp = (
+            self.search.query.clone(),
+            self.search.filter,
+            self.messages_version,
+        );
+        if self.search.stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.search.stamp = Some(stamp);
+        self.search.needle = fold(self.search.query.trim());
+
+        let filtering = self.search.is_filtering();
+        let mut visible = Vec::new();
+        let mut hits = Vec::new();
+        for (index, record) in self.messages.iter().enumerate() {
+            let parsed = self.chat.parsed(record);
+            let passes = match self.search.filter {
+                Filter::All => true,
+                Filter::Links => parsed.has_links(),
+                Filter::Files => parsed.file_name.is_some(),
+            };
+            if !passes {
+                continue;
+            }
+            let count = if self.search.needle.is_empty() {
+                0
+            } else {
+                parsed.count_hits(&self.search.needle)
+            };
+            hits.extend((0..count).map(|occurrence| Hit {
+                msg_id: record.msg_id,
+                occurrence,
+            }));
+            if filtering && (count > 0 || self.search.needle.is_empty()) {
+                visible.push(index);
+            }
+        }
+        self.search.visible = filtering.then_some(visible);
+        if self.search.set_hits(hits) {
+            self.go_to_current_hit();
+        }
+    }
+
+    fn render_banners(&mut self, ui: &mut Ui) {
+        let c = Colors::get(ui.ctx());
+        let notice = |ui: &mut Ui, tone: Color32, text: &str, button: &str| -> bool {
+            let mut closed = false;
+            egui::Frame::new()
+                .fill(c.tint(tone))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            closed = ui.button(button).clicked();
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                                ui.label(RichText::new(text).color(tone));
+                            });
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+            closed
+        };
+        if self.fallback_warning {
+            let text = format!(
+                "Aviso: no se encontró Documentos; los archivos recibidos se guardan en {}",
+                self.sink.inbox_dir().display()
+            );
+            if notice(ui, c.warn, &text, "Ocultar") {
+                self.fallback_warning = false;
+            }
+        }
+        if let Some(banner) = &self.banner {
+            let tone = match banner.kind {
+                BannerKind::Info => c.ok,
+                BannerKind::Warning => c.warn,
+                BannerKind::Error => c.error,
+            };
+            if notice(ui, tone, &banner.text, "Cerrar") {
+                self.banner = None;
+            }
+        }
+    }
+
+    fn render_chat(&mut self, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>, scale: f32) {
+        self.update_search();
+
+        if self.messages.is_empty() && !self.has_more_older {
+            let c = Colors::get(ui.ctx());
+            ui.add_space(ui.available_height() * 0.3);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Aún no hay mensajes").font(bold(18.0)));
+                let text = if self.peers.is_empty() {
+                    "Empareja tu celular, tablet u otro PC de la misma red para empezar."
+                } else {
+                    "Escribe una nota, pega una captura con Ctrl V o arrastra un archivo aquí."
+                };
+                ui.label(RichText::new(text).color(c.muted));
+                ui.add_space(8.0);
+                if self.peers.is_empty() {
+                    let button = egui::Button::new(
+                        RichText::new("Emparejar un equipo").font(bold(15.0)).color(c.on_accent),
+                    )
+                    .fill(c.accent)
+                    .min_size(egui::vec2(200.0, 42.0));
+                    if ui.add(button).clicked() {
+                        self.pairing_ui.open = true;
+                    }
+                }
+            });
+            return;
+        }
+        if self.search.is_filtering() && self.search.visible.as_ref().is_some_and(Vec::is_empty) && !self.has_more_older {
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| ui.label("Nada coincide con esa búsqueda."));
+            return;
+        }
+
+        let peer_names: HashMap<DeviceId, String> = self
+            .peers
+            .iter()
+            .map(|p| (p.device_id, p.display_name.clone()))
+            .collect();
+        let input = ChatInput {
+            messages: &self.messages,
+            visible: self.search.visible.as_deref(),
+            blobs: &self.blobs,
+            blob_errors: &self.blob_errors,
+            peer_names: &peer_names,
+            any_peer_online: self.peers.iter().any(|p| p.online),
+            local_id: self.local_info.device_id,
+            scale,
+            needle: &self.search.needle,
+            current_hit: self.search.current,
+            has_more_older: self.has_more_older,
+            loading_older: self.loading_older,
+            older_failed: self.older_failed,
+            rt,
+        };
+
+        let reading = self
+            .reading
+            .and_then(|id| self.messages.iter().find(|m| m.msg_id == id));
+        let actions = if let Some(record) = reading {
+            let parsed = self.chat.parsed(record);
+            let (actions, close) = show_reader(ui, &input, &mut self.images, record, &parsed);
+            if close {
+                self.reading = None;
+            }
+            actions
+        } else {
+            self.reading = None;
+            self.chat.show(ui, &input, &mut self.images)
+        };
+
+        for action in actions {
+            match action {
+                ChatAction::OpenUrl(href) => {
+                    if let Err(text) = open_validated_url(&href) {
+                        self.banner = Some(UiBanner {
+                            kind: BannerKind::Error,
+                            text,
+                        });
+                    }
+                }
+                ChatAction::OpenFile(hash, path) => self.open_file(hash, &path),
+                ChatAction::ViewImage(hash, name, path) => {
+                    self.images.open(rt, ui.ctx(), hash, name, &path);
+                }
+                ChatAction::Retry(hash) => self.retry_download(rt, hash),
+                ChatAction::Read(id) => self.reading = Some(id),
+                ChatAction::ShowInChat(id) => {
+                    self.search.close();
+                    self.chat.go_to(id);
+                }
+                ChatAction::LoadOlder => self.load_older(rt),
+            }
+        }
+
+        // A search covers the whole history, not only what is loaded.
+        if self.search.open && !self.older_failed {
+            self.load_older(rt);
+        }
+    }
+
+    fn load_older(&mut self, rt: &Arc<tokio::runtime::Runtime>) {
+        if self.loading_older || !self.has_more_older {
+            return;
+        }
+        let Some(oldest) = self.messages.first().map(|m| m.msg_id) else {
+            return;
+        };
+        self.loading_older = true;
+        self.older_failed = false;
+        let limit = if self.search.open {
+            SEARCH_PAGE_LIMIT
+        } else {
+            INITIAL_PAGE_LIMIT
+        };
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            let _ = tx.send(match engine.list_messages(Some(oldest), limit).await {
+                Ok(messages) => UiNotification::OlderLoaded {
+                    has_more_older: messages.len() >= limit,
+                    messages,
+                },
+                Err(e) => UiNotification::OlderLoadFailed(format!(
+                    "No se pudieron cargar mensajes anteriores: {e}"
+                )),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_file(&mut self, hash: [u8; 32], locator: &str) {
+        let (kind, text) = match open_received_file(Path::new(locator)) {
+            Ok(OpenFileOutcome::OpenedFile) => return,
+            Ok(OpenFileOutcome::RevealedInFolder) => (
+                BannerKind::Info,
+                "Por seguridad, este tipo de archivo no se abre directamente. Te lo mostramos seleccionado en su carpeta.".to_string(),
+            ),
+            Err(SinkError::NotFound(_)) => {
+                self.blobs.insert(hash, BlobUiState::MissingLocally);
+                (
+                    BannerKind::Warning,
+                    "El archivo ya no se encuentra en esa ubicación. Si otro dispositivo aún lo tiene, usa «Reintentar descarga».".to_string(),
+                )
+            }
+            Err(err) => (
+                BannerKind::Error,
+                format!("No se pudo abrir el archivo: {err}"),
+            ),
+        };
+        self.banner = Some(UiBanner { kind, text });
+    }
+
+    fn retry_download(&mut self, rt: &Arc<tokio::runtime::Runtime>, hash: [u8; 32]) {
+        self.blobs.insert(hash, BlobUiState::Pending);
+        self.blob_errors.remove(&hash);
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        rt.spawn(async move {
+            if let Err(e) = engine.retry_blob_download(hash).await {
+                let _ = tx.send(UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudo reintentar la descarga: {e}"),
+                ));
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn render_composer(&mut self, ctx: &Context, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>) {
-        ui.add_space(4.0);
         let composer_id = Id::new("chat_composer_input");
         let composer_focused = ctx.memory(|m| m.has_focus(composer_id));
 
         // Enter (without Shift) sends the message; Shift+Enter inserts a newline.
         let mut trigger_send = false;
+        // `consume_key` ignores an extra Shift, so it is checked apart.
         if composer_focused
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            && ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter))
         {
             trigger_send = true;
         }
@@ -1262,42 +1600,56 @@ impl RunningApp {
         }
 
         ui.horizontal(|ui| {
-            let input_width = (ui.available_width() - 250.0).max(180.0);
-            egui::ScrollArea::vertical()
-                .max_height(96.0)
-                .show(ui, |ui| {
-                    ui.add_sized(
-                        Vec2::new(input_width, 54.0),
-                        egui::TextEdit::multiline(&mut self.draft_text)
-                            .id(composer_id)
-                            .hint_text("Escribe un mensaje (Enter envía, Shift+Enter nueva línea)..."),
-                    );
-                });
-
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Adjuntar...").clicked() {
+            let plus = icon_button(ui, Icon::Plus, "Adjuntar o pegar");
+            let popup = Id::new("attach_menu");
+            if plus.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup));
+            }
+            egui::popup_above_or_below_widget(
+                ui,
+                popup,
+                &plus,
+                egui::AboveOrBelow::Above,
+                egui::PopupCloseBehavior::CloseOnClick,
+                |ui| {
+                    ui.set_min_width(210.0);
+                    if ui.button("Elegir archivos…").clicked() {
                         self.spawn_file_picker(rt);
                     }
-                    if ui.button("Pegar").clicked() {
+                    if ui.button("Pegar del portapapeles").clicked() {
                         self.spawn_paste_button(rt);
                     }
+                },
+            );
+
+            let field_width = ui.available_width() - 36.0 - ui.spacing().item_spacing.x;
+            // The panel is as tall as its content, so the field has to ask for its own height.
+            let height = self.composer_height.clamp(36.0, 140.0);
+            let field = egui::ScrollArea::vertical()
+                .id_salt("composer_scroll")
+                .max_height(140.0)
+                .min_scrolled_height(height)
+                .max_width(field_width)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.draft_text)
+                            .id(composer_id)
+                            .desired_rows(1)
+                            .desired_width(field_width - 20.0)
+                            .margin(egui::Margin::symmetric(10, 8))
+                            .hint_text("Escribe un mensaje"),
+                    );
                 });
-                ui.add_space(4.0);
-                let can_send = !self.draft_text.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        can_send,
-                        egui::Button::new(RichText::new("Enviar").strong())
-                            .min_size(Vec2::new(150.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    trigger_send = true;
-                }
-            });
+            if (field.content_size.y - self.composer_height).abs() > 0.5 {
+                self.composer_height = field.content_size.y;
+                ctx.request_repaint();
+            }
+
+            let can_send = !self.draft_text.trim().is_empty();
+            if accent_icon_button(ui, Icon::Send, "Enviar (Enter)", can_send).clicked() {
+                trigger_send = true;
+            }
         });
-        ui.add_space(4.0);
 
         if trigger_send {
             self.send_draft_text(rt);
@@ -1617,168 +1969,6 @@ async fn publish_and_send_clipboard_image(
         }
     }
     ctx.request_repaint();
-}
-
-/// Render text preserving newlines and turning strictly validated `http`/`https` URLs into
-/// clickable links while leaving all other schemes as plain non-clickable text.
-fn render_text_with_links(ui: &mut Ui, content: &str, clicked_urls: &mut Vec<String>) {
-    for line in content.split('\n') {
-        if line.is_empty() {
-            ui.add_space(6.0);
-            continue;
-        }
-        let segments = extract_segments(line);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for seg in segments {
-                match seg {
-                    TextSegment::Plain(text) => {
-                        for chunk in split_preserving_spaces(text) {
-                            ui.label(chunk);
-                        }
-                    }
-                    TextSegment::Link { display, href } => {
-                        let resp = ui.link(display).on_hover_text(&href);
-                        if resp.clicked() {
-                            clicked_urls.push(href);
-                        }
-                    }
-                }
-            }
-        });
-    }
-}
-
-/// Split plain text on ASCII space boundaries (preserving each space) for clean inline wrapping.
-fn split_preserving_spaces(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let bytes = text.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b' ' {
-            out.push(&text[start..=idx]);
-            start = idx + 1;
-        }
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_attachment_card(
-    ui: &mut Ui,
-    meta: &AttachmentMeta,
-    state: Option<&BlobUiState>,
-    error: Option<&str>,
-    any_peer_online: bool,
-    open_paths: &mut Vec<([u8; 32], String)>,
-    retry_hashes: &mut Vec<[u8; 32]>,
-    clicked_urls: &mut Vec<String>,
-) {
-    // Always re-sanitize locally for display; never trust remote sanitized_name/mime_type.
-    let safe_name = sanitize_filename(&meta.original_name, &meta.blake3);
-    let safe_mime = sanitize_mime_type(Some(&meta.mime_type), &safe_name);
-    let size_text = format_bytes(meta.size_bytes);
-
-    egui::Frame::group(ui.style())
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.label(RichText::new(&safe_name).strong());
-            ui.small(format!("{size_text} · {safe_mime}"));
-
-            if let Some(ref caption) = meta.caption {
-                if !caption.trim().is_empty() {
-                    ui.add_space(4.0);
-                    render_text_with_links(ui, caption, clicked_urls);
-                }
-            }
-
-            ui.add_space(6.0);
-
-            // A failure replaces the progress bar, which would look like it is still advancing.
-            let available = matches!(state, Some(BlobUiState::Available { .. }));
-            if let Some(error) = error.filter(|_| !available) {
-                ui.colored_label(Color32::from_rgb(205, 55, 55), error);
-                if ui.button("Reintentar").clicked() {
-                    retry_hashes.push(meta.blake3);
-                }
-                return;
-            }
-
-            match state {
-                Some(BlobUiState::Available { local_locator }) if !local_locator.is_empty() => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(46, 175, 80), "Disponible");
-                        if ui.button("Abrir archivo").clicked() {
-                            open_paths.push((meta.blake3, local_locator.clone()));
-                        }
-                    });
-                }
-                Some(BlobUiState::Partial {
-                    received_bytes,
-                    total_bytes,
-                }) => {
-                    let denom = (*total_bytes).max(1) as f32;
-                    let fraction = ((*received_bytes as f32) / denom).clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .show_percentage()
-                            .text(format!(
-                                "{} {} / {}",
-                                if any_peer_online {
-                                    "Descargando"
-                                } else {
-                                    "En pausa hasta reconectar:"
-                                },
-                                format_bytes(*received_bytes),
-                                format_bytes(*total_bytes)
-                            )),
-                    );
-                }
-                Some(BlobUiState::UnavailableAtSource) => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            Color32::from_rgb(205, 130, 30),
-                            "Archivo no disponible en el origen",
-                        );
-                        if ui.button("Reintentar descarga").clicked() {
-                            retry_hashes.push(meta.blake3);
-                        }
-                    });
-                }
-                Some(BlobUiState::SourceChanged) => {
-                    ui.colored_label(
-                        Color32::from_rgb(205, 130, 30),
-                        "El archivo original cambió después de enviarse. Pide que lo envíen otra vez.",
-                    );
-                    if ui.button("Reintentar descarga").clicked() {
-                        retry_hashes.push(meta.blake3);
-                    }
-                }
-                Some(BlobUiState::MissingLocally) => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            Color32::from_rgb(205, 130, 30),
-                            "Archivo movido o borrado localmente",
-                        );
-                        if ui.button("Reintentar descarga").clicked() {
-                            retry_hashes.push(meta.blake3);
-                        }
-                    });
-                }
-                _ => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::GRAY, "Pendiente de descarga");
-                        if ui.small_button("Reintentar descarga").clicked() {
-                            retry_hashes.push(meta.blake3);
-                        }
-                    });
-                }
-            }
-        });
 }
 
 /// Format byte sizes in human-readable binary units.

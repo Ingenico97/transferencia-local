@@ -11,6 +11,7 @@ android/app/src/main/java/uniffi/
 android/local.properties
 *.jks
 *.keystore
+*.p12
 
 # Datos locales y temporales
 *.redb*

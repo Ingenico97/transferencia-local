@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Compila las librerias Rust `core-ffi` para Android (`arm64-v8a`, `x86_64`) con `cargo-ndk`
+Compila las librerias Rust `core-ffi` para Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`) con `cargo-ndk`
 y genera los bindings Kotlin de UniFFI en `android/app/src/main/java`.
 #>
 [CmdletBinding()]
@@ -16,7 +16,7 @@ Push-Location $RepoRoot
 try {
     if (-not $BindgenOnly) {
         if (-not (Get-Command cargo-ndk -ErrorAction SilentlyContinue)) {
-            Write-Error "cargo-ndk no esta instalado. Ejecuta: cargo install cargo-ndk"
+            Write-Error "cargo-ndk no esta instalado. Ejecuta: cargo install cargo-ndk --version 4.1.2 --locked"
             exit 1
         }
 
@@ -41,8 +41,10 @@ Instala Android NDK (r27+ o r28+) desde Android Studio SDK Manager (SDK Tools ->
             exit 1
         }
 
-        Write-Host "==> Compilando libcore_ffi.so para arm64-v8a y x86_64 (alineacion ELF 16 KB)..."
-        & cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+        Write-Host "==> Compilando libcore_ffi.so para arm64-v8a, armeabi-v7a y x86_64 (alineacion ELF 16 KB)..."
+        $env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
+        & cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+        Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

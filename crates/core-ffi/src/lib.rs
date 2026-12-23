@@ -81,6 +81,8 @@ pub enum BlobStateDto {
     },
     Pending,
     UnavailableAtSource,
+    /// The sender modified the file after sharing it.
+    SourceChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -187,7 +189,8 @@ impl From<SyncError> for FfiError {
             SyncError::Protocol { code, message } => {
                 Self::Network(format!("protocol error ({code}): {message}"))
             }
-            SyncError::NotRunning => Self::Network("engine is not running".into()),
+            SyncError::SourceChanged => Self::Storage(err.to_string()),
+            SyncError::NotRunning => Self::Network("La sincronización está detenida".into()),
         }
     }
 }
@@ -244,14 +247,24 @@ pub trait UiEventListener: Send + Sync {
         state: BlobStateDto,
         local_locator: Option<String>,
     );
+    /// The download stopped with an error the user should see; `message` is ready to display.
+    fn on_blob_download_failed(&self, blake3_hex: String, message: String);
     fn on_peer_status_changed(&self, device_id_hex: String, online: bool);
     fn on_pairing_confirmation_needed(
         &self,
         session_id: String,
         peer_name: String,
         sas_code: String,
+        previously_revoked: bool,
     );
-    fn on_pairing_finished(&self, session_id: String, success: bool, reason: Option<String>);
+    /// `window_closed` is `false` when one attempt failed but the pairing window is still open.
+    fn on_pairing_finished(
+        &self,
+        session_id: String,
+        success: bool,
+        reason: Option<String>,
+        window_closed: bool,
+    );
     fn on_active_transfer_count_changed(&self, count: u32);
     fn on_warning(&self, message: String);
 }
@@ -499,6 +512,7 @@ fn blob_state_to_dto(state: &BlobState, total_bytes: u64) -> BlobStateDto {
             total_bytes,
         },
         BlobState::UnavailableAtSource => BlobStateDto::UnavailableAtSource,
+        BlobState::SourceChanged => BlobStateDto::SourceChanged,
     }
 }
 
@@ -602,6 +616,10 @@ enum CallbackAction {
         state: BlobStateDto,
         local_locator: Option<String>,
     },
+    BlobDownloadFailed {
+        blake3_hex: String,
+        message: String,
+    },
     PeerStatusChanged {
         device_id_hex: String,
         online: bool,
@@ -610,11 +628,13 @@ enum CallbackAction {
         session_id: String,
         peer_name: String,
         sas_code: String,
+        previously_revoked: bool,
     },
     PairingFinished {
         session_id: String,
         success: bool,
         reason: Option<String>,
+        window_closed: bool,
     },
     ActiveTransferCountChanged(u32),
     Warning(String),
@@ -633,6 +653,10 @@ fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
             state,
             local_locator,
         } => listener.on_blob_state_changed(blake3_hex, state, local_locator),
+        CallbackAction::BlobDownloadFailed {
+            blake3_hex,
+            message,
+        } => listener.on_blob_download_failed(blake3_hex, message),
         CallbackAction::PeerStatusChanged {
             device_id_hex,
             online,
@@ -641,12 +665,19 @@ fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
             session_id,
             peer_name,
             sas_code,
-        } => listener.on_pairing_confirmation_needed(session_id, peer_name, sas_code),
+            previously_revoked,
+        } => listener.on_pairing_confirmation_needed(
+            session_id,
+            peer_name,
+            sas_code,
+            previously_revoked,
+        ),
         CallbackAction::PairingFinished {
             session_id,
             success,
             reason,
-        } => listener.on_pairing_finished(session_id, success, reason),
+            window_closed,
+        } => listener.on_pairing_finished(session_id, success, reason, window_closed),
         CallbackAction::ActiveTransferCountChanged(count) => {
             listener.on_active_transfer_count_changed(count)
         }
@@ -900,6 +931,12 @@ impl LocalChatNode {
                                             local_locator,
                                         }
                                     }
+                                    EngineEvent::BlobDownloadFailed { blake3, message } => {
+                                        CallbackAction::BlobDownloadFailed {
+                                            blake3_hex: hex::encode(blake3),
+                                            message,
+                                        }
+                                    }
                                     EngineEvent::PeerStatusChanged { device_id, online } => {
                                         CallbackAction::PeerStatusChanged {
                                             device_id_hex: device_id_to_hex(&device_id),
@@ -910,19 +947,23 @@ impl LocalChatNode {
                                         session_id,
                                         peer_name,
                                         sas_code,
+                                        previously_revoked,
                                     } => CallbackAction::PairingConfirmationNeeded {
                                         session_id,
                                         peer_name,
                                         sas_code,
+                                        previously_revoked,
                                     },
                                     EngineEvent::PairingFinished {
                                         session_id,
                                         success,
                                         reason,
+                                        window_closed,
                                     } => CallbackAction::PairingFinished {
                                         session_id,
                                         success,
                                         reason,
+                                        window_closed,
                                     },
                                     EngineEvent::ActiveTransferCountChanged { count } => {
                                         CallbackAction::ActiveTransferCountChanged(count)
@@ -1088,12 +1129,14 @@ mod tests {
             _local_locator: Option<String>,
         ) {
         }
+        fn on_blob_download_failed(&self, _blake3_hex: String, _message: String) {}
         fn on_peer_status_changed(&self, _device_id_hex: String, _online: bool) {}
         fn on_pairing_confirmation_needed(
             &self,
             _session_id: String,
             _peer_name: String,
             _sas_code: String,
+            _previously_revoked: bool,
         ) {
         }
         fn on_pairing_finished(
@@ -1101,6 +1144,7 @@ mod tests {
             _session_id: String,
             _success: bool,
             _reason: Option<String>,
+            _window_closed: bool,
         ) {
         }
         fn on_active_transfer_count_changed(&self, _count: u32) {}

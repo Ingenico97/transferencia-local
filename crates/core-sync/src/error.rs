@@ -49,7 +49,7 @@ pub enum SyncError {
     Protocol { code: u32, message: String },
     #[error("pairing error: {0}")]
     Pairing(String),
-    #[error("invalid input: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),

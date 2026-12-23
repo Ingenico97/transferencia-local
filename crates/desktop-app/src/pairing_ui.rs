@@ -5,12 +5,16 @@ use core_sync::{DiscoveredPairingHost, LocalInfo, PairingPayload, PeerInfo};
 use egui::{Color32, ColorImage, Context, RichText, TextureHandle, TextureOptions, Ui, Vec2};
 use qrcode::{Color as QrColor, QrCode};
 
+const SHARED_HISTORY_NOTICE: &str = "Al aceptar, ambos equipos compartirán TODO el historial del chat, incluidos los mensajes y archivos anteriores y los de tus otros equipos. Acepta solo si el otro equipo es tuyo o de alguien de total confianza.";
+const REVOKE_NOTICE: &str = "Revocar solo afecta a este equipo: dejará de conectarse con él, pero no borra lo que ya recibió. Si perdiste el dispositivo, revócalo también en tus otros equipos. Si te equivocas, puedes volver a emparejarlo.";
+
 /// Pending mutual 6-digit SAS verification request emitted by `LocalChatEngine`.
 #[derive(Debug, Clone)]
 pub struct PendingSasConfirmation {
     pub session_id: String,
     pub peer_name: String,
     pub sas_code: String,
+    pub previously_revoked: bool,
     pub received_at: Instant,
 }
 
@@ -205,8 +209,10 @@ fn render_host_section(
 ) {
     ui.heading("1. Emparejar un nuevo dispositivo aquí (Anfitrión)");
     ui.label(
-        "Abre una ventana temporal de 60 s en un puerto efímero para escanear el QR desde tu celular/tablet o usar el código manual corto.",
+        "Pulsa el botón y tendrás 60 segundos para escanear el código QR desde la app en tu celular o tablet.",
     );
+    ui.small("Recomendado: el código QR es la forma más segura y rápida. Usa el código manual solo si no puedes escanear (por ejemplo, entre dos PC).");
+    ui.small("Emparejar comparte todo el historial del chat entre ambos equipos.");
     ui.add_space(6.0);
 
     let now_ms = now_unix_ms();
@@ -239,6 +245,9 @@ fn render_host_section(
                 );
                 ui.add_space(8.0);
 
+                ui.label(RichText::new("← Escanea este código con la app de Android (recomendado)").strong());
+                ui.add_space(8.0);
+                ui.small("Si no puedes escanear, escribe estos datos en el otro equipo:");
                 ui.label("Dirección de emparejamiento (IP:puerto):");
                 ui.horizontal(|ui| {
                     let addr_str = payload.addr.to_string();
@@ -293,7 +302,7 @@ fn render_join_section(
 ) {
     ui.heading("2. Conectarse a otro anfitrión en la red local");
     ui.label(
-        "Elige un dispositivo descubierto por mDNS o ingresa su dirección IP:puerto y el código manual de 8 caracteres. Ambos equipos verificarán el mismo código de 6 dígitos.",
+        "Para conectar dos PC. Pulsa «Iniciar emparejamiento» en el otro equipo y copia aquí su dirección y su código de 8 caracteres. Con un celular o tablet es mejor escanear el código QR desde Android.",
     );
     ui.add_space(6.0);
 
@@ -437,6 +446,10 @@ fn render_peers_section(
                     }
                 });
             });
+            if state.confirm_revoke_peer == Some(peer.device_id) {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(200, 120, 20), REVOKE_NOTICE);
+            }
         });
         ui.add_space(4.0);
     }
@@ -457,9 +470,9 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_min_width(340.0);
+            ui.set_max_width(400.0);
             ui.label(format!(
-                "Dispositivo solicitante: {}",
+                "Emparejar con: {}",
                 pending.peer_name
             ));
             ui.add_space(8.0);
@@ -479,12 +492,26 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
             ui.vertical_centered(|ui| {
                 ui.small(format!("Tiempo para confirmar: {remaining} s"));
             });
+            ui.add_space(10.0);
+
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgba_unmultiplied(230, 160, 40, 35))
+                .show(ui, |ui| {
+                    ui.colored_label(Color32::from_rgb(200, 120, 20), SHARED_HISTORY_NOTICE);
+                    if pending.previously_revoked {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            Color32::from_rgb(205, 55, 55),
+                            "Antes revocaste este equipo. Si aceptas, volverá a ser de confianza.",
+                        );
+                    }
+                });
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Aceptar").color(Color32::WHITE))
+                        egui::Button::new(RichText::new("Coincide, emparejar").color(Color32::WHITE))
                             .fill(Color32::from_rgb(40, 145, 70)),
                     )
                     .clicked()

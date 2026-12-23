@@ -81,14 +81,12 @@ pub fn validate_source_file_meta(path: &Path) -> Result<u64, SinkError> {
 
 fn map_storage_error(err: StorageError) -> SinkError {
     match err {
-        StorageError::Io(io_err) => SinkError::from(io_err),
         StorageError::PathEscape => SinkError::PermissionDenied(
             "Ruta rechazada: escapa de la carpeta buzón o atraviesa un enlace simbólico".into(),
         ),
         StorageError::NotFound => SinkError::NotFound("Archivo no encontrado".into()),
-        StorageError::LimitExceeded(field) => {
-            SinkError::Io(format!("Límite excedido al publicar archivo: {field}"))
-        }
+        e if e.is_insufficient_space() => SinkError::DiskFull("Sin espacio en el disco".into()),
+        StorageError::Io(io_err) => SinkError::from(io_err),
         other => SinkError::Io(other.to_string()),
     }
 }
@@ -174,12 +172,26 @@ impl DesktopBlobSink {
     }
 }
 
-impl BlobSink for DesktopBlobSink {
-    fn publish_verified_blob(
+/// Mark a received file like a browser download ("Mark of the Web"), so SmartScreen and Office
+/// Protected View treat it with care. Best effort: FAT/exFAT drives cannot store the mark.
+#[cfg(windows)]
+fn mark_as_received(path: &Path) {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    if let Err(e) = fs::write(PathBuf::from(stream), b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+        tracing::warn!("could not mark a received file: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_as_received(_path: &Path) {}
+
+impl DesktopBlobSink {
+    /// Move a staging file into the inbox. Used directly for this PC's own screenshots.
+    pub fn publish_own_file(
         &self,
         staging_path: &Path,
         sanitized_name: &str,
-        _mime_type: &str,
         blake3: &[u8; 32],
     ) -> Result<String, SinkError> {
         let published =
@@ -190,6 +202,24 @@ impl BlobSink for DesktopBlobSink {
             .to_str()
             .map(ToOwned::to_owned)
             .ok_or_else(|| SinkError::Io("La ruta publicada contiene UTF-8 inválido".into()))
+    }
+}
+
+impl BlobSink for DesktopBlobSink {
+    fn publish_verified_blob(
+        &self,
+        staging_path: &Path,
+        sanitized_name: &str,
+        _mime_type: &str,
+        blake3: &[u8; 32],
+    ) -> Result<String, SinkError> {
+        let locator = self.publish_own_file(staging_path, sanitized_name, blake3)?;
+        mark_as_received(Path::new(&locator));
+        Ok(locator)
+    }
+
+    fn destination_dir(&self) -> Option<PathBuf> {
+        Some(self.inbox_dir.clone())
     }
 
     fn blob_exists_with_size(&self, local_locator: &str, expected_size: u64) -> bool {
@@ -225,32 +255,38 @@ impl BlobSink for DesktopBlobSink {
     }
 }
 
-/// File extensions treated as executable/script payloads that must NEVER be executed directly
-/// via `ShellExecuteExW` when clicking "Abrir archivo"; instead we reveal their containing folder.
-const DANGEROUS_EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "lnk", "scr", "msi", "com", "reg",
-    "hta",
+/// Types opened directly by "Abrir archivo": photos, video, audio and plain documents. Everything
+/// else (programs, scripts, installers, shortcuts, archives, web pages, macro-enabled documents
+/// and unknown types) is only shown selected in its folder.
+const DIRECT_OPEN_EXTENSIONS: &[&str] = &[
+    // Images
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "heif", "avif", "tif", "tiff",
+    // Video
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "mpg", "mpeg",
+    // Audio
+    "mp3", "wav", "ogg", "opus", "m4a", "aac", "flac", "amr",
+    // Documents
+    "pdf", "txt", "csv", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
 ];
 
-/// Outcome of [`open_received_file`], allowing the UI to display a clear banner when an
-/// executable file's containing folder was opened instead of launching the payload directly.
+/// Outcome of [`open_received_file`], so the UI can explain why a file was not opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenFileOutcome {
-    /// Non-executable file opened directly with the OS default handler.
+    /// Opened with the default program.
     OpenedFile,
-    /// Dangerous executable extension was NOT executed; its containing folder was revealed instead.
-    RevealedContainingFolder { folder: PathBuf },
+    /// Not a known safe type: File Explorer shows it selected instead.
+    RevealedInFolder,
 }
 
-/// Returns `true` if `path` has a dangerous Windows executable/script extension.
-pub fn is_dangerous_executable_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let trimmed = ext.trim_end_matches(['.', ' ']);
-    DANGEROUS_EXECUTABLE_EXTENSIONS
-        .iter()
-        .any(|danger| trimmed.eq_ignore_ascii_case(danger))
+/// Returns `true` if `path` has one of the [`DIRECT_OPEN_EXTENSIONS`].
+pub fn can_open_directly(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            DIRECT_OPEN_EXTENSIONS
+                .iter()
+                .any(|safe| ext.eq_ignore_ascii_case(safe))
+        })
 }
 
 fn resolve_open_received_target(path: &Path) -> Result<(PathBuf, OpenFileOutcome), SinkError> {
@@ -269,59 +305,58 @@ fn resolve_open_received_target(path: &Path) -> Result<(PathBuf, OpenFileOutcome
         ));
     }
 
-    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if is_dangerous_executable_extension(&canonical) {
-        let parent = canonical.parent().ok_or_else(|| {
-            SinkError::PermissionDenied(
-                "No se pudo determinar la carpeta contenedora del archivo ejecutable".into(),
-            )
-        })?;
-        let parent_canonical = dunce::canonicalize(parent)?;
-        let parent_meta = fs::symlink_metadata(&parent_canonical)?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            return Err(SinkError::PermissionDenied(
-                "La carpeta contenedora no es un directorio válido".into(),
-            ));
-        }
-        let clean_folder = dunce::simplified(&parent_canonical).to_path_buf();
-        return Ok((
-            clean_folder.clone(),
-            OpenFileOutcome::RevealedContainingFolder {
-                folder: clean_folder,
-            },
-        ));
-    }
-
+    let canonical = dunce::canonicalize(path)?;
     let clean_file = dunce::simplified(&canonical).to_path_buf();
-    Ok((clean_file, OpenFileOutcome::OpenedFile))
+    let outcome = if can_open_directly(&clean_file) {
+        OpenFileOutcome::OpenedFile
+    } else {
+        OpenFileOutcome::RevealedInFolder
+    };
+    Ok((clean_file, outcome))
 }
 
-fn open_received_file_with_opener<F>(
-    path: &Path,
-    opener: F,
-) -> Result<OpenFileOutcome, SinkError>
+fn open_received_file_with<F>(path: &Path, act: F) -> Result<OpenFileOutcome, SinkError>
 where
-    F: FnOnce(&Path) -> Result<(), SinkError>,
+    F: FnOnce(&Path, &OpenFileOutcome) -> Result<(), SinkError>,
 {
     let (target, outcome) = resolve_open_received_target(path)?;
-    opener(&target)?;
+    act(&target, &outcome)?;
     Ok(outcome)
 }
 
-/// Open a received or sent regular file safely with the OS default handler (`open::that_detached`),
-/// stripping `\\?\` via `dunce::simplified` and without shell interpolation.
-///
-/// For dangerous executable extensions (`.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.vbe`, `.js`,
-/// `.jse`, `.lnk`, `.scr`, `.msi`, `.com`, `.reg`, `.hta`), opens the containing folder instead
-/// of executing the file directly.
+/// Open a received or sent file with its default program if its type is known to be safe;
+/// otherwise show it selected in File Explorer without running anything.
 pub fn open_received_file(path: &Path) -> Result<OpenFileOutcome, SinkError> {
-    open_received_file_with_opener(path, |target| {
-        if target.is_dir() {
-            open_inbox_folder(target)
-        } else {
-            open::that_detached(dunce::simplified(target)).map_err(SinkError::from)
-        }
+    open_received_file_with(path, |target, outcome| match outcome {
+        OpenFileOutcome::OpenedFile => open::that_detached(target).map_err(SinkError::from),
+        OpenFileOutcome::RevealedInFolder => reveal_in_folder(target),
     })
+}
+
+#[cfg(windows)]
+fn reveal_in_folder(file: &Path) -> Result<(), SinkError> {
+    use std::os::windows::process::CommandExt;
+
+    let explorer = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    // Explorer parses this argument itself. Windows file names cannot contain quotes, so the
+    // quoted path cannot end early.
+    let mut argument = std::ffi::OsString::from("/select,\"");
+    argument.push(file);
+    argument.push("\"");
+    std::process::Command::new(explorer)
+        .raw_arg(argument)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reveal_in_folder(file: &Path) -> Result<(), SinkError> {
+    let folder = file
+        .parent()
+        .ok_or_else(|| SinkError::NotFound("No se encontró la carpeta del archivo".into()))?;
+    open::that_detached(folder).map_err(SinkError::from)
 }
 
 /// Open the `Transferencia local` inbox folder in File Explorer safely without shell interpolation.
@@ -470,74 +505,54 @@ mod tests {
     }
 
     #[test]
-    fn open_received_file_reveals_folder_for_dangerous_extensions_instead_of_executing() {
+    fn only_known_safe_types_are_opened_directly() {
         let tmp = TempDir::new().expect("temp dir");
-        let expected_folder = dunce::canonicalize(tmp.path()).expect("canonical tmp");
-
-        let dangerous_names = [
-            "setup.exe",
-            "INSTALLER.EXE",
-            "run.bat",
-            "script.cmd",
-            "payload.ps1",
-            "Payload.Ps1",
-            "macro.vbs",
-            "encoded.vbe",
-            "dropper.js",
-            "dropper.jse",
-            "shortcut.lnk",
-            "screensaver.scr",
-            "package.msi",
-            "legacy.com",
-            "tweaks.reg",
-            "app.hta",
-        ];
-
-        for name in dangerous_names {
+        let run = |name: &str| {
             let file_path = tmp.path().join(name);
-            fs::write(&file_path, b"dummy").expect("write dummy executable");
-
-            assert!(
-                is_dangerous_executable_extension(&file_path),
-                "expected {name} to be flagged as dangerous"
-            );
-
-            let mut opened_target: Option<PathBuf> = None;
-            let outcome = open_received_file_with_opener(&file_path, |target| {
-                opened_target = Some(target.to_path_buf());
+            fs::write(&file_path, b"dummy").expect("write dummy file");
+            let mut opened: Option<PathBuf> = None;
+            let outcome = open_received_file_with(&file_path, |target, _| {
+                opened = Some(target.to_path_buf());
                 Ok(())
             })
-            .expect("dangerous file should reveal containing folder without error");
+            .expect("resolve target");
+            assert_eq!(opened, Some(dunce::canonicalize(&file_path).unwrap()));
+            outcome
+        };
 
-            assert_eq!(
-                outcome,
-                OpenFileOutcome::RevealedContainingFolder {
-                    folder: expected_folder.clone(),
-                },
-                "expected RevealedContainingFolder for {name}"
-            );
-            assert_eq!(
-                opened_target.as_deref(),
-                Some(expected_folder.as_path()),
-                "opener must receive containing directory, NEVER executable file {name}"
-            );
+        for name in [
+            "setup.exe", "INSTALLER.EXE", "run.bat", "payload.Ps1", "dropper.js", "shortcut.lnk",
+            "package.msi", "app.hta",
+            // Missing from the v0.1.0 block list.
+            "tool.jar", "script.wsf", "disk.iso", "help.chm", "panel.cpl", "macro.docm",
+            "link.url", "store.appx", "page.html", "drawing.svg", "files.zip", "sin_extension",
+            "foto.jpg.exe",
+        ] {
+            assert_eq!(run(name), OpenFileOutcome::RevealedInFolder, "{name}");
         }
+        for name in ["foto.JPG", "video.mp4", "nota de voz.ogg", "documento.pdf", "tabla.xlsx"] {
+            assert_eq!(run(name), OpenFileOutcome::OpenedFile, "{name}");
+        }
+    }
 
-        // Safe non-executable files still open directly.
-        let safe_path = tmp.path().join("documento.pdf");
-        fs::write(&safe_path, b"%PDF-1.7").expect("write pdf");
-        assert!(!is_dangerous_executable_extension(&safe_path));
+    #[test]
+    #[cfg(windows)]
+    fn received_files_carry_the_mark_of_the_web_but_own_captures_do_not() {
+        let staging = TempDir::new().expect("staging dir");
+        let inbox = TempDir::new().expect("inbox dir");
+        let sink = DesktopBlobSink::with_inbox_dir(inbox.path().to_path_buf(), false).unwrap();
+        let mark = |locator: &str| fs::read_to_string(format!("{locator}:Zone.Identifier"));
 
-        let mut safe_opened: Option<PathBuf> = None;
-        let safe_outcome = open_received_file_with_opener(&safe_path, |target| {
-            safe_opened = Some(target.to_path_buf());
-            Ok(())
-        })
-        .expect("safe file should open directly");
-        assert_eq!(safe_outcome, OpenFileOutcome::OpenedFile);
-        assert_eq!(
-            safe_opened.as_deref(),
-            Some(dunce::canonicalize(&safe_path).unwrap().as_path())
-        );
+        let (part, hash) = write_temp_staging(staging.path(), "a.part", b"received");
+        let received = sink
+            .publish_verified_blob(&part, "programa.exe", "application/octet-stream", &hash)
+            .unwrap();
+        assert!(mark(&received).unwrap().contains("ZoneId=3"));
+        assert_eq!(fs::read(&received).unwrap(), b"received");
+        assert!(sink.blob_exists_with_size(&received, 8));
+
+        let (part, hash) = write_temp_staging(staging.path(), "b.part", b"own");
+        let own = sink.publish_own_file(&part, "captura.png", &hash).unwrap();
+        assert!(mark(&own).is_err());
     }
 }

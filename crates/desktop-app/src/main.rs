@@ -6,7 +6,9 @@
 mod app;
 mod clipboard;
 mod links;
+mod local_time;
 mod pairing_ui;
+mod single_instance;
 mod sink;
 
 use std::fs::{self, File, OpenOptions};
@@ -27,6 +29,8 @@ use crate::sink::DesktopBlobSink;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const APP_DATA_DIR_NAME: &str = "TransferenciaLocal";
 const LOG_FILE_NAME: &str = "local_chat.log";
+const WINDOW_TITLE: &str = "Transferencia Local";
+const INSTANCE_NAME: &str = "TransferenciaLocal-instance";
 
 /// Thread-safe rotating & redacting file writer (`max_bytes` + 1 rotated `.1` backup).
 #[derive(Clone)]
@@ -155,6 +159,7 @@ pub fn redact_log_text(input: &str) -> String {
         "identity_key_pkcs8=",
         "key_pkcs8=",
         "hmac_proof=",
+        "proof=",
         "content=",
     ] {
         out = redact_key_value_token(&out, key);
@@ -254,6 +259,12 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Before touching logs or the database, which belong to the instance already running.
+    let Some(_instance) = single_instance::acquire(INSTANCE_NAME) else {
+        single_instance::show_already_open(WINDOW_TITLE);
+        return Ok(());
+    };
+
     let app_data_dir = resolve_app_data_dir();
     let staging_dir = app_data_dir.join("staging");
     let logs_dir = app_data_dir.join("logs");
@@ -290,7 +301,7 @@ fn main() -> eframe::Result<()> {
     let engine_result = LocalChatEngine::new(config.clone(), sink_dyn);
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Transferencia Local")
+        .with_title(WINDOW_TITLE)
         .with_inner_size([960.0, 680.0])
         .with_min_inner_size([640.0, 480.0]);
     if let Some(icon) = load_app_icon() {
@@ -303,7 +314,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Transferencia Local",
+        WINDOW_TITLE,
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(TransferenciaApp::new(

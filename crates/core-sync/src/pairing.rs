@@ -138,25 +138,27 @@ pub fn format_qr_uri(host_fp: &[u8; 32], tok: &[u8; 16], addr: SocketAddr) -> St
     format!("localchat-pair://v1?fp={fp_hex}&tok={tok_b64}&addr={addr}")
 }
 
+fn invalid_qr(detail: &str) -> SyncError {
+    debug!("rejected pairing QR: {detail}");
+    SyncError::InvalidInput(
+        "Ese código QR no es de Transferencia Local, o es de otra versión de la app.".into(),
+    )
+}
+
 /// Parse and strictly validate a `localchat-pair://v1` QR URI.
 pub fn parse_qr_uri(uri: &str) -> Result<ParsedQrUri, SyncError> {
     let trimmed = uri.trim();
     let parsed = Url::parse(trimmed)
-        .map_err(|e| SyncError::InvalidInput(format!("invalid QR URI: {e}")))?;
+        .map_err(|e| invalid_qr(&e.to_string()))?;
 
     if parsed.scheme() != "localchat-pair" {
-        return Err(SyncError::InvalidInput(format!(
-            "unsupported QR scheme '{}'",
-            parsed.scheme()
-        )));
+        return Err(invalid_qr(&format!("unsupported QR scheme '{}'", parsed.scheme())));
     }
     if parsed.host_str() != Some("v1") {
-        return Err(SyncError::InvalidInput(
-            "unsupported QR pairing version".into(),
-        ));
+        return Err(invalid_qr("unsupported QR pairing version"));
     }
     if !parsed.path().is_empty() && parsed.path() != "/" {
-        return Err(SyncError::InvalidInput("unexpected QR URI path".into()));
+        return Err(invalid_qr("unexpected QR URI path"));
     }
 
     let mut fp_raw: Option<String> = None;
@@ -167,65 +169,57 @@ pub fn parse_qr_uri(uri: &str) -> Result<ParsedQrUri, SyncError> {
         match k.as_ref() {
             "fp" => {
                 if fp_raw.replace(v.into_owned()).is_some() {
-                    return Err(SyncError::InvalidInput("duplicate fp parameter".into()));
+                    return Err(invalid_qr("duplicate fp parameter"));
                 }
             }
             "tok" => {
                 if tok_raw.replace(Zeroizing::new(v.into_owned())).is_some() {
-                    return Err(SyncError::InvalidInput("duplicate tok parameter".into()));
+                    return Err(invalid_qr("duplicate tok parameter"));
                 }
             }
             "addr" => {
                 if addr_raw.replace(v.into_owned()).is_some() {
-                    return Err(SyncError::InvalidInput("duplicate addr parameter".into()));
+                    return Err(invalid_qr("duplicate addr parameter"));
                 }
             }
             _ => {
-                return Err(SyncError::InvalidInput(format!(
-                    "unexpected QR URI parameter '{k}'"
-                )));
+                return Err(invalid_qr(&format!("unexpected QR URI parameter '{k}'")));
             }
         }
     }
 
-    let fp_str = fp_raw.ok_or_else(|| SyncError::InvalidInput("missing fp parameter".into()))?;
+    let fp_str = fp_raw.ok_or_else(|| invalid_qr("missing fp parameter"))?;
     if fp_str.len() != 64 || !fp_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SyncError::InvalidInput(
-            "fp must be 64 hexadecimal characters".into(),
-        ));
+        return Err(invalid_qr("fp must be 64 hexadecimal characters"));
     }
     let fp_bytes = hex::decode(&fp_str)
-        .map_err(|_| SyncError::InvalidInput("invalid hex in fp".into()))?;
+        .map_err(|_| invalid_qr("invalid hex in fp"))?;
     let host_fp: [u8; 32] = fp_bytes
         .try_into()
-        .map_err(|_| SyncError::InvalidInput("fp must decode to 32 bytes".into()))?;
+        .map_err(|_| invalid_qr("fp must decode to 32 bytes"))?;
 
-    let tok_str = tok_raw.ok_or_else(|| SyncError::InvalidInput("missing tok parameter".into()))?;
+    let tok_str = tok_raw.ok_or_else(|| invalid_qr("missing tok parameter"))?;
     if tok_str.len() != 22 {
-        return Err(SyncError::InvalidInput(
-            "tok must be 22 base64url characters".into(),
-        ));
+        return Err(invalid_qr("tok must be 22 base64url characters"));
     }
     let tok_vec = Zeroizing::new(
         URL_SAFE_NO_PAD
             .decode(tok_str.as_bytes())
-            .map_err(|_| SyncError::InvalidInput("invalid base64url in tok".into()))?,
+            .map_err(|_| invalid_qr("invalid base64url in tok"))?,
     );
     if tok_vec.len() != 16 {
-        return Err(SyncError::InvalidInput(
-            "tok must decode to 16 bytes".into(),
-        ));
+        return Err(invalid_qr("tok must decode to 16 bytes"));
     }
     let mut tok = Zeroizing::new([0u8; 16]);
     tok.copy_from_slice(&tok_vec);
 
     let addr_str =
-        addr_raw.ok_or_else(|| SyncError::InvalidInput("missing addr parameter".into()))?;
+        addr_raw.ok_or_else(|| invalid_qr("missing addr parameter"))?;
     let addr: SocketAddr = addr_str
         .parse()
-        .map_err(|_| SyncError::InvalidInput("invalid socket address in addr".into()))?;
+        .map_err(|_| invalid_qr("invalid socket address in addr"))?;
     if addr.port() == 0 {
-        return Err(SyncError::InvalidInput("addr port must be non-zero".into()));
+        return Err(invalid_qr("addr port must be non-zero"));
     }
 
     Ok(ParsedQrUri { host_fp, tok, addr })
@@ -251,7 +245,7 @@ pub fn normalize_manual_code(raw: &str) -> Result<String, SyncError> {
         .collect();
     if cleaned.len() != 8 {
         return Err(SyncError::InvalidInput(
-            "manual pairing code must be 8 Base32 characters".into(),
+            "El código manual tiene 8 letras y números.".into(),
         ));
     }
     if !cleaned
@@ -259,7 +253,7 @@ pub fn normalize_manual_code(raw: &str) -> Result<String, SyncError> {
         .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
     {
         return Err(SyncError::InvalidInput(
-            "manual pairing code contains invalid Base32 characters".into(),
+            "El código manual solo usa letras de la A a la Z y números del 2 al 7.".into(),
         ));
     }
     Ok(cleaned)

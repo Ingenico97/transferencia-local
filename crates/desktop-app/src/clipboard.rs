@@ -9,6 +9,8 @@ use thiserror::Error;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::local_time::local_time;
+
 /// Errors that can occur when reading or encoding clipboard content.
 #[derive(Debug, Error)]
 pub enum ClipboardError {
@@ -68,31 +70,13 @@ pub fn validate_clipboard_image_dimensions(
     Ok((w_u32, h_u32, pixels))
 }
 
-/// Format a deterministic, readable capture name `captura_<YYYYMMDD_HHMMSS>.png` from Unix ms.
+/// Readable capture name `captura_<AAAAMMDD_HHMMSS>.png` in local time.
 pub fn format_capture_filename(unix_ms: u64) -> String {
-    let total_secs = unix_ms / 1_000;
-    let secs_of_day = total_secs % 86_400;
-    let days = (total_secs / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-    format!("captura_{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}.png")
-}
-
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> (year, month, day) UTC).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    let t = local_time(unix_ms);
+    format!(
+        "captura_{:04}{:02}{:02}_{:02}{:02}{:02}.png",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
 }
 
 /// Encode raw RGBA8 bytes from the clipboard into `staging_dir/clip_<uuid>.png` after enforcing
@@ -170,13 +154,17 @@ pub fn read_clipboard_content(staging_dir: &Path) -> Result<ClipboardContent, Cl
     }
 }
 
-/// Check specifically for an image on the system clipboard (used when handling `Ctrl+V` so
-/// plain text paste continues to be handled natively by `egui::TextEdit`).
+/// Read the clipboard image for `Ctrl+V`. If there is also text (Word and Excel copy both), the
+/// text field already pasted it, so the image is ignored.
 pub fn read_clipboard_image_only(
     staging_dir: &Path,
 ) -> Result<Option<PreparedClipboardImage>, ClipboardError> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| ClipboardError::Access(e.to_string()))?;
+
+    if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+        return Ok(None);
+    }
 
     match clipboard.get_image() {
         Ok(img) => {
@@ -199,6 +187,45 @@ pub fn cleanup_clipboard_temp(path: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("failed to clean up temp clipboard file: {e}"),
     }
+}
+
+/// Detects `Ctrl+V` by the physical state of the keys. egui swallows the shortcut and reports
+/// nothing when the clipboard has no text, which is exactly the case of a screenshot.
+#[derive(Default)]
+pub struct PasteShortcut {
+    was_down: bool,
+}
+
+impl PasteShortcut {
+    /// `held`: both keys are down now. `released`: a V release with Ctrl arrived this frame, which
+    /// covers a press so short that no frame saw it. Returns `true` once per press.
+    pub fn update(&mut self, held: bool, released: bool) -> bool {
+        let fire = !self.was_down && (held || released);
+        self.was_down = held;
+        fire
+    }
+}
+
+#[cfg(windows)]
+pub fn is_ctrl_v_held() -> bool {
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_V: i32 = 0x56;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+
+    // SAFETY: GetAsyncKeyState takes a plain virtual-key code and has no memory requirements.
+    let down = |key| unsafe { GetAsyncKeyState(key) } < 0;
+    // AltGr is reported as Ctrl+Alt.
+    down(VK_CONTROL) && down(VK_V) && !down(VK_MENU)
+}
+
+#[cfg(not(windows))]
+pub fn is_ctrl_v_held() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -266,11 +293,23 @@ mod tests {
     }
 
     #[test]
-    fn capture_filename_formats_utc_date() {
-        // 2026-12-22 17:35:02 UTC
-        assert_eq!(
-            format_capture_filename(0),
-            "captura_19700101_000000.png"
-        );
+    fn capture_filename_uses_local_time() {
+        let ms = 1_766_424_902_000;
+        let t = local_time(ms);
+        let name = format_capture_filename(ms);
+        assert!(name.starts_with(&format!("captura_{:04}{:02}{:02}_", t.year, t.month, t.day)));
+        assert!(name.ends_with(&format!("{:02}{:02}.png", t.minute, t.second)));
+    }
+
+    #[test]
+    fn ctrl_v_fires_once_per_press() {
+        let mut shortcut = PasteShortcut::default();
+        assert!(!shortcut.update(false, false));
+        assert!(shortcut.update(true, false));
+        assert!(!shortcut.update(true, false), "key repeat");
+        assert!(!shortcut.update(false, true), "release of the same press");
+        assert!(shortcut.update(true, false), "second press");
+        assert!(!shortcut.update(false, false));
+        assert!(shortcut.update(false, true), "press too short to be seen held");
     }
 }

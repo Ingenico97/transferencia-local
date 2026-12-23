@@ -1,90 +1,141 @@
 name: Release
 
+# - Al subir un tag vX.Y.Z: compila, firma y publica esa versión.
+# - Ejecución manual: ensayo completo (compila, prueba y firma) que nunca publica.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag de versión para publicar (ej. v0.1.0)"
-        required: true
-        default: "v0.1.0"
-        type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_NDK_VERSION: "4.1.2"
+  BUILD_TOOLS_VERSION: "36.0.0"
+  NDK_VERSION: "27.2.12479018"
 
 jobs:
-  build-windows:
-    name: Windows x64
-    runs-on: windows-latest
+  check-version:
+    name: Comprobar versión
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: El tag debe coincidir con Cargo.toml y no estar publicado
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"\r\{0,1\}$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::No se encontró la versión en Cargo.toml"
+            exit 1
+          fi
+          if [ "$EVENT" = "push" ]; then
+            if [ "$TAG" != "v$version" ]; then
+              echo "::error::El tag $TAG no coincide con la versión $version de Cargo.toml"
+              exit 1
+            fi
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "::error::La versión $TAG ya está publicada; sube el número en Cargo.toml"
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Windows x64
+    needs: check-version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy
+          rustup default $env:RUST_VERSION
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build desktop release
-        run: cargo build -p desktop-app --release
+        run: cargo build -p desktop-app --release --locked
+
+      - name: Check that the .exe is self-contained
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target\release\desktop-app.exe")
+          $text = [Text.Encoding]::Latin1.GetString($bytes)
+          if ($text -match '(?i)(vcruntime|msvcp)\d+\w*\.dll') {
+            Write-Error "El .exe depende de $($Matches[0])"
+            exit 1
+          }
 
       - name: Package Windows zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist\pkg -Force | Out-Null
           Copy-Item target\release\desktop-app.exe dist\pkg\TransferenciaLocal.exe
-          @"
-          Transferencia Local (Windows x64)
-          =================================
-          1. Ejecuta TransferenciaLocal.exe (no requiere Python, Node ni VS Code).
-          2. Si Windows SmartScreen muestra un aviso: "Mas informacion" -> "Ejecutar de todas formas".
-             Este ejecutable se compila abiertamente en GitHub Actions y puedes validar su hash en SHA256SUMS.txt.
-          3. Permite el acceso en el Firewall de Windows para tu red Wi-Fi Privada (UDP 41720 / ejecutable).
-          4. Los archivos recibidos llegan a Documentos\Transferencia local.
-          "@ | Set-Content -Path dist\pkg\LEEME.txt -Encoding UTF8
+          Copy-Item docs\LEEME.txt dist\pkg\LEEME.txt
           Compress-Archive -Path dist\pkg\* -DestinationPath dist\TransferenciaLocal-windows-x64.zip -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
           path: dist/TransferenciaLocal-windows-x64.zip
+          if-no-files-found: error
 
   build-android:
-    name: Android APK (arm64-v8a + x86_64)
+    name: Android APK (sin firmar)
+    needs: check-version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Rust toolchain & Android targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          rustup default "$RUST_VERSION"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
 
       - name: Install Android API 36 & NDK r27
         run: |
@@ -96,84 +147,138 @@ jobs:
           fi
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          "$SDKMANAGER" "platforms;android-36" "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION"
+          {
+            echo "ANDROID_HOME=${SDK_ROOT}"
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}"
+            echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}"
+          } >> "$GITHUB_ENV"
 
       - name: Build Android native libraries (16 KB ELF aligned)
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: |
-          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs \
+            build --release --locked -p core-ffi
           find android/app/src/main/jniLibs -type f -name '*.so' ! -name 'libcore_ffi.so' -delete
 
       - name: Generate Kotlin UniFFI bindings
         run: |
-          cargo build -p core-ffi --release
-          cargo run -p core-ffi --features bindgen --bin uniffi-bindgen -- \
+          cargo build -p core-ffi --release --locked
+          cargo run -p core-ffi --features bindgen --bin uniffi-bindgen --locked -- \
             generate --library target/release/libcore_ffi.so \
             --language kotlin --out-dir android/app/src/main/java
 
-      - name: Build APK & run Android JVM tests
+      - name: Build release APK & run Android JVM tests
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug testDebugUnitTest --no-daemon
+          ./gradlew assembleRelease testDebugUnitTest --no-daemon
 
-      - name: Stage APK
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # Job aparte: es el único que ve la firma, y no ejecuta código del proyecto ni de dependencias.
+  sign-android:
+    name: Firmar APK
+    needs: [check-version, build-android]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Download unsigned APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned
+
+      - name: Sign with the permanent key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/TransferenciaLocal-android.apk
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Faltan los secretos ANDROID_KEYSTORE_BASE64 y ANDROID_KEYSTORE_PASSWORD"
+            exit 1
+          fi
+          tools="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/$BUILD_TOOLS_VERSION"
+          if [ ! -x "$tools/apksigner" ]; then
+            echo "::error::No se encontró apksigner $BUILD_TOOLS_VERSION"
+            exit 1
+          fi
+          umask 077
+          keystore="$RUNNER_TEMP/firma.p12"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode --ignore-garbage > "$keystore"
 
-      - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+          mkdir -p dist
+          apk="dist/TransferenciaLocal-android.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-key-alias transferencia-local --ks-pass env:KEYSTORE_PASSWORD \
+            --out "$apk" app-release-unsigned.apk
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt2" dump badging "$apk" | tee badging.txt | head -n 1
+          grep -q "versionName='$VERSION'" badging.txt
+          if grep -q "application-debuggable" badging.txt; then
+            echo "::error::El APK quedó en modo depuración"
+            exit 1
+          fi
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk
           path: dist/TransferenciaLocal-android.apk
+          if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
-    needs: [build-windows, build-android]
+    name: Publicar en GitHub
+    if: github.event_name == 'push'
+    needs: [check-version, build-windows, sign-android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - name: Download Windows zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-assets
-          merge-multiple: true
+          name: windows-x64
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: |
-          sha256sum TransferenciaLocal-windows-x64.zip TransferenciaLocal-android.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Determine tag
-        id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish Release
-        uses: softprops/action-gh-release@v2
+      - name: Download signed APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "Transferencia Local ${{ steps.meta.outputs.tag }}"
-          make_latest: "true"
-          body: |
-            ## Descargas directas
+          name: android-apk
 
-            - **Windows 10/11 (x64):** `TransferenciaLocal-windows-x64.zip` — descomprime y abre `TransferenciaLocal.exe` (no requiere Python, Node, VS Code ni Rust).
-            - **Android 10+ (arm64-v8a y x86_64):** `TransferenciaLocal-android.apk` — descarga e instala directo en tu celular o tablet sin USB.
-            - **Verificación de integridad:** `SHA256SUMS.txt`.
+      - name: Write release notes
+        run: |
+          cat > notas.md <<'NOTAS'
+          ## Descargas directas
 
-            ## Notas de instalación y privacidad
+          - **Windows 10/11 (x64):** `TransferenciaLocal-windows-x64.zip`. Descomprime y abre `TransferenciaLocal.exe`; no necesita instalar nada más.
+          - **Android 10 o superior (64 y 32 bits):** `TransferenciaLocal-android.apk`. Descarga e instala directo en tu celular o tablet, sin USB.
+          - **Verificación de integridad:** `SHA256SUMS.txt`.
 
-            - En Windows, **SmartScreen** puede mostrar un aviso porque el binario no tiene certificado comercial pago (*Más información → Ejecutar de todas formas*). Ambos binarios se compilan abiertamente en GitHub Actions.
-            - Cada instalación genera su propia base `redb` y certificados autofirmados independientes; nadie en el mismo Wi-Fi puede ver tus mensajes ni archivos salvo que actives el emparejamiento (60 s) y confirmes el código de 6 dígitos en ambas pantallas.
-          files: |
-            release-assets/TransferenciaLocal-windows-x64.zip
-            release-assets/TransferenciaLocal-android.apk
-            release-assets/SHA256SUMS.txt
+          ## Antes de instalar
+
+          - Actualiza **todos** tus equipos a la misma versión.
+          - **Si en Android tenías la v0.1.0**, desinstálala antes de instalar esta (solo esta vez, porque la app ahora lleva una firma permanente). El historial de ese equipo vuelve a llegar al emparejarlo otra vez.
+          - En Windows, **SmartScreen** puede mostrar un aviso porque el programa no tiene certificado comercial pagado (*Más información → Ejecutar de todas formas*).
+          - Emparejar dos equipos comparte **todo el historial** entre ellos. Hazlo solo con equipos tuyos o de total confianza.
+
+          La guía completa está en el [README](https://github.com/Ingenico97/transferencia-local#readme).
+          NOTAS
+
+      - name: Publish (never overwrites an existing release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum TransferenciaLocal-windows-x64.zip TransferenciaLocal-android.apk | tee SHA256SUMS.txt
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Transferencia Local $TAG" --notes-file notas.md \
+            TransferenciaLocal-windows-x64.zip TransferenciaLocal-android.apk SHA256SUMS.txt

@@ -10,36 +10,67 @@ Aplicación personal y liviana de mensajería y transferencia de archivos en **r
 
 ## Instalación rápida (sin herramientas de programación)
 
-### 1. Windows 10 / 11
+Instala la **misma versión en todos tus equipos**: los que tengan versiones distintas pueden no emparejarse entre sí.
+
+### 1. Windows 10 / 11 (64 bits)
 1. Descarga **`TransferenciaLocal-windows-x64.zip`** desde la [última versión en Releases](https://github.com/Ingenico97/transferencia-local/releases/latest).
-2. Descomprime el `.zip` en cualquier carpeta y abre **`TransferenciaLocal.exe`** (no requiere Python, Node, VS Code ni Rust).
-3. Si Windows muestra el aviso de **SmartScreen** (*"Windows protegió su PC"*), haz clic en **Más información → Ejecutar de todas formas**. Esto ocurre porque el ejecutable no lleva un certificado comercial pago; se compila abiertamente en GitHub Actions y puedes comprobar su integridad con **`SHA256SUMS.txt`**.
-4. Cuando Windows pregunte por el Firewall en tu red Wi-Fi **privada**, permite el acceso (o añade una regla para el puerto UDP `41720`).
+2. Descomprime el `.zip` en una carpeta fija (por ejemplo `Documentos\Programas`) y abre **`TransferenciaLocal.exe`**. No necesita instalar nada más.
+3. Si Windows muestra el aviso de **SmartScreen** (*"Windows protegió su PC"*), haz clic en **Más información → Ejecutar de todas formas**. Aparece porque el programa no lleva un certificado comercial pagado; se compila abiertamente en GitHub Actions y puedes comprobar su integridad con **`SHA256SUMS.txt`**.
+4. Cuando Windows pregunte por el **Firewall**, deja marcada **Redes privadas** y pulsa **Permitir acceso**. Hay que permitir el *programa completo*: abrir solo un puerto no basta, porque el emparejamiento usa uno distinto cada vez.
+5. Comprueba que tu Wi-Fi esté marcado como red **privada**: *Configuración → Red e Internet → Wi-Fi → Propiedades de tu red → Red privada*.
 
-Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`**.
+Si en el paso 4 pulsaste *Cancelar*, abre *Seguridad de Windows → Firewall y protección de red → Permitir una aplicación a través del firewall*, busca `TransferenciaLocal.exe` y marca **Privada**. Si mueves el programa a otra carpeta, Windows lo preguntará de nuevo.
 
-### 2. Android 10 o superior (celular y tablet)
+Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`**. Las fotos, videos, audios y documentos comunes se abren con un clic; cualquier otro tipo (programas, comprimidos, scripts) se muestra seleccionado en su carpeta para que decidas tú.
+
+### 2. Android 10 o superior (celular y tablet, 64 o 32 bits)
 1. Descarga **`TransferenciaLocal-android.apk`** en tu dispositivo desde la [última versión en Releases](https://github.com/Ingenico97/transferencia-local/releases/latest).
 2. Abre el archivo para instalarlo (si Android lo pide, autoriza *"Instalar aplicaciones desconocidas"* para tu navegador o gestor de archivos). No necesitas cable USB ni Android Studio.
 
-Los archivos recibidos llegan directamente a la carpeta **`Descargas`** mediante `MediaStore.Downloads`.
+Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
+
+> **¿Tenías la v0.1.0 en Android?** Desinstálala antes de instalar la v0.1.1. Es solo esta vez: desde ahora la app lleva una firma permanente y las próximas versiones se instalan encima. Al desinstalar se borran el historial y los emparejamientos de ese dispositivo (los archivos en `Descargas` se quedan). Vuelve a emparejarlo y recibirá el historial que tengan tus otros equipos; en ellos, revoca la entrada antigua de ese dispositivo.
 
 ### 3. Emparejar tus dispositivos (una sola vez)
-1. Conecta ambos equipos al **mismo Wi-Fi** y abre la aplicación.
-2. En un equipo pulsa **Emparejar** (se abre una ventana de 60 s con código QR y código manual de 8 caracteres).
-3. En el otro equipo pulsa **Emparejar → Escanear QR** (o elige el equipo detectado / ingresa `IP:puerto` y el código manual).
-4. Comprueba que el código de **6 dígitos (`XXX-XXX`)** sea idéntico en ambas pantallas y pulsa **Aceptar** en los dos.
 
-Una misma red puede conectar hasta **5 dispositivos** (4 pares remotos por equipo). Para sincronizar 3 equipos en malla aunque uno esté apagado, empareja los 3 pares entre sí (`PC ↔ Celular`, `PC ↔ Tablet`, `Tablet ↔ Celular`).
+> **Emparejar comparte todo el historial.** Los dos equipos se intercambian todos los mensajes y archivos anteriores, incluidos los que vinieron de otros equipos ya emparejados. Hazlo solo con equipos tuyos o de alguien de total confianza.
+
+**PC con celular o tablet (recomendado, con código QR):**
+1. Conecta ambos al **mismo Wi-Fi** y deja la app **abierta en los dos**.
+2. En el PC pulsa **Emparejar** y luego **Iniciar emparejamiento (60 s)**. Aparece un código QR.
+3. En Android toca **Emparejar → Escanear código QR** y apunta al QR del PC. Solo Android puede escanear; un PC no.
+4. Aparece un código de **6 dígitos** en ambas pantallas. Si es idéntico, pulsa **Coincide, emparejar** en los dos antes de 30 segundos.
+
+**Android con Android:** en uno toca **Emparejar → Generar QR y código (60 s)** y escanéalo con el otro.
+
+**PC con PC (código manual):** en uno pulsa **Emparejar → Iniciar emparejamiento (60 s)**. En el otro pulsa **Emparejar** y, en la sección 2, escribe la dirección y el código de 8 caracteres que muestra el primero. Usa este modo solo si no puedes escanear el QR, y compara siempre los 6 dígitos.
+
+Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipos se mantengan al día aunque uno esté apagado, empareja los 3 pares entre sí (`PC ↔ Celular`, `PC ↔ Tablet`, `Tablet ↔ Celular`).
+
+### 4. Lo que conviene saber al usarla
+- **La sincronización ocurre con la app abierta en ambos equipos.** En Android se detiene unos 20 segundos después de salir de la app o apagar la pantalla, y sigue donde quedó al volver a abrirla. Para archivos grandes, déjala en pantalla.
+- **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
+- **Si un archivo falla**, su tarjeta muestra el motivo y un botón **Reintentar**. La app deja siempre un mínimo de 512 MiB libres en el disco.
+- **Si envías un archivo y luego lo modificas** antes de que el otro termine de descargarlo, el otro verá *"El archivo original cambió"*. Envíalo otra vez.
+
+### 5. Si los equipos no se encuentran
+- Revisa que ambos estén en el mismo Wi-Fi. Las redes de **invitados** y algunas de oficinas u hoteles impiden que los equipos se vean entre sí.
+- Desactiva la **VPN** en ambos.
+- En Windows, revisa el firewall y la red privada (pasos 4 y 5 de Windows).
+
+### 6. Desinstalar
+- **Windows:** borra la carpeta del programa. Tu historial, tus claves y tus emparejamientos quedan en `%LOCALAPPDATA%\TransferenciaLocal`; borra también esa carpeta si quieres eliminarlos.
+- **Android:** desinstala la app; se borran su historial y sus claves. Los archivos de `Descargas` se conservan.
 
 ---
 
 ## Privacidad y seguridad
 
 - **100% independiente por instalación:** cada persona que descarga la app genera su propia base de datos vacía (`redb`), identificador único (`DeviceId`) y certificado autofirmado Ed25519/X.509. No existen claves compartidas ni datos del autor dentro del programa.
-- **Aislado incluso en Wi-Fi compartido:** el canal de sincronización (`localchat/1`) usa **mTLS con certificados fijados** sobre QUIC (`quinn` + `rustls`). Cualquier otro equipo en tu misma red (incluso si instala esta misma app) es rechazado en el *handshake* TLS salvo que tú actives el emparejamiento de 60 s y confirmes el código de 6 dígitos en tu pantalla. *(Por mDNS en la LAN solo se anuncia el nombre del equipo y el puerto UDP para descubrirse; nunca mensajes, nombres de archivos ni claves.)*
+- **Aislado incluso en Wi-Fi compartido:** el canal de sincronización usa **mTLS con certificados fijados** sobre QUIC (`quinn` + `rustls`). Cualquier otro equipo en tu misma red (incluso si instala esta misma app) es rechazado en el *handshake* TLS salvo que tú actives el emparejamiento de 60 s y confirmes el código de 6 dígitos en tu pantalla. *(Por mDNS en la LAN solo se anuncia el nombre del equipo y el puerto UDP para descubrirse; nunca mensajes, nombres de archivos ni claves.)*
 - **Cero nube y cero caché duplicado:** los mensajes se guardan solo localmente en `redb`, los archivos se verifican con `BLAKE3` en streaming (`64 KiB` por chunk) con reanudación `.part`, y en Android `allowBackup` está deshabilitado para no subir tu base ni claves a Google Drive.
-- **Controles de seguridad incluidos:** saneamiento estricto de nombres de archivo contra *path traversal*, validación de enlaces (`http`/`https` únicamente), y apertura segura de carpeta contenedora en lugar de ejecución directa para archivos ejecutables en Windows.
+- **Controles de seguridad incluidos:** saneamiento estricto de nombres de archivo contra *path traversal*, validación de enlaces (`http`/`https` únicamente), apertura directa en Windows solo para tipos de archivo seguros y marca de *archivo llegado desde otro equipo* (Mark of the Web) en todo lo recibido.
+- **Código QR recomendado:** el QR lleva una clave aleatoria de 128 bits que autentica a los dos equipos. El código manual es más corto; está reforzado contra intentos de adivinarlo, pero su seguridad depende de que compares los 6 dígitos.
 
 ---
 
@@ -48,7 +79,7 @@ Una misma red puede conectar hasta **5 dispositivos** (4 pares remotos por equip
 - **`crates/core-storage`**: base embebida ACID `redb` (100% Rust, sin C), log *append-only* ordenado por UUIDv7/HLC, vector de versiones contiguo, saneamiento de rutas y streaming `BLAKE3`.
 - **`crates/core-sync`**: transporte QUIC LAN-only (`quinn`), `rustls 0.23` (`ring`), descubrimiento `mdns-sd`, emparejamiento en puerto UDP efímero separado, sincronización delta acotada por bytes y transferencias reanudables con verificación de ventana final de 64 KiB.
 - **`crates/desktop-app`**: interfaz nativa Windows en `egui`/`eframe`.
-- **`crates/core-ffi`**: puente UniFFI `0.28` (`arm64-v8a` y `x86_64` con alineación ELF de 16 KB).
+- **`crates/core-ffi`**: puente UniFFI `0.28` (`arm64-v8a`, `armeabi-v7a` y `x86_64`, con alineación ELF de 16 KB en 64 bits).
 - **`android/`**: aplicación Jetpack Compose con `MediaStore.Downloads`, CameraX/ZXing local, `ProcessLifecycleOwner` y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
 
 La especificación técnica completa está en [docs/designs/local_chat.md](docs/designs/local_chat.md).
@@ -72,11 +103,19 @@ New-NetFirewallRule -DisplayName "Transferencia Local (UDP)" `
 
 ### Android Studio
 1. Instala **Android 16 (API 36)** y **NDK (Side by side)** desde Android Studio SDK Manager (más JDK 17 o 21 para Gradle `8.11.1`).
-2. Compila las librerías Rust (`arm64-v8a` y `x86_64`) y genera los bindings Kotlin:
+2. Compila las librerías Rust (`arm64-v8a`, `armeabi-v7a` y `x86_64`) y genera los bindings Kotlin:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\android\build-rust.ps1
    ```
 3. Abre la carpeta `android/` en Android Studio, selecciona **Gradle JDK 21**, sincroniza Gradle y ejecuta **Run**.
+
+### Publicar una versión
+La versión se define en un solo lugar, `version` en [`Cargo.toml`](Cargo.toml); el `.exe` y el APK la toman de ahí.
+1. Sube el número en `Cargo.toml`, ejecuta `cargo check` para actualizar `Cargo.lock` y sube ambos cambios.
+2. Opcional: en GitHub, *Actions → Release → Run workflow* hace un ensayo completo que compila, prueba y firma **sin publicar**.
+3. Crea y sube el tag `vX.Y.Z` con ese mismo número. Si no coincide con `Cargo.toml`, o si esa versión ya está publicada, el proceso se detiene sin tocar nada.
+
+El APK se firma con los secretos `ANDROID_KEYSTORE_BASE64` y `ANDROID_KEYSTORE_PASSWORD` del repositorio (almacén PKCS12, alias `transferencia-local`). La firma nunca se guarda en el repositorio.
 
 ### Pruebas y auditoría de seguridad
 ```powershell

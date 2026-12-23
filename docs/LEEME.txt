@@ -1,0 +1,24 @@
+﻿Transferencia Local (Windows 10/11, 64 bits)
+============================================
+
+1. Descomprime todo en una carpeta fija y abre TransferenciaLocal.exe.
+   No necesita instalar nada más.
+
+2. Si aparece "Windows protegió su PC": Más información -> Ejecutar de todas formas.
+   El programa no tiene certificado comercial pagado. Se compila abiertamente en GitHub
+   y puedes comprobar la descarga con SHA256SUMS.txt.
+
+3. Cuando Windows pregunte por el Firewall, deja marcada "Redes privadas" y pulsa
+   "Permitir acceso". Tu Wi-Fi debe estar configurado como red privada.
+
+4. Para emparejar con Android: deja la app abierta en ambos, en el mismo Wi-Fi.
+   En el PC pulsa "Emparejar" y luego "Iniciar emparejamiento (60 s)".
+   En Android toca "Emparejar" y "Escanear código QR".
+   Compara los 6 dígitos y acepta en los dos.
+
+   Emparejar comparte TODO el historial del chat entre ambos equipos.
+   Hazlo solo con equipos tuyos o de total confianza.
+
+5. Los archivos recibidos llegan a Documentos\Transferencia local.
+
+Guía completa: https://github.com/Ingenico97/transferencia-local

@@ -17,9 +17,10 @@ use egui::{Color32, Context, Id, Key, Modifiers, RichText, Ui, Vec2};
 use tracing::{info, warn};
 
 use crate::clipboard::{
-    cleanup_clipboard_temp, read_clipboard_content, read_clipboard_image_only, ClipboardContent,
-    PreparedClipboardImage,
+    cleanup_clipboard_temp, is_ctrl_v_held, read_clipboard_content, read_clipboard_image_only,
+    ClipboardContent, PasteShortcut, PreparedClipboardImage,
 };
+use crate::local_time::format_timestamp;
 use crate::links::{extract_segments, open_validated_url, TextSegment};
 use crate::pairing_ui::{
     render_pairing_window, render_sas_modal, PairingUiAction, PairingUiState,
@@ -40,6 +41,8 @@ pub enum StartupErrorKind {
         expected: u32,
         db_path: PathBuf,
     },
+    /// Another instance (for example an older version) is using the database.
+    AlreadyOpen,
     CorruptedDatabase {
         db_path: PathBuf,
         detail: String,
@@ -52,6 +55,7 @@ pub enum StartupErrorKind {
 /// Classify a `SyncError` from `LocalChatEngine::new` into a structured UI recovery state.
 pub fn classify_startup_error(err: &SyncError, db_path: PathBuf) -> StartupErrorKind {
     match err {
+        SyncError::Storage(e) if e.is_database_already_open() => StartupErrorKind::AlreadyOpen,
         SyncError::Storage(StorageError::SchemaMismatch { found, expected }) => {
             StartupErrorKind::SchemaMismatch {
                 found: *found,
@@ -114,6 +118,7 @@ enum BlobUiState {
     },
     Pending,
     UnavailableAtSource,
+    SourceChanged,
     MissingLocally,
 }
 
@@ -129,6 +134,7 @@ impl BlobUiState {
                     total_bytes: e.size_bytes.max(total_bytes),
                 },
                 BlobState::UnavailableAtSource => Self::UnavailableAtSource,
+                BlobState::SourceChanged => Self::SourceChanged,
             },
             None => Self::Pending,
         }
@@ -161,6 +167,7 @@ enum UiNotification {
         messages: Vec<(MessageRecord, Option<LocalBlobEntry>)>,
         has_more_older: bool,
     },
+    OlderLoadFailed(String),
     PeersRefreshed(Vec<PeerInfo>),
     LocalInfoUpdated(LocalInfo),
     PairingStarted(Result<PairingPayload, String>),
@@ -179,6 +186,9 @@ struct RunningApp {
     peers: Vec<PeerInfo>,
     messages: Vec<MessageRecord>,
     blobs: HashMap<[u8; 32], BlobUiState>,
+    /// Why the last download attempt failed, until it moves forward again.
+    blob_errors: HashMap<[u8; 32], String>,
+    paste_shortcut: PasteShortcut,
     has_more_older: bool,
     loading_older: bool,
     active_transfers: u32,
@@ -337,6 +347,8 @@ impl TransferenciaApp {
             peers: Vec::new(),
             messages: Vec::new(),
             blobs: HashMap::new(),
+            blob_errors: HashMap::new(),
+            paste_shortcut: PasteShortcut::default(),
             has_more_older: false,
             loading_older: false,
             active_transfers: 0,
@@ -429,6 +441,21 @@ fn render_startup_error_screen(
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
+                        StartupErrorKind::AlreadyOpen => {
+                            ui.label(
+                                RichText::new("La aplicación ya está abierta")
+                                    .strong()
+                                    .size(16.0),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                "Hay otra ventana de Transferencia Local en uso en este PC. Cierra esta y sigue en la otra. Tus mensajes y equipos emparejados están intactos.",
+                            );
+                            ui.add_space(14.0);
+                            if ui.button("Cerrar").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
                         StartupErrorKind::CorruptedDatabase { db_path, detail } => {
                             ui.colored_label(
                                 Color32::from_rgb(205, 55, 55),
@@ -438,7 +465,7 @@ fn render_startup_error_screen(
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                "El archivo local_chat.redb parece estar dañado o bloqueado por otra instancia.",
+                                "El archivo local_chat.redb parece estar dañado.",
                             );
                             ui.add_space(4.0);
                             ui.small(format!("Detalle: {detail}"));
@@ -592,6 +619,13 @@ impl RunningApp {
                     self.has_more_older = has_more_older;
                     self.loading_older = false;
                 }
+                UiNotification::OlderLoadFailed(text) => {
+                    self.loading_older = false;
+                    self.banner = Some(UiBanner {
+                        kind: BannerKind::Error,
+                        text,
+                    });
+                }
                 UiNotification::PeersRefreshed(peers) => {
                     self.peers = peers;
                 }
@@ -621,7 +655,7 @@ impl RunningApp {
                     Ok(_) => {
                         self.pairing_ui.status_message = Some((
                             false,
-                            "Dispositivo revocado correctamente. Ya no podrá conectarse ni enviar mensajes nuevos.".into(),
+                            "Dispositivo revocado en este equipo. Si lo perdiste, revócalo también en tus otros equipos.".into(),
                         ));
                         need_peer_refresh = true;
                     }
@@ -671,6 +705,7 @@ impl RunningApp {
                     Some(BlobUiState::Available { .. })
                 );
                 if !already_avail {
+                    self.blob_errors.remove(&blake3);
                     self.blobs.insert(
                         blake3,
                         BlobUiState::Partial {
@@ -695,8 +730,13 @@ impl RunningApp {
                         total_bytes,
                     },
                     BlobState::UnavailableAtSource => BlobUiState::UnavailableAtSource,
+                    BlobState::SourceChanged => BlobUiState::SourceChanged,
                 };
+                self.blob_errors.remove(&blake3);
                 self.blobs.insert(blake3, next_state);
+            }
+            EngineEvent::BlobDownloadFailed { blake3, message } => {
+                self.blob_errors.insert(blake3, message);
             }
             EngineEvent::PeerStatusChanged { device_id, online } => {
                 if let Some(peer) = self.peers.iter_mut().find(|p| p.device_id == device_id) {
@@ -709,11 +749,13 @@ impl RunningApp {
                 session_id,
                 peer_name,
                 sas_code,
+                previously_revoked,
             } => {
                 self.pairing_ui.pending_sas = Some(PendingSasConfirmation {
                     session_id,
                     peer_name,
                     sas_code,
+                    previously_revoked,
                     received_at: Instant::now(),
                 });
             }
@@ -721,6 +763,7 @@ impl RunningApp {
                 session_id,
                 success,
                 reason,
+                window_closed,
             } => {
                 let is_active_host_session = self
                     .pairing_ui
@@ -728,16 +771,7 @@ impl RunningApp {
                     .as_ref()
                     .map(|p| p.session_id == session_id)
                     .unwrap_or(false);
-                let host_window_ended = success
-                    || reason
-                        .as_deref()
-                        .map(|r| {
-                            r.contains("expired")
-                                || r.contains("cancelled")
-                                || r.contains("closed")
-                        })
-                        .unwrap_or(true);
-                if is_active_host_session && host_window_ended {
+                if is_active_host_session && window_closed {
                     self.pairing_ui.clear_host_payload();
                 }
                 if self.pairing_ui.connecting_session_id.as_deref() == Some(session_id.as_str()) {
@@ -764,7 +798,6 @@ impl RunningApp {
                     *need_peer_refresh = true;
                 } else {
                     let msg = reason
-                        .map(|r| format!("Emparejamiento finalizado: {r}"))
                         .unwrap_or_else(|| "Emparejamiento cancelado o fallido.".into());
                     self.pairing_ui.status_message = Some((true, msg));
                 }
@@ -1041,6 +1074,8 @@ impl RunningApp {
                     .map(|p| (p.device_id, p.display_name.clone()))
                     .collect();
 
+                let any_peer_online = self.peers.iter().any(|p| p.online);
+
                 for msg in &self.messages {
                     let is_local = msg.origin_device == local_id;
                     let sender_name = if is_local {
@@ -1051,7 +1086,7 @@ impl RunningApp {
                             .cloned()
                             .unwrap_or_else(|| format!("Equipo {}", hex::encode(&msg.origin_device[..4])))
                     };
-                    let time_str = format_timestamp_utc(msg.created_at_ms);
+                    let time_str = format_timestamp(msg.created_at_ms);
 
                     let card_fill = if is_local {
                         if ui.visuals().dark_mode {
@@ -1098,6 +1133,8 @@ impl RunningApp {
                                         ui,
                                         meta,
                                         state,
+                                        self.blob_errors.get(&meta.blake3).map(String::as_str),
+                                        any_peer_online,
                                         &mut open_paths,
                                         &mut retry_hashes,
                                         &mut open_urls,
@@ -1130,10 +1167,9 @@ impl RunningApp {
                             });
                         }
                         Err(e) => {
-                            let _ = tx.send(UiNotification::Banner(
-                                BannerKind::Error,
-                                format!("No se pudieron cargar mensajes anteriores: {e}"),
-                            ));
+                            let _ = tx.send(UiNotification::OlderLoadFailed(format!(
+                                "No se pudieron cargar mensajes anteriores: {e}"
+                            )));
                         }
                     }
                     ctx.request_repaint();
@@ -1153,13 +1189,10 @@ impl RunningApp {
         for (hash, locator) in open_paths {
             match open_received_file(Path::new(&locator)) {
                 Ok(OpenFileOutcome::OpenedFile) => {}
-                Ok(OpenFileOutcome::RevealedContainingFolder { folder }) => {
+                Ok(OpenFileOutcome::RevealedInFolder) => {
                     self.banner = Some(UiBanner {
-                        kind: BannerKind::Warning,
-                        text: format!(
-                            "Por seguridad, los archivos ejecutables no se ejecutan directamente. Se abrió la carpeta contenedora: {}",
-                            folder.display()
-                        ),
+                        kind: BannerKind::Info,
+                        text: "Por seguridad, este tipo de archivo no se abre directamente. Te lo mostramos seleccionado en su carpeta.".into(),
                     });
                 }
                 Err(SinkError::NotFound(_)) => {
@@ -1180,6 +1213,7 @@ impl RunningApp {
 
         for hash in retry_hashes {
             self.blobs.insert(hash, BlobUiState::Pending);
+            self.blob_errors.remove(&hash);
             let engine = self.engine.clone();
             let tx = self.ui_tx.clone();
             let ctx = self.egui_ctx.clone();
@@ -1210,9 +1244,20 @@ impl RunningApp {
 
         // Ctrl+V checks for a clipboard image asynchronously; plain text continues to be
         // handled natively by egui::TextEdit without duplicate pasting.
-        if !self.pairing_ui.open
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V))
-        {
+        let (focused, released) = ctx.input(|i| {
+            let released = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: Key::V, pressed: false, modifiers, .. }
+                        if modifiers.command
+                )
+            });
+            (i.focused, released)
+        });
+        let pasted = self
+            .paste_shortcut
+            .update(focused && is_ctrl_v_held(), focused && released);
+        if pasted && !self.pairing_ui.open {
             self.spawn_paste_image_only(rt);
         }
 
@@ -1534,7 +1579,7 @@ async fn publish_and_send_clipboard_image(
             hash_file(&temp_path).map_err(|e| format!("Error al calcular hash de captura: {e}"))?;
         let safe_name = sanitize_filename(&original_name, &blake3);
         let published = sink_clone
-            .publish_verified_blob(&temp_path, &safe_name, "image/png", &blake3)
+            .publish_own_file(&temp_path, &safe_name, &blake3)
             .map_err(|e| format!("No se pudo guardar la captura en Transferencia local: {e}"))?;
         cleanup_clipboard_temp(&temp_path);
         Ok(published)
@@ -1621,10 +1666,13 @@ fn split_preserving_spaces(text: &str) -> Vec<&str> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_attachment_card(
     ui: &mut Ui,
     meta: &AttachmentMeta,
     state: Option<&BlobUiState>,
+    error: Option<&str>,
+    any_peer_online: bool,
     open_paths: &mut Vec<([u8; 32], String)>,
     retry_hashes: &mut Vec<[u8; 32]>,
     clicked_urls: &mut Vec<String>,
@@ -1650,6 +1698,16 @@ fn render_attachment_card(
 
             ui.add_space(6.0);
 
+            // A failure replaces the progress bar, which would look like it is still advancing.
+            let available = matches!(state, Some(BlobUiState::Available { .. }));
+            if let Some(error) = error.filter(|_| !available) {
+                ui.colored_label(Color32::from_rgb(205, 55, 55), error);
+                if ui.button("Reintentar").clicked() {
+                    retry_hashes.push(meta.blake3);
+                }
+                return;
+            }
+
             match state {
                 Some(BlobUiState::Available { local_locator }) if !local_locator.is_empty() => {
                     ui.horizontal(|ui| {
@@ -1669,7 +1727,12 @@ fn render_attachment_card(
                         egui::ProgressBar::new(fraction)
                             .show_percentage()
                             .text(format!(
-                                "Descargando {} / {}",
+                                "{} {} / {}",
+                                if any_peer_online {
+                                    "Descargando"
+                                } else {
+                                    "En pausa hasta reconectar:"
+                                },
                                 format_bytes(*received_bytes),
                                 format_bytes(*total_bytes)
                             )),
@@ -1685,6 +1748,15 @@ fn render_attachment_card(
                             retry_hashes.push(meta.blake3);
                         }
                     });
+                }
+                Some(BlobUiState::SourceChanged) => {
+                    ui.colored_label(
+                        Color32::from_rgb(205, 130, 30),
+                        "El archivo original cambió después de enviarse. Pide que lo envíen otra vez.",
+                    );
+                    if ui.button("Reintentar descarga").clicked() {
+                        retry_hashes.push(meta.blake3);
+                    }
                 }
                 Some(BlobUiState::MissingLocally) => {
                     ui.horizontal(|ui| {
@@ -1726,26 +1798,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Format a Unix epoch millisecond timestamp as `YYYY-MM-DD HH:MM UTC`.
-fn format_timestamp_utc(unix_ms: u64) -> String {
-    let total_secs = unix_ms / 1_000;
-    let secs_of_day = total_secs % 86_400;
-    let days = (total_secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1773,6 +1825,18 @@ mod tests {
             classify_startup_error(&codec_err, path),
             StartupErrorKind::CorruptedDatabase { .. }
         ));
+    }
+
+    #[test]
+    fn database_in_use_never_offers_to_reset_the_identity() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = dir.path().join("local_chat.redb");
+        let _open = core_storage::Storage::open(&db).expect("first instance");
+        let err = SyncError::from(core_storage::Storage::open(&db).err().expect("in use"));
+        assert_eq!(
+            classify_startup_error(&err, db),
+            StartupErrorKind::AlreadyOpen
+        );
     }
 
     #[test]

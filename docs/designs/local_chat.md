@@ -2,7 +2,7 @@
 
 *   **Author:** Ingenico97
 *   **Status:** Approved
-*   **Date:** 2026-12-22
+*   **Date:** 2026-12-22 (última actualización: 2026-12-23, v0.1.1)
 
 --------------------------------------------------------------------------------
 
@@ -46,8 +46,8 @@ La solución propuesta emplea un log cronológico en `redb` (base embebida ACID 
 ### CUJ 1: Emparejamiento inicial (QR y respaldo manual corto)
 
 *   **Given:** dos dispositivos sin emparejar están en la misma red Wi-Fi local y cada uno generó su par Ed25519 y certificado X.509 autofirmado en el primer arranque.
-*   **When:** en el anfitrión (A) el usuario abre la ventana de emparejamiento (60 s), que levanta un puerto UDP efímero separado y muestra un QR, su dirección `IP:puerto` y un código manual corto de 8 caracteres. En el equipo B el usuario escanea el QR (o selecciona A por mDNS / ingresa `IP:puerto` y el código manual). Ambos muestran el mismo código numérico de verificación de 6 dígitos vinculado a la sesión TLS y el usuario confirma en ambos.
-*   **Then:** ambos equipos guardan el certificado y huella SHA-256 en `trusted_peers`, el puerto efímero de emparejamiento se cierra, y se establece la sesión mTLS normal en el canal principal.
+*   **When:** en el anfitrión (A) el usuario abre la ventana de emparejamiento (60 s), que levanta un puerto UDP efímero separado y muestra un QR, su dirección `IP:puerto` y un código manual corto de 8 caracteres. En el equipo B el usuario escanea el QR (o selecciona A por mDNS / ingresa `IP:puerto` y el código manual). Ambos muestran el mismo código numérico de verificación de 6 dígitos vinculado a la sesión TLS, junto con el aviso de que compartirán el historial completo, y el usuario confirma en ambos.
+*   **Then:** ambos equipos guardan el certificado, la huella SHA-256 y la dirección usada en `trusted_peers` (de modo que se conectan aunque el router filtre mDNS), el puerto efímero de emparejamiento se cierra, y se establece la sesión mTLS normal en el canal principal.
 
 ### CUJ 2: Envío y recepción de texto entre equipos conectados
 
@@ -146,34 +146,36 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 ### Modelo de Datos y Almacenamiento
 
 *   **Base embebida (`redb`):** almacena configuración local, identidad del dispositivo, pares confiables (`trusted_peers`), pares revocados (`revoked_peers`), log *append-only* de mensajes, índice delta `(origin_device, origin_seq)`, vector de versiones dinámico e índice local de archivos (`blake3` hacia localizador).
-*   **Orden visual vs. consistencia delta:** cada mensaje tiene clave primaria UUIDv7 para el orden cronológico visual (opcionalmente sembrada con reloj lógico híbrido `max(wall_ms, max_seen_peer_ms)` para mantener orden causal ante desfases). La sincronización delta depende exclusivamente de secuencias monótonas `(origin_device, origin_seq)` mediante un vector de versiones dinámico (`BTreeMap<DeviceId, u64>`), que conserva orígenes históricos incluso si un equipo fue reemplazado.
+*   **Orden visual vs. consistencia delta:** cada mensaje tiene clave primaria UUIDv7 para el orden cronológico visual (sembrada con reloj lógico híbrido `max(wall_ms, max_seen_peer_ms)` para mantener orden causal ante desfases). `created_at_ms`, la fecha que se muestra, es siempre el reloj real del equipo que escribe: un par con el reloj adelantado no altera la fecha de los mensajes locales. Las marcas remotas más de `MAX_HLC_AHEAD_MS` en el futuro no mueven el reloj lógico. La sincronización delta depende exclusivamente de secuencias monótonas `(origin_device, origin_seq)` mediante un vector de versiones dinámico (`BTreeMap<DeviceId, u64>`), que conserva orígenes históricos incluso si un equipo fue reemplazado.
 *   **Serialización binaria versionada:** los registros usan `postcard` con verificación de ausencia de bytes sobrantes; el esquema completo de base de datos se versiona una sola vez en `meta["db_schema_version"]`.
 *   **Sin binarios en `redb`:** los adjuntos guardan únicamente metadatos (`original_name`, `sanitized_name`, `size_bytes`, `mime_type`, `blake3`, `caption`).
 
 ### Ciclo de Vida de Archivos, Reanudación y Deduplicación
 
 *   **Sin caché persistente tras la entrega:** una vez validado y publicado, cada archivo recibido existe solo en el buzón del usuario (`Transferencia local` en Windows o `Descargas` en Android). Los archivos enviados desde Windows referencian su ruta original sin duplicarse; los enviados desde Android referencian su `content://` URI persistida mediante `takePersistableUriPermission` (si el proveedor no soporta permiso persistente, la app advierte que el archivo dejará de estar servible tras reiniciar).
-*   **Zona temporal `.part` gestionada por Rust:** los archivos en descarga se escriben en fragmentos de 64 KiB dentro de un directorio privado no sujeto a limpieza automática del sistema operativo (`%LOCALAPPDATA%\TransferenciaLocal\staging` en Windows; `filesDir/staging` en Android, evitando `cacheDir`). Se ejecuta una verificación previa de espacio libre y un bloqueo por `blake3` para evitar escrituras simultáneas desde dos pares sobre el mismo `.part`. Los archivos `.part` huérfanos mayores a 7 días se eliminan al arrancar.
+*   **Zona temporal `.part` gestionada por Rust:** los archivos en descarga se escriben en fragmentos de 64 KiB dentro de un directorio privado no sujeto a limpieza automática del sistema operativo (`%LOCALAPPDATA%\TransferenciaLocal\staging` en Windows; `filesDir/staging` en Android, evitando `cacheDir`). Se verifica antes de descargar, y otra vez cada 16 MiB, que tras guardar el archivo queden al menos `DISK_RESERVE_BYTES` (512 MiB) libres en el staging y en el buzón, para que un par no pueda llenar el disco, y se mantiene un bloqueo por `blake3` para evitar escrituras simultáneas desde dos pares sobre el mismo `.part`. Los archivos `.part` huérfanos mayores a 7 días se eliminan al arrancar.
 *   **Reanudación con validación en O(1):** al reanudar desde `offset > 0`, el receptor envía el hash `BLAKE3` de la **ventana final de 64 KiB** (`[offset - 64 KiB .. offset]`). El emisor valida `total_size` y ese bloque final en tiempo constante sin releer gigabytes en cada reconexión. Ante desajuste de ventana o tamaño, el receptor reinicia el `.part` (máximo 2 reinicios automáticos). Antes de publicar el archivo final sigue siendo obligatorio validar el hash `BLAKE3` **completo**.
+*   **Archivo original modificado:** si el emisor detecta que el archivo ya no coincide con lo anunciado, o el `BLAKE3` final no coincide aun descargando desde cero, el estado pasa a `SourceChanged` ("El archivo original cambió"), sin reintentos automáticos.
+*   **Errores y reintentos:** un fallo local (disco lleno, permisos, publicación) se muestra en la tarjeta del archivo con botón "Reintentar" y se reintenta solo a los 15 s, 60 s y luego cada 300 s; un fallo de red, con espera creciente hasta 60 s. Hay una sola tarea de descarga por `blake3`, que continúa de inmediato al reconectar.
 *   **Publicación por plataforma (adaptadores):**
     *   *Windows (`DesktopBlobSink`):* usa creación sin sobrescritura y verificación de ruta canónica padre del buzón resuelto vía `dirs::document_dir()`. Si el staging y `Transferencia local` están en volúmenes distintos (o bajo redirección de OneDrive), copia hacia un archivo temporal dentro de la carpeta destino, verifica `BLAKE3`, hace `fsync` y renombra de forma atómica con reintento ante bloqueos transitorios de sincronización.
     *   *Android (`MediaStoreBlobSink`):* crea una fila en `MediaStore.Downloads` con `RELATIVE_PATH = Environment.DIRECTORY_DOWNLOADS` e `IS_PENDING = 1`, copia el archivo validado desde el staging, cierra el stream y cambia `IS_PENDING = 0` para que el archivo no sea visible en `Descargas` hasta completar la copia. Si falla la copia, elimina la fila pendiente. Durante esa publicación coexisten temporalmente el `.part` y la copia final (pico `2×` que se libera al borrar el `.part`).
     *   *Lectura saliente en Android sin copia completa:* Kotlin entrega un descriptor de archivo de solo lectura (`OwnedFd`) para streaming directo desde Rust; solo si el proveedor no es *seekable* se usa un callback de lectura por fragmentos de 64 KiB.
-*   **Deduplicación y disponibilidad por par:** antes de pedir bytes por red, el receptor comprueba si el `blake3` ya existe localmente con igual tamaño. Si un par responde `Unavailable`, el motor registra el fallo por `(blake3, device_id)` en memoria para la sesión actual sin bloquear descargas desde otros pares; solo marca `UnavailableAtSource` cuando todos los pares conocidos reportan ausencia.
+*   **Deduplicación y disponibilidad por par:** antes de pedir bytes por red, el receptor comprueba si el `blake3` ya existe localmente con igual tamaño. Si un par responde `Unavailable`, el motor registra el fallo por `(blake3, device_id)` en memoria para la sesión actual sin bloquear descargas desde otros pares; solo marca `UnavailableAtSource` cuando todos los pares conocidos reportan ausencia. Un par que todavía está descargando el archivo responde `NotYet` y, al completarlo, avisa con `BlobAvailable`, de modo que el tercer equipo lo descarga en ese momento.
 
 ### Red, Descubrimiento y Seguridad
 
-*   **Transporte LAN-only (`quinn`):** el endpoint principal (`localchat/1`) escucha en el puerto UDP `41720` (con respaldo a puerto efímero si está ocupado), filtrando interfaces LAN privadas al anunciar su dirección. El flujo QUIC acota ventanas de recepción y envío para respetar el límite de memoria activa (`<= 2 MiB` por transferencia) con un máximo global de 2 transferencias de archivo concurrentes.
-*   **Descubrimiento (`mdns-sd`):** anuncia `_localchat._udp.local.` con el identificador del dispositivo, versión de protocolo, puerto principal y, solo mientras el emparejamiento está activo, el puerto efímero de emparejamiento. Además se guarda la última dirección conocida de cada par en `trusted_peers` como respaldo si el router filtra multicast.
-*   **Aislamiento total del emparejamiento:** `localchat/1` mantiene siempre un verificador TLS fijado exclusivamente a `trusted_peers` (sin aceptar certificados desconocidos bajo ninguna condición). Al activar el emparejamiento por 60 segundos se abre un **puerto UDP efímero separado** dedicado exclusivamente a `localchat-pair/1`, que se cierra al terminar, cancelar, expirar o alcanzar el límite de fallos.
-*   **Emparejamiento simplificado (QR y manual):** en modo QR el anfitrión codifica su huella, token de un solo uso y dirección del puerto efímero, permitiendo *pinning* TLS inmediato. En modo manual el usuario solo ingresa dirección (o elige el anfitrión descubierto por mDNS) y un código corto de 8 caracteres anti-spam; la defensa contra intermediarios activos recae en la confirmación visual mutua de un código numérico de 6 dígitos derivado del exporter TLS de la sesión. Ninguno de los dos modos exige escribir huellas de 64 caracteres ni dependencias adicionales de PAKE.
+*   **Transporte LAN-only (`quinn`):** el endpoint principal (`localchat/2`, compatible con `localchat/1` de la v0.1.0) escucha en el puerto UDP `41720` (con respaldo a puerto efímero si está ocupado), filtrando interfaces LAN privadas al anunciar su dirección. El flujo QUIC acota ventanas de recepción y envío para respetar el límite de memoria activa (`<= 2 MiB` por transferencia) con un máximo de 2 subidas y 2 descargas concurrentes en cupos separados, para que dos equipos que se envían archivos a la vez no se bloqueen. Toda espera tiene límite: 10 s por un cupo de subida (`Busy`), 30 s por la respuesta y 45 s sin recibir datos.
+*   **Descubrimiento (`mdns-sd`):** anuncia `_localchat._udp.local.` con el identificador del dispositivo, versión de protocolo, puerto principal y, solo mientras el emparejamiento está activo, el puerto efímero de emparejamiento. Además se guarda la última dirección conocida de cada par en `trusted_peers`, desde el propio emparejamiento, como respaldo si el router filtra multicast; se alterna con la descubierta. Cada 5 s se comprueba la IP local: si cambia, se reinicia mDNS, se cierra la ventana de emparejamiento abierta (su dirección ya no sirve) y se vuelve a conectar sin reiniciar la app.
+*   **Aislamiento total del emparejamiento:** el canal principal mantiene siempre un verificador TLS fijado exclusivamente a `trusted_peers` (sin aceptar certificados desconocidos bajo ninguna condición). Al activar el emparejamiento por 60 segundos se abre un **puerto UDP efímero separado** dedicado exclusivamente a `localchat-pair/2`, que se cierra al terminar, cancelar, expirar o alcanzar el límite de fallos.
+*   **Emparejamiento simplificado (QR y manual):** en modo QR el anfitrión codifica su huella, token de un solo uso y dirección del puerto efímero, permitiendo *pinning* TLS inmediato. En modo manual el usuario solo ingresa dirección (o elige el anfitrión descubierto por mDNS) y un código corto de 8 caracteres. Ambos lados demuestran conocer el secreto (QR o código) con pruebas ligadas a la sesión TLS; el código manual se estira con 60 000 rondas de HMAC, y un compromiso previo del *nonce* impide que un intermediario busque una sesión con los mismos 6 dígitos. La defensa final contra intermediarios activos es la confirmación visual mutua de esos 6 dígitos. La interfaz recomienda el QR, cuyo token tiene 128 bits. `localchat-pair/2` no acepta la versión 1, para que nadie pueda forzar el modo antiguo: **la v0.1.0 no puede emparejarse con la v0.1.1**. Ninguno de los dos modos exige escribir huellas de 64 caracteres ni dependencias adicionales de PAKE.
 *   **Verificación independiente del reloj:** dado que se toleran relojes desfasados, los verificadores TLS personalizados comprueban la huella SHA-256 exacta y la firma criptográfica del *handshake* TLS 1.3 sin rechazar certificados por caducidad de calendario (`notBefore`/`notAfter`).
-*   **Revocación de dispositivos:** la acción "Revocar dispositivo" en la interfaz mueve el `device_id` a `revoked_peers`, cierra su sesión activa y bloquea tanto nuevas conexiones como el reenvío de mensajes *nuevos* originados por ese equipo (conservando su historial previo). Cuando un equipo se pierde o reemplaza, la revocación debe ejecutarse manualmente en ambos dispositivos restantes; si un usuario reinstala la app desde cero se genera una nueva identidad y debe volver a emparejarse (restaurar una base antigua podría reutilizar secuencias).
+*   **Revocación de dispositivos:** la acción "Revocar dispositivo" en la interfaz mueve el `device_id` a `revoked_peers`, cierra su sesión activa y bloquea tanto nuevas conexiones como el reenvío de mensajes *nuevos* originados por ese equipo (conservando su historial previo). Cuando un equipo se pierde o reemplaza, la revocación debe ejecutarse manualmente en ambos dispositivos restantes, y la interfaz lo explica. Revocar es reversible solo a propósito: un nuevo emparejamiento confirmado en ambas pantallas, con aviso de que el equipo estaba revocado, le devuelve la confianza; si un usuario reinstala la app desde cero se genera una nueva identidad y debe volver a emparejarse (restaurar una base antigua podría reutilizar secuencias).
 *   **Almacenamiento de claves en reposo:** la clave privada Ed25519 se almacena en `redb` dentro del directorio privado de la aplicación, protegida por permisos del perfil de usuario (Windows) o sandbox de la app (Android). En Android se deshabilita `allowBackup` y se excluye la base en las reglas de extracción para evitar copias automáticas hacia la nube.
 
 ### Interfaces de Plataforma
 
-*   **Cliente de escritorio (`desktop-app`, `egui`/`eframe`):** hilo cronológico con enlaces clicables validados (`http`/`https`), envío de texto, arrastrar y soltar archivos (uno o varios; directorios rechazados con aviso), pegado de texto e imágenes del portapapeles (con límite de tamaño antes de codificar a PNG temporal), botón para abrir cada archivo recibido, botón para abrir `Transferencia local`, botón "Reintentar descarga" para adjuntos no disponibles, panel de emparejamiento (QR + dirección/código manual + confirmación visual de 6 dígitos) y lista de pares con acción "Revocar dispositivo".
+*   **Cliente de escritorio (`desktop-app`, `egui`/`eframe`):** hilo cronológico con enlaces clicables validados (`http`/`https`), envío de texto, arrastrar y soltar archivos (uno o varios; directorios rechazados con aviso), pegado de texto e imágenes del portapapeles (con límite de tamaño antes de codificar a PNG temporal), botón para abrir cada archivo recibido (directo solo para una lista de tipos seguros; el resto se muestra seleccionado en su carpeta), marca `Zone.Identifier` en lo recibido, una sola ventana por sesión de Windows, hora local, botón para abrir `Transferencia local`, botón "Reintentar descarga" para adjuntos no disponibles, panel de emparejamiento (QR + dirección/código manual + confirmación visual de 6 dígitos) y lista de pares con acción "Revocar dispositivo".
 *   **Cliente Android (Jetpack Compose + UniFFI):** hilo cronológico con enlaces validados, envío de texto, selector `OpenDocument`, botón "Reintentar descarga", pantalla de emparejamiento (escáner QR CameraX + ZXing local con permiso `CAMERA` solicitado en tiempo de ejecución, vista QR propio, ingreso manual corto y confirmación de 6 dígitos), lista de pares con "Revocar dispositivo", ciclo de vida en primer plano atado a `ProcessLifecycleOwner` (con gracia de 20 s en `ON_STOP`), `WifiManager.MulticastLock` adquirido en primer plano y `FLAG_KEEP_SCREEN_ON` activo únicamente cuando hay transferencias en curso.
 
 ## Risks & Mitigations
@@ -181,10 +183,10 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 | Riesgo | Impacto | Mitigación |
 | :--- | :--- | :--- |
 | **Path traversal, nombres reservados Windows o symlinks** | Escritura fuera de `Transferencia local` o `Descargas` | Re-saneamiento determinista local de `original_name`, creación no destructiva (`create_new`), verificación de padre canónico en Windows (compatible con OneDrive) y aislamiento vía `MediaStore.Downloads` en Android. |
-| **Acceso no autorizado o DoS en Wi-Fi compartido** | Exposición de mensajes, bloqueo de emparejamiento o agotamiento de recursos | `localchat/1` fijado a `trusted_peers` en un puerto separado; emparejamiento en puerto efímero con TTL 60 s, 1 sesión concurrente, límite por IP y tope de 5 fallos post-handshake; límites `quinn` de handshakes y tramas. |
-| **Consumo excesivo de RAM en archivos grandes** | Cierre forzado en celular/tablet | Buffers de 64 KiB, hash `BLAKE3` incremental, semáforo global de 2 transferencias y ventanas `quinn::TransportConfig` acotadas. |
+| **Acceso no autorizado o DoS en Wi-Fi compartido** | Exposición de mensajes, bloqueo de emparejamiento o agotamiento de recursos | Canal principal fijado a `trusted_peers` en un puerto separado; emparejamiento en puerto efímero con TTL 60 s, 1 sesión concurrente, límite por IP y tope de 5 fallos post-handshake; límites `quinn` de handshakes y tramas. |
+| **Consumo excesivo de RAM en archivos grandes** | Cierre forzado en celular/tablet | Buffers de 64 KiB, hash `BLAKE3` incremental, 2 subidas y 2 descargas como máximo y ventanas `quinn::TransportConfig` acotadas. |
 | **Desfase de relojes entre equipos** | Saltos en sincronización delta o fallos TLS | Secuencias monótonas por origen para delta; verificador TLS que ignora `notBefore`/`notAfter` y valida huella + firma; reloj lógico híbrido opcional para orden visual UUIDv7. |
-| **Aislamiento Wi-Fi (*AP Isolation*) o firewall Windows** | Los equipos no se descubren o no logran conectar | Caché de última dirección conocida por par como respaldo a mDNS; regla de entrada UDP en Windows Defender Firewall documentada; estado claro de par inalcanzable sin recurrir a *relays*. |
+| **Aislamiento Wi-Fi (*AP Isolation*) o firewall Windows** | Los equipos no se descubren o no logran conectar | Dirección del emparejamiento y última conocida por par como respaldo a mDNS, con intento desde ambos lados; permiso del programa completo en el firewall documentado; estado claro de par inalcanzable sin recurrir a *relays*. |
 | **Incompatibilidad de página de 16 KB en Android 15+** | Fallo al cargar librerías nativas `.so` en equipos nuevos | JNA `>= 5.18.1`, flags de enlazador `-Wl,-z,max-page-size=16384` y `useLegacyPackaging = false`. |
 | **Expiración de permisos URI o copia en nube Android** | Fallo al servir archivos tras reinicio o fuga de clave privada | `takePersistableUriPermission` en `OpenDocument`, `android:allowBackup="false"` y exclusión explícita de `local_chat.redb` en `dataExtractionRules`. |
 | **Corrupción de base `redb` o cambio de versión de protocolo** | Imposibilidad de abrir historial o sincronizar | Verificación explícita de `db_schema_version` y `PROTOCOL_VERSION`; ante corrupción se respalda el archivo dañado y se ofrece reiniciar identidad y re-emparejar; ante versión incompatible se muestra aviso legible. |
@@ -253,8 +255,10 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 *   `MAX_FILE_SIZE_BYTES: u64 = 4_294_967_296` (4 GiB)
 *   `CHUNK_SIZE_BYTES: usize = 65_536` (64 KiB)
 *   `STAGING_DISK_MARGIN_BYTES: u64 = 16_777_216` (16 MiB)
+*   `DISK_RESERVE_BYTES: u64 = 536_870_912` (512 MiB libres garantizados al recibir archivos)
+*   `MAX_HLC_AHEAD_MS: u64` (10 años)
 *   `STAGING_PART_TTL_SECS: u64 = 604_800` (7 días)
-*   `MAX_CONCURRENT_BLOB_STREAMS: usize = 2` (global en todo el nodo)
+*   `MAX_CONCURRENT_BLOB_STREAMS: usize = 2` (por sentido: 2 subidas y 2 descargas)
 *   `MAX_TRUSTED_PEERS: usize = 4` (aviso en UI al superar 2 pares remotos para facilitar reemplazo lado a lado antes de revocar el antiguo)
 *   `MAX_RESUME_RESETS: u32 = 2`
 *   `MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 67_108_864` (64 MP)
@@ -265,8 +269,8 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 *   **Requisito de red en tiempo de ejecución:** el binario no debe incluir clientes HTTP, endpoints de telemetría ni resolución DNS unicast/STUN/TURN externa. El tráfico de red se restringe a UDP LAN (`quinn`) y multicast LAN (`mdns-sd`).
 *   **Material en memoria:** el token efímero de emparejamiento se almacena en `Zeroizing<[u8; 16]>`. (En Kotlin/Java, las cadenas `String` son inmutables y no pueden limpiarse de forma garantizada en memoria; la protección en reposo de `identity_key_pkcs8` depende de los permisos privados del perfil/sandbox del SO).
 *   **Criterio de severidad para revisión de seguridad:**
-    *   *Crítico:* ejecución remota, escape de ruta fuera de `Transferencia local` / `Descargas`, aceptación de tráfico no autenticado en `localchat/1` o fuga de clave privada hacia servicios externos.
-    *   *Alto:* omisión de autenticación/confirmación en `localchat-pair/1`, agotamiento de memoria/disco sin límite desde la LAN, falsificación o inyección de esquema al abrir enlaces, o vulnerabilidad CVSS `>= 7.0` aplicable en dependencias.
+    *   *Crítico:* ejecución remota, escape de ruta fuera de `Transferencia local` / `Descargas`, aceptación de tráfico no autenticado en el canal principal o fuga de clave privada hacia servicios externos.
+    *   *Alto:* omisión de autenticación/confirmación en `localchat-pair/2`, agotamiento de memoria/disco sin límite desde la LAN, falsificación o inyección de esquema al abrir enlaces, o vulnerabilidad CVSS `>= 7.0` aplicable en dependencias.
 
 ### Rendimiento, Diagnóstico y Compatibilidad
 
@@ -274,7 +278,7 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 *   **Hilos:** todo I/O de archivos y hashing `BLAKE3` corre fuera de los hilos de UI y fuera del bucle async (`tokio::task::spawn_blocking`).
 *   **Diagnóstico local:** logs rotativos locales acotados a `5 MiB` (1 archivo anterior) redactando cuerpo de mensajes, tokens de emparejamiento y claves privadas.
 *   **Objetivos de aceptación:** convergencia de texto en LAN `< 500 ms` (p95); uso de buffers de aplicación por transferencia `<= 2 MiB`; reconexión y arranque de reanudación `.part` `< 1 s` sin releer el prefijo completo.
-*   **Plataformas soportadas:** Windows 10/11 (`x86_64`) y Android 10+ (`minSdk = 29`, `compileSdk = 36`, `targetSdk = 36`; ABIs `arm64-v8a` y `x86_64`).
+*   **Plataformas soportadas:** Windows 10/11 (`x86_64`) y Android 10+ (`minSdk = 29`, `compileSdk = 36`, `targetSdk = 36`; ABIs `arm64-v8a`, `armeabi-v7a` y `x86_64`).
 
 --------------------------------------------------------------------------------
 
@@ -368,7 +372,7 @@ MessageRecord {
   msg_id: [u8; 16],           // UUIDv7 (HLC: max(wall_ms, last_hlc_ms))
   origin_device: DeviceId,
   origin_seq: u64,            // >= 1, monótona contigua por origin_device
-  created_at_ms: u64,
+  created_at_ms: u64,         // reloj real del emisor
   body: MessageBody,
 }
 
@@ -397,6 +401,7 @@ BlobState =
   | Available
   | Partial { staging_file: String, received_bytes: u64 } // nombre relativo "<blake3>.part"
   | UnavailableAtSource
+  | SourceChanged             // el archivo original cambió después de enviarse
 ```
 
 ### API Pública de `core-storage`
@@ -411,7 +416,7 @@ BlobState =
     *   `delta_after(&self, remote_vv: &BTreeMap<DeviceId, u64>, max_bytes: usize, max_count: usize) -> Result<(Vec<MessageRecord>, bool), StorageError>` (usa `checked_add(1)` ante `u64::MAX`, orden ascendente por `origin_seq`)
     *   `version_vector(&self) -> Result<BTreeMap<DeviceId, u64>, StorageError>`
     *   `trusted_peers(&self) -> Result<Vec<TrustedPeer>, StorageError>` / `upsert_trusted_peer(&self, peer: &TrustedPeer) -> Result<(), StorageError>` (permite actualizar un `device_id` existente cuando `len == MAX_TRUSTED_PEERS`, error `TrustedPeersFull` para un nuevo par sobre el límite) / `update_peer_last_addr(&self, id: DeviceId, addr: &str) -> Result<(), StorageError>`
-    *   `revoke_peer(&self, id: DeviceId) -> Result<(), StorageError>` (mueve de `trusted_peers` a `revoked_peers` conservando `messages` y `version_vector`) / `is_revoked(&self, id: DeviceId) -> Result<bool, StorageError>`
+    *   `trust_paired_peer(&self, peer: &TrustedPeer) -> Result<bool, StorageError>` (alta tras un emparejamiento confirmado; levanta una revocación previa en la misma transacción) / `revoke_peer(&self, id: DeviceId) -> Result<(), StorageError>` (mueve de `trusted_peers` a `revoked_peers` conservando `messages` y `version_vector`) / `is_revoked(&self, id: DeviceId) -> Result<bool, StorageError>`
     *   `get_blob(&self, blake3: &[u8; 32]) -> Result<Option<LocalBlobEntry>, StorageError>` / `upsert_blob(&self, entry: &LocalBlobEntry) -> Result<(), StorageError>` / `list_partial_blobs(&self) -> Result<Vec<LocalBlobEntry>, StorageError>`
 
 ### Reglas Deterministas de Saneamiento (`sanitizer.rs`)
@@ -442,24 +447,25 @@ BlobState =
     *   Usar `ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))` y `QuicServerConfig::try_from` / `QuicClientConfig::try_from`.
     *   SNI fijo `"localchat.internal"` en `Endpoint::connect`.
     *   Certificados autofirmados creados con `rcgen` (`PKCS_ED25519`). Todos los verificadores personalizados validan firma TLS 1.3 y comparan huellas SHA-256 con `subtle::ConstantTimeEq`, **omitiendo** validación de `notBefore`/`notAfter` para tolerar relojes desfasados.
-    *   **Endpoint principal (`localchat/1`, puerto UDP `41720` o `0`):** `alpn_protocols = [b"localchat/1"]`, `with_client_auth_cert` obligatorio en cliente. Ambos verificadores aceptan exclusivamente huellas presentes en `trusted_peers` y ausentes de `revoked_peers`. Desempate de conexión simultánea: solo el equipo con `device_id` lexicográficamente menor inicia conexión saliente; si ocurren colisiones, se conserva la sesión abierta por el `device_id` menor.
-    *   **Endpoint de emparejamiento (`localchat-pair/1`, puerto UDP efímero `0`):** se instancia solo al activar el modo de emparejamiento (60 s) y se cierra al finalizar. `alpn_protocols = [b"localchat-pair/1"]`, `with_client_auth_cert` obligatorio en cliente. El servidor acepta cualquier certificado Ed25519 válido durante el *handshake* para obtener `peer_fp` de `connection.peer_identity()`.
+    *   **Endpoint principal (puerto UDP `41720` o `0`):** `alpn_protocols = [b"localchat/2", b"localchat/1"]` (los mensajes nuevos solo se envían si se negoció `localchat/2`), `with_client_auth_cert` obligatorio en cliente. Ambos verificadores aceptan exclusivamente huellas presentes en `trusted_peers` y ausentes de `revoked_peers`. Desempate de conexión simultánea: el equipo con `device_id` lexicográficamente menor inicia la conexión saliente, y el mayor lo intenta también si tras 2 ciclos sigue sin conexión; si ocurren colisiones, se conserva la sesión abierta por el `device_id` menor.
+    *   **Endpoint de emparejamiento (`localchat-pair/2`, puerto UDP efímero `0`):** se instancia solo al activar el modo de emparejamiento (60 s) y se cierra al finalizar. `alpn_protocols = [b"localchat-pair/2"]`, `with_client_auth_cert` obligatorio en cliente. El servidor acepta cualquier certificado Ed25519 válido durante el *handshake* para obtener `peer_fp` de `connection.peer_identity()`.
 *   **Descubrimiento `mdns-sd`:** servicio `_localchat._udp.local.`, instancia `lc-<primeros_12_hex_device_id>`, TXT: `id=<device_id_hex>`, `v=1`, `port=<sync_port>`, y opcional `pair_port=<ephemeral_port>` mientras emparejamiento está abierto. Filtrar self-discovery por `device_id`. Al crear QR, seleccionar IP IPv4 privada RFC1918 (priorizando interfaz Wi-Fi/Ethernet sobre adaptadores virtuales WSL/Hyper-V/VPN; UI permite elegir si hay varias).
 *   **Enums de red (`postcard`, orden fijo de variantes):**
 
 ```text
-// Stream bidireccional de control en localchat/1 (abierto por el cliente)
+// Stream bidireccional de control en localchat/2 (abierto por el cliente)
 enum ControlMessage {
   Hello { device_id: DeviceId, display_name: String, version_vector: Vec<(DeviceId, u64)> }, // máx 32 entradas
   DeltaBatch { messages: Vec<MessageRecord>, has_more: bool }, // <= 64 msgs Y <= MAX_CONTROL_FRAME_BYTES - 1_024
   DeltaRequest { from_vector: Vec<(DeviceId, u64)> },          // disparado si NewMessage detecta gap
   NewMessage(MessageRecord),
+  BlobAvailable { blake3: [u8; 32] },                          // v2: terminé de recibir este archivo
 }
 // Al conectar, ambos lados intercambian Hello y envían lotes DeltaBatch de forma bidireccional
 // en orden ascendente de origin_seq. Mientras el delta inicial está en curso, los NewMessage con
 // origin_seq > current + 1 se responden con DeltaRequest en lugar de avanzar version_vector.
 
-// Stream bidireccional de blob en localchat/1 (semáforo global MAX_CONCURRENT_BLOB_STREAMS = 2)
+// Stream bidireccional de blob en localchat/2 (MAX_CONCURRENT_BLOB_STREAMS = 2 por sentido)
 struct BlobRequest {
   blake3: [u8; 32],
   offset: u64,
@@ -467,17 +473,22 @@ struct BlobRequest {
 }
 enum BlobResponse { // enviado con framing estándar; si es Ok, siguen raw bytes contiguos (total_size - start_offset)
   Ok { total_size: u64, start_offset: u64 },
-  Unavailable,      // también se devuelve si el blob local está en Partial o UnavailableAtSource
+  Unavailable,      // no lo tengo (a un par v1 también se le responde esto en los casos nuevos)
   InvalidOffset,    // offset > total_size
   PrefixMismatch,   // tail_blake3 o total_size no coinciden -> receptor resetea .part a 0 (máx 2 resets)
   SizeExceeded,     // > MAX_FILE_SIZE_BYTES
+  NotYet,           // v2: lo estoy descargando; avisaré con BlobAvailable
+  Busy,             // v2: sin cupo de subida ahora
+  Changed,          // v2: el archivo original cambió
 }
 
-// Stream bidireccional en localchat-pair/1 (máx 1 sesión activa concurrente)
+// Stream bidireccional en localchat-pair/2 (máx 1 sesión activa concurrente)
 enum PairingMode { Qr = 0, Manual = 1 }
 enum PairingMessage {
-  PairInit { mode: PairingMode, peer_device_id: DeviceId, display_name: String, hmac_proof: [u8; 32] },
-  PairChallenge { host_device_id: DeviceId, host_display_name: String },
+  PairInit { mode: PairingMode, peer_device_id: DeviceId, display_name: String, sync_port: u16, nonce_commitment: [u8; 32] },
+  PairChallenge { host_device_id: DeviceId, host_display_name: String, host_sync_port: u16, host_nonce: [u8; 32] },
+  PairReveal { peer_nonce: [u8; 32], proof: [u8; 32] },  // abre el compromiso y prueba el secreto
+  PairAccept { proof: [u8; 32] },                        // el anfitrión prueba el mismo secreto
   PairCommit { accepted: bool },
 }
 ```
@@ -486,20 +497,20 @@ enum PairingMessage {
     *   `tok`: 16 bytes aleatorios (`Zeroizing<[u8; 16]>`).
     *   `uri_qr`: `localchat-pair://v1?fp=<64_lower_hex>&tok=<22_char_base64url_nopad>&addr=<ip:pair_port>`.
     *   `manual_code`: primeros 8 caracteres de `RFC4648_BASE32_UPPER_NOPAD(SHA-256("manual-v1" || tok))`.
-    *   `ekm_32`: `connection.export_keying_material(b"EXPERIMENTAL-localchat-pair-v1", b"", &mut buf)` (32 bytes).
-    *   Si `mode == Qr`: `hmac_proof = HMAC-SHA256(tok, "pair-qr-v1" || ekm_32 || peer_fp_32 || host_fp_32)`.
-    *   Si `mode == Manual`: `hmac_proof = HMAC-SHA256(manual_code_upper_ascii, "pair-manual-v1" || ekm_32 || peer_fp_32 || host_fp_32)`.
-    *   Verificación con `hmac::Mac::verify_slice`.
-    *   SAS de 6 dígitos (mostrado en ambos equipos tras `PairChallenge`):
-        `sas_digest = SHA-256("sas-v1" || ekm_32 || host_fp_32 || peer_fp_32 || host_device_id_16 || peer_device_id_16)`
-        `sas_code = format!("{:03}-{:03}", (u32::from_be_bytes(sas_digest[0..4]) % 1_000_000) / 1000, u32::from_be_bytes(sas_digest[0..4]) % 1000)`
+    *   `ekm_32`: `connection.export_keying_material(b"EXPERIMENTAL-localchat-pair-v2", b"", &mut buf)` (32 bytes).
+    *   `nonce_commitment = SHA-256("pair-commit-v2" || ekm_32 || peer_nonce_32)`: el equipo que se une fija su *nonce* antes de ver el del anfitrión, por lo que ninguno puede elegir el resultado del SAS.
+    *   Clave de prueba: `K0 = HMAC-SHA256(secreto, dominio || ekm_32)`, con `secreto = tok`, `dominio = "pair-qr-v2"` en QR, y `secreto = manual_code_upper_ascii`, `dominio = "pair-manual-v2"` en modo manual. En modo manual se itera `Ki = HMAC-SHA256(secreto, Ki-1)` 60 000 veces.
+    *   `transcript`: SHA-256 de modo, `ekm_32`, huellas, `device_id`, puertos de sincronización y *nonces* de ambos equipos.
+    *   Pruebas: `HMAC-SHA256(K, "proof-peer-v2" || transcript)` en `PairReveal` y `HMAC-SHA256(K, "proof-host-v2" || transcript)` en `PairAccept`, verificadas con `hmac::Mac::verify_slice`.
+    *   SAS de 6 dígitos (mostrado en ambos equipos solo si ambas pruebas son válidas): `SHA-256("sas-v2" || transcript)`, primeros 4 bytes BE módulo 1 000 000, con formato `XXX-XXX`.
     *   Orden de cierre: ambos envían `PairCommit { accepted }` dentro de `PAIRING_CONFIRM_TIMEOUT_SECS = 30`. Solo si ambos aceptan se inserta en `trusted_peers` y se cierra el puerto efímero.
-    *   Control de abuso: máximo 1 sesión activa (`ERR_PAIRING_BUSY`); `2` fallos/IP -> enfriamiento 10 s; `MAX_PAIRING_ATTEMPTS = 5` se incrementa únicamente por `PairInit` malformado o HMAC inválido (no por desconexiones TLS pre-`PairInit` ni por rechazo del usuario).
+    *   Control de abuso: máximo 1 sesión activa (`ERR_PAIRING_BUSY`); `2` fallos/IP -> enfriamiento 10 s; `MAX_PAIRING_ATTEMPTS = 5` se incrementa únicamente por mensajes malformados o pruebas inválidas (no por desconexiones TLS pre-`PairInit` ni por rechazo del usuario).
 *   **Trait unificado `BlobSink` (definido en `core-sync`):**
     *   `publish_verified_blob(&self, staging_path: &Path, sanitized_name: &str, mime_type: &str, blake3: &[u8; 32]) -> Result<String, SinkError>`
     *   `blob_exists_with_size(&self, local_locator: &str, expected_size: u64) -> bool`
     *   `open_blob_reader(&self, local_locator: &str) -> Result<Box<dyn BlobReader>, SinkError>` (`BlobReader`: `read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>` + `len(&self) -> u64`)
     *   `resolve_source_meta(&self, source_locator: &str) -> Result<u64, SinkError>` (devuelve `size_bytes`)
+    *   `destination_dir(&self) -> Option<PathBuf>` (carpeta final, para comprobar también su espacio libre)
     *   Nota: el progreso `on_blob_progress` se emite con *throttling* (máx. cada `100 ms` o `1 MiB`, más un evento final al 100%).
 
 ### API Pública de `core-sync` y Contrato UniFFI (`crates/core-ffi`)
@@ -519,7 +530,7 @@ record LocalInfoDto { device_id_hex: String, display_name: String, sync_port: u1
 record PeerDto { device_id_hex: String, display_name: String, cert_fp_hex: String, online: bool, last_addr: String? }
 record PairingPayloadDto { session_id: String, qr_uri: String, addr: String, manual_code: String, expires_at_ms: u64 }
 
-enum BlobStateDto { Available, Partial { received_bytes: u64, total_bytes: u64 }, Pending, UnavailableAtSource }
+enum BlobStateDto { Available, Partial { received_bytes: u64, total_bytes: u64 }, Pending, UnavailableAtSource, SourceChanged }
 enum MessageKindDto { Text, Attachment }
 record MessageDto {
   msg_id: String,             // UUIDv7 con guiones minúsculas
@@ -552,9 +563,10 @@ callback interface UiEventListener: Send + Sync {
   on_message_added(msg: MessageDto);
   on_blob_progress(blake3_hex: String, received_bytes: u64, total_bytes: u64);
   on_blob_state_changed(blake3_hex: String, state: BlobStateDto, local_locator: String?);
+  on_blob_download_failed(blake3_hex: String, message: String);           // texto listo para mostrar
   on_peer_status_changed(device_id_hex: String, online: bool);
-  on_pairing_confirmation_needed(session_id: String, peer_name: String, sas_code: String);
-  on_pairing_finished(session_id: String, success: bool, reason: String?);
+  on_pairing_confirmation_needed(session_id: String, peer_name: String, sas_code: String, previously_revoked: bool);
+  on_pairing_finished(session_id: String, success: bool, reason: String?, window_closed: bool);
   on_active_transfer_count_changed(count: u32);
   on_warning(message: String);
 }
@@ -590,7 +602,7 @@ Cada archivo tiene un único responsable de escritura.
 2.  `Cargo.lock` (Create): generado al verificar resolución de dependencias.
 3.  `.cargo/config.toml` (Create): linker flags `-C link-arg=-Wl,-z,max-page-size=16384` y `-C link-arg=-Wl,-z,common-page-size=16384` para `aarch64-linux-android` y `x86_64-linux-android`.
 4.  `.gitignore` (Create): `target/`, `android/.gradle/`, `android/.idea/`, `android/build/`, `android/app/build/`, `android/app/src/main/jniLibs/`, `android/app/src/main/java/uniffi/`, `local.properties`, `*.jks`, `*.keystore`, `*.redb*`, `*.part`.
-5.  `README.md` (Create): secciones de compilación escritorio, Android Studio, regla de firewall UDP `41720` y comandos de auditoría de seguridad.
+5.  `README.md` (Create): secciones de compilación escritorio, Android Studio, permiso del programa en el firewall y comandos de auditoría de seguridad.
 6.  Stubs mínimos de Fase 0 para que Fase 1A compile sin errores de miembros faltantes: `crates/core-ffi/Cargo.toml`, `crates/core-ffi/src/lib.rs`, `crates/desktop-app/Cargo.toml`, `crates/desktop-app/src/main.rs` (reemplazados por sus workers en Fase 1B).
 
 #### Worker `@core-storage`
@@ -607,14 +619,14 @@ Cada archivo tiene un único responsable de escritura.
 15. `crates/core-sync/Cargo.toml` (Create)
 16. `crates/core-sync/src/error.rs` (Create): `SyncError`, `SinkError`.
 17. `crates/core-sync/src/identity.rs` (Create): generación Ed25519/X.509 (`rcgen` `ring`) y huella SHA-256.
-18. `crates/core-sync/src/tls.rs` (Create): `ServerConfig`/`ClientConfig` (`rustls 0.23` `ring`), verificadores estrictos para `localchat/1` y verificador de emparejamiento para puerto efímero `localchat-pair/1` (omitiendo `notBefore`/`notAfter`).
+18. `crates/core-sync/src/tls.rs` (Create): `ServerConfig`/`ClientConfig` (`rustls 0.23` `ring`), verificadores estrictos para el canal principal y verificador de emparejamiento para puerto efímero `localchat-pair/2` (omitiendo `notBefore`/`notAfter`).
 19. `crates/core-sync/src/protocol.rs` (Create): framing, códigos de error QUIC, enums `ControlMessage`, `BlobRequest`, `BlobResponse`, `PairingMode`, `PairingMessage`.
 20. `crates/core-sync/src/discovery.rs` (Create): `mdns-sd` `_localchat._udp.local.`, TXT con `pair_port`, filtro self-discovery, selección de IPv4 privada RFC1918.
 21. `crates/core-sync/src/pairing.rs` (Create): puerto UDP efímero de 60 s, QR URI, código manual corto, exporter TLS, SAS de 6 dígitos, `hmac::Mac::verify_slice`, `Zeroizing`, enfriamiento por IP y tope de 5 fallos.
 22. `crates/core-sync/src/transfer.rs` (Create): semáforo global `2`, ventanas `quinn::TransportConfig`, lease por `blake3`, validación de ventana final de 64 KiB, caché negativo por par en memoria, *throttling* de progreso.
 23. `crates/core-sync/src/sync_engine.rs` (Create): `LocalChatEngine`, trait `BlobSink`, desempate por `device_id`, respaldo `last_addr`, delta bidireccional, revocación y `start()`/`stop()` repetibles.
 24. `crates/core-sync/src/lib.rs` (Create): re-exportaciones públicas.
-25. `crates/core-sync/tests/sync_integration_tests.rs` (Create): pruebas en `127.0.0.1` con puertos dinámicos y descubrimiento inyectado (sin colisión UDP 5353): emparejamiento QR y manual, rechazo TLS en `localchat/1`, puerto efímero cerrado/expirado/5 fallos, convergencia delta de 3 nodos con 20 mensajes de 64 KiB (probando batching por bytes `<= 1 MiB`), corte y reanudación O(1) desde `.part`, `PrefixMismatch` y reseteo acotado, `UnavailableAtSource` multi-par, revocación impidiendo reenvío transitivo, y rechazo de tramas/texto/`size_bytes = 4_294_967_297`.
+25. `crates/core-sync/tests/sync_integration_tests.rs` (Create): pruebas en `127.0.0.1` con puertos dinámicos y descubrimiento inyectado (sin colisión UDP 5353): emparejamiento QR y manual, rechazo TLS en el canal principal, puerto efímero cerrado/expirado/5 fallos, convergencia delta de 3 nodos con 20 mensajes de 64 KiB (probando batching por bytes `<= 1 MiB`), corte y reanudación O(1) desde `.part`, `PrefixMismatch` y reseteo acotado, `UnavailableAtSource` multi-par, revocación impidiendo reenvío transitivo, y rechazo de tramas/texto/`size_bytes = 4_294_967_297`.
 
 #### Worker `@desktop-app`
 26. `crates/desktop-app/Cargo.toml` (Modify stub)
@@ -640,7 +652,7 @@ Cada archivo tiene un único responsable de escritura.
 44. `android/app/src/main/java/com/transferencialocal/ui/ChatScreen.kt` (Create): hilo cronológico, `OpenDocument` + `takePersistableUriPermission`, progreso y botón "Reintentar descarga".
 45. `android/app/src/main/java/com/transferencialocal/ui/PairingScreen.kt` (Create): QR local (ZXing), anfitriones mDNS, formulario manual corto, diálogo SAS de 6 dígitos y "Revocar dispositivo".
 46. `android/app/src/main/java/com/transferencialocal/ui/QrScannerView.kt` (Create): permiso `CAMERA` runtime + CameraX `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LATEST`, conversión `YUV_420_888` con `rowStride`) hacia ZXing `MultiFormatReader`.
-47. `android/build-rust.ps1` (Create): compila `arm64-v8a` y `x86_64` con `cargo-ndk` y genera bindings Kotlin con `uniffi-bindgen`.
+47. `android/build-rust.ps1` (Create): compila `arm64-v8a`, `armeabi-v7a` y `x86_64` con `cargo-ndk` y genera bindings Kotlin con `uniffi-bindgen`.
 48. `android/app/src/test/java/com/transferencialocal/UrlValidationTest.kt` (Create): pruebas JVM de validación `http`/`https` y helpers de `MediaStoreBlobSink`.
 
 #### Workers de Verificación y Seguridad
@@ -662,17 +674,19 @@ Cada archivo tiene un único responsable de escritura.
     *   `cargo build -p desktop-app --release`
     *   `.\android\build-rust.ps1` que ejecuta:
         ```powershell
-        cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+        cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
         cargo build -p core-ffi --release
         cargo run -p core-ffi --features bindgen --bin uniffi-bindgen -- generate --library target/release/core_ffi.dll --language kotlin --out-dir android/app/src/main/java
         ```
     *   `.\android\gradlew.bat assembleDebug testDebugUnitTest`
 *   **Pruebas automatizadas (`cargo test --workspace`):**
     *   `core-storage`: persistencia *append-only*, orden UUIDv7/HLC, detección de gap y conflicto de secuencia, `checked_add` en `u64::MAX`, batching por bytes, saneamiento completo (traversal, `CONIN$`, bidi Unicode, `.tar.gz`, truncado UTF-8, colisiones), `BLAKE3` y ventana final de 64 KiB.
-    *   `core-sync`: emparejamiento QR y manual con SAS vinculado al exporter TLS, rechazo en `localchat/1` sin certificado fijado, puerto efímero cerrado/expirado/5 fallos, convergencia delta de 3 nodos con `>= 17` mensajes de 64 KiB, reanudación O(1) `.part` y `PrefixMismatch`, `UnavailableAtSource` multi-par, revocación contra reenvío transitivo y rechazo de trama `> 1 MiB`, texto `> 64 KiB` y metadato `size_bytes = 4_294_967_297`.
+    *   `core-sync`: emparejamiento QR y manual con SAS vinculado al exporter TLS, rechazo en el canal principal sin certificado fijado, puerto efímero cerrado/expirado/5 fallos, convergencia delta de 3 nodos con `>= 17` mensajes de 64 KiB, reanudación O(1) `.part` y `PrefixMismatch`, `UnavailableAtSource` multi-par, revocación contra reenvío transitivo y rechazo de trama `> 1 MiB`, texto `> 64 KiB` y metadato `size_bytes = 4_294_967_297`.
     *   `core-ffi`: conversión de DTOs, parsing hex y errores.
     *   `desktop-app`: validación estricta de URLs (`http`/`https`) y resolución/contención de `DesktopBlobSink`.
     *   `android`: pruebas JVM (`UrlValidationTest`).
+*   **Regresiones de la auditoría v0.1.0** (`crates/core-sync/tests/reliability_tests.rs` y pruebas de `core-storage` y `desktop-app`): envíos cruzados, error al guardar, conexión sin mDNS, tercer equipo pendiente, doble instancia, reloj adelantado, archivo modificado, espacio en disco, cambio de red y nuevo emparejamiento tras revocar.
+*   **Publicación (`.github/workflows/release.yml`):** la versión sale de `Cargo.toml` y el tag debe coincidir; una versión publicada no se sobrescribe y la ejecución manual nunca publica. El APK `release` se firma en un job aparte, el único con acceso a los secretos. El `.exe` se compila con `crt-static`, sin depender de `VCRUNTIME140.dll`.
 *   **Auditoría de seguridad:**
     *   `cargo audit`
     *   `osv-scanner scan source -r .`
@@ -698,7 +712,7 @@ Comandos en PowerShell (ajustar la versión exacta de NDK instalada):
 [Environment]::SetEnvironmentVariable("ANDROID_NDK_HOME", "$env:LOCALAPPDATA\Android\Sdk\ndk\27.2.12479018", "User")
 
 # 2. Targets Rust para Android (equipos reales ARM64 y emulador x86_64)
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 
 # 3. Herramientas Cargo para compilación Android y auditoría de dependencias
 cargo install cargo-ndk

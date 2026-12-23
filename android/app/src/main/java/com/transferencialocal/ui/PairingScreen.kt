@@ -94,8 +94,10 @@ fun PairingScreen(
             title = { Text("Revocar dispositivo") },
             text = {
                 Text(
-                    "Se cerrará la conexión con \"${revokeCandidate.displayName}\" y se bloquearán " +
-                        "nuevas conexiones o mensajes de este equipo. El historial ya recibido se conservará."
+                    "Este equipo dejará de conectarse con \"${revokeCandidate.displayName}\", pero no se " +
+                        "borra lo que ese dispositivo ya recibió.\n\nRevocar solo afecta a este equipo: si " +
+                        "perdiste el dispositivo, revócalo también en tus otros equipos.\n\nSi te equivocas, " +
+                        "puedes volver a emparejarlo."
                 )
             },
             confirmButton = {
@@ -222,7 +224,8 @@ fun PairingScreen(
                     val payload = uiState.activePairingPayload
                     if (payload == null) {
                         Text(
-                            text = "Abre una ventana temporal de 60 s en un puerto efímero dedicado para emparejar otro equipo.",
+                            text = "Tendrás 60 segundos para escanear el código desde otro Android. Un PC no puede " +
+                                "escanear: para conectar con un PC, muestra el QR en el PC y escanéalo aquí abajo.",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Button(onClick = onStartPairing, enabled = uiState.isRunning) {
@@ -291,6 +294,11 @@ fun PairingScreen(
                         text = "2. Conectar a otro equipo",
                         style = MaterialTheme.typography.titleMedium
                     )
+                    Text(
+                        text = "Recomendado: en el otro equipo pulsa «Emparejar» y luego el botón de 60 segundos, " +
+                            "y escanea aquí el código QR. Emparejar comparte todo el historial del chat.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
 
                     if (showScanner) {
                         QrScannerView(
@@ -317,7 +325,7 @@ fun PairingScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Anfitriones detectados por mDNS",
+                            text = "Equipos listos para emparejar",
                             style = MaterialTheme.typography.titleSmall
                         )
                         IconButton(onClick = onRefreshPairingHosts) {
@@ -330,7 +338,7 @@ fun PairingScreen(
 
                     if (uiState.discoveredPairingHosts.isEmpty()) {
                         Text(
-                            text = "Ningún equipo con ventana de emparejamiento abierta detectado por mDNS.",
+                            text = "Ningún equipo cercano está mostrando su código en este momento.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -363,7 +371,7 @@ fun PairingScreen(
                     HorizontalDivider()
 
                     Text(
-                        text = "Emparejamiento manual corto",
+                        text = "Solo si no puedes escanear: código manual",
                         style = MaterialTheme.typography.titleSmall
                     )
                     OutlinedTextField(

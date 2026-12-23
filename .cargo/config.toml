@@ -1,3 +1,7 @@
+# El .exe incluye el runtime de C++ y no necesita VCRUNTIME140.dll
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # Alineación ELF de 16 KB requerida por Android 15+ (compatible con NDK r27 y r28+)
 [target.aarch64-linux-android]
 rustflags = [

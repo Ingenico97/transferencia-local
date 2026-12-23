@@ -13,6 +13,8 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.transferencialocal.ui.ChatScreen
 import com.transferencialocal.ui.PairingScreen
 
@@ -65,12 +68,16 @@ class MainActivity : ComponentActivity() {
                     if (pendingSas != null) {
                         AlertDialog(
                             onDismissRequest = { viewModel.confirmPairing(pendingSas.sessionId, false) },
+                            // An accidental tap outside must not reject the pairing.
+                            properties = DialogProperties(dismissOnClickOutside = false),
                             title = { Text("Confirmar código de verificación") },
                             text = {
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
                                 ) {
                                     Text(
                                         text = "Dispositivo: ${pendingSas.peerName}",
@@ -86,6 +93,19 @@ class MainActivity : ComponentActivity() {
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Bold
                                     )
+                                    Text(
+                                        text = "Al aceptar, ambos equipos compartirán TODO el historial del chat, " +
+                                            "incluidos los mensajes y archivos anteriores y los de tus otros equipos. " +
+                                            "Acepta solo si el otro equipo es tuyo o de alguien de total confianza.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    if (pendingSas.previouslyRevoked) {
+                                        Text(
+                                            text = "Antes revocaste este equipo. Si aceptas, volverá a ser de confianza.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
                                 }
                             },
                             confirmButton = {

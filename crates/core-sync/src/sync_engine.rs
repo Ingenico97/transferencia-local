@@ -210,6 +210,8 @@ pub enum EngineEvent {
         session_id: String,
         success: bool,
         reason: Option<String>,
+        /// `false` when only one attempt failed and the pairing window is still open.
+        window_closed: bool,
     },
     ActiveTransferCountChanged {
         count: u32,
@@ -969,10 +971,14 @@ impl LocalChatEngine {
         let socket_addr: SocketAddr = addr
             .trim()
             .parse()
-            .map_err(|_| SyncError::InvalidInput(format!("invalid pairing address '{addr}'")))?;
+            .map_err(|_| {
+                SyncError::InvalidInput(
+                    "La dirección no es válida. Escríbela como 192.168.1.25:51234.".into(),
+                )
+            })?;
         if socket_addr.port() == 0 {
             return Err(SyncError::InvalidInput(
-                "pairing port must be non-zero".into(),
+                "El puerto de la dirección no puede ser 0.".into(),
             ));
         }
 
@@ -1085,15 +1091,21 @@ impl LocalChatEngine {
         self.core.transfer.clear_negative_cache_for(&blake3);
 
         let storage = Arc::clone(&self.core.storage);
+        let sink = Arc::clone(&self.core.blob_sink);
         let meta = tokio::task::spawn_blocking(move || -> Result<AttachmentMeta, SyncError> {
             let meta = storage
                 .find_attachment_by_blake3(&blake3)?
                 .ok_or_else(|| SyncError::NotFound("attachment metadata not found".into()))?;
             if let Some(existing) = storage.get_blob(&blake3)? {
-                if matches!(
-                    existing.state,
-                    BlobState::UnavailableAtSource | BlobState::SourceChanged
-                ) {
+                let stale = match existing.state {
+                    BlobState::UnavailableAtSource | BlobState::SourceChanged => true,
+                    // The user moved or deleted the received file.
+                    BlobState::Available => {
+                        !sink.blob_exists_with_size(&existing.local_locator, meta.size_bytes)
+                    }
+                    BlobState::Partial { .. } => false,
+                };
+                if stale {
                     let _ = storage.delete_blob(&blake3)?;
                 }
             }
@@ -2316,6 +2328,7 @@ impl EngineCore {
                             session_id,
                             success: true,
                             reason: None,
+                            window_closed: true,
                         });
                         if peer_count > 2 {
                             let _ = self.events_tx.send(EngineEvent::Warning {
@@ -2338,6 +2351,7 @@ impl EngineCore {
                             session_id,
                             success: false,
                             reason: Some(describe_save_error(&e)),
+                            window_closed: true,
                         });
                     }
                 }
@@ -2351,6 +2365,7 @@ impl EngineCore {
                     session_id,
                     success: false,
                     reason: Some(reason),
+                    window_closed: false,
                 });
             }
             PairingTaskEvent::Closed {
@@ -2363,6 +2378,7 @@ impl EngineCore {
                     session_id,
                     success: false,
                     reason: Some(reason),
+                    window_closed: true,
                 });
             }
         }

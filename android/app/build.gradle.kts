@@ -4,6 +4,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The workspace version in Cargo.toml is the only one: the Windows .exe, the APK and (checked in
+// release.yml) the published tag all use it.
+val appVersion: String = Regex("""(?m)^version = "(\d+\.\d+\.\d+)"$""")
+    .find(rootProject.file("../Cargo.toml").readText().replace("\r\n", "\n"))
+    ?.groupValues?.get(1)
+    ?: error("No se encontró version = \"X.Y.Z\" en Cargo.toml")
+val appVersionCode: Int = appVersion.split(".").map(String::toInt)
+    .also { (_, minor, patch) -> require(minor < 100 && patch < 100) { "Versión fuera de rango" } }
+    .let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
+
 android {
     namespace = "com.transferencialocal"
     compileSdk = 36
@@ -12,11 +22,11 @@ android {
         applicationId = "com.transferencialocal"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
     }
 

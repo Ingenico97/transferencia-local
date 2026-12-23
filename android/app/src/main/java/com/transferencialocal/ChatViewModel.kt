@@ -40,7 +40,8 @@ import java.io.File
 data class PendingSasConfirmation(
     val sessionId: String,
     val peerName: String,
-    val sasCode: String
+    val sasCode: String,
+    val previouslyRevoked: Boolean
 )
 
 data class ChatUiState(
@@ -48,6 +49,8 @@ data class ChatUiState(
     val isRunning: Boolean = false,
     val localInfo: LocalInfoDto? = null,
     val messages: List<MessageDto> = emptyList(),
+    /** Why the last download attempt of each file (by BLAKE3) failed, until it advances again. */
+    val downloadErrors: Map<String, String> = emptyMap(),
     val peers: List<PeerDto> = emptyList(),
     val discoveredPairingHosts: List<DiscoveredPairingHostDto> = emptyList(),
     val activePairingPayload: PairingPayloadDto? = null,
@@ -107,7 +110,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                         msg
                     }
                 }
-                state.copy(messages = updated)
+                state.copy(
+                    messages = updated,
+                    downloadErrors = state.downloadErrors - blake3Hex
+                )
             }
         }
 
@@ -127,7 +133,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                         msg
                     }
                 }
-                current.copy(messages = updated)
+                current.copy(
+                    messages = updated,
+                    downloadErrors = current.downloadErrors - blake3Hex
+                )
+            }
+        }
+
+        override fun onBlobDownloadFailed(blake3Hex: String, message: String) {
+            _uiState.update {
+                it.copy(downloadErrors = it.downloadErrors + (blake3Hex to message))
             }
         }
 
@@ -144,34 +159,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         override fun onPairingConfirmationNeeded(
             sessionId: String,
             peerName: String,
-            sasCode: String
+            sasCode: String,
+            previouslyRevoked: Boolean
         ) {
             _uiState.update { state ->
                 state.copy(
                     pendingSasConfirmation = PendingSasConfirmation(
                         sessionId = sessionId,
                         peerName = peerName,
-                        sasCode = sasCode
+                        sasCode = sasCode,
+                        previouslyRevoked = previouslyRevoked
                     ),
                     pairingStatusMessage = null
                 )
             }
         }
 
-        override fun onPairingFinished(sessionId: String, success: Boolean, reason: String?) {
+        override fun onPairingFinished(
+            sessionId: String,
+            success: Boolean,
+            reason: String?,
+            windowClosed: Boolean
+        ) {
             _uiState.update { state ->
                 val clearSas = state.pendingSasConfirmation?.sessionId == sessionId
-                val normalizedReason = reason?.lowercase(java.util.Locale.ROOT).orEmpty()
-                val windowClosed = success ||
-                    normalizedReason.contains("expired") ||
-                    normalizedReason.contains("cancelled") ||
-                    normalizedReason.contains("closed") ||
-                    normalizedReason.contains("maximum failed")
                 val clearPayload = state.activePairingPayload?.sessionId == sessionId && windowClosed
                 val statusText = if (success) {
                     "Emparejamiento completado correctamente."
                 } else {
-                    "Emparejamiento cancelado o fallido: ${reason ?: "sin detalle"}"
+                    reason ?: "Emparejamiento cancelado o fallido."
                 }
                 state.copy(
                     pendingSasConfirmation = if (clearSas) null else state.pendingSasConfirmation,
@@ -417,6 +433,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     fun retryBlobDownload(blake3Hex: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val activeNode = node ?: return@launch
+            _uiState.update { it.copy(downloadErrors = it.downloadErrors - blake3Hex) }
             try {
                 activeNode.retryBlobDownload(blake3Hex)
             } catch (t: Throwable) {
@@ -546,7 +563,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 _uiState.update {
                     it.copy(
                         peers = updatedPeers,
-                        pairingStatusMessage = "Dispositivo revocado correctamente."
+                        pairingStatusMessage = "Dispositivo revocado en este equipo. Si lo perdiste, " +
+                            "revócalo también en tus otros equipos."
                     )
                 }
             } catch (t: Throwable) {

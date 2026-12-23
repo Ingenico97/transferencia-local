@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -278,6 +277,8 @@ fun ChatScreen(
                     items(items = uiState.messages, key = { it.msgId }) { msg ->
                         MessageBubble(
                             msg = msg,
+                            downloadError = msg.blake3Hex?.let { uiState.downloadErrors[it] },
+                            anyPeerOnline = onlineCount > 0,
                             onOpenFile = onOpenFile,
                             onRetryDownload = onRetryDownload,
                             onOpenUrl = onOpenUrl
@@ -340,6 +341,8 @@ private fun BannerCard(
 @Composable
 private fun MessageBubble(
     msg: MessageDto,
+    downloadError: String?,
+    anyPeerOnline: Boolean,
     onOpenFile: (localLocator: String, mimeType: String?) -> Unit,
     onRetryDownload: (blake3Hex: String) -> Unit,
     onOpenUrl: (String) -> Unit
@@ -373,6 +376,8 @@ private fun MessageBubble(
                     MessageKindDto.ATTACHMENT -> {
                         AttachmentBubbleContent(
                             msg = msg,
+                            downloadError = downloadError,
+                            anyPeerOnline = anyPeerOnline,
                             onOpenFile = onOpenFile,
                             onRetryDownload = onRetryDownload,
                             onOpenUrl = onOpenUrl
@@ -394,6 +399,8 @@ private fun MessageBubble(
 @Composable
 private fun AttachmentBubbleContent(
     msg: MessageDto,
+    downloadError: String?,
+    anyPeerOnline: Boolean,
     onOpenFile: (localLocator: String, mimeType: String?) -> Unit,
     onRetryDownload: (blake3Hex: String) -> Unit,
     onOpenUrl: (String) -> Unit
@@ -415,6 +422,12 @@ private fun AttachmentBubbleContent(
 
     if (!msg.text.isNullOrBlank()) {
         ValidatedLinkText(text = msg.text!!, onOpenUrl = onOpenUrl)
+    }
+
+    // A failure replaces the progress bar, which would look like it is still advancing.
+    if (downloadError != null && msg.blobState !is BlobStateDto.Available) {
+        DownloadProblem(downloadError, msg.blake3Hex, onRetryDownload)
+        return
     }
 
     when (val state = msg.blobState) {
@@ -442,8 +455,9 @@ private fun AttachmentBubbleContent(
                 progress = { progress },
                 modifier = Modifier.fillMaxWidth()
             )
+            val label = if (anyPeerOnline) "Descargando" else "En pausa hasta reconectar"
             Text(
-                text = "Descargando: ${formatByteSize(state.receivedBytes)} / ${formatByteSize(state.totalBytes)}",
+                text = "$label: ${formatByteSize(state.receivedBytes)} / ${formatByteSize(state.totalBytes)}",
                 style = MaterialTheme.typography.bodySmall
             )
         }
@@ -451,49 +465,58 @@ private fun AttachmentBubbleContent(
         is BlobStateDto.Pending, null -> {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(
-                text = "Esperando descarga desde un par en línea...",
+                text = "Esperando descarga desde un equipo en línea...",
                 style = MaterialTheme.typography.bodySmall
             )
-            val hash = msg.blake3Hex
-            if (!hash.isNullOrBlank()) {
-                OutlinedButton(
-                    onClick = { onRetryDownload(hash) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Reintentar descarga")
-                }
-            }
+            RetryButton("Reintentar descarga", msg.blake3Hex, onRetryDownload)
         }
 
-        is BlobStateDto.UnavailableAtSource -> {
-            Text(
-                text = "Archivo no disponible en el origen",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
-            )
-            val hash = msg.blake3Hex
-            if (!hash.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
-                OutlinedButton(
-                    onClick = { onRetryDownload(hash) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Reintentar descarga")
-                }
-            }
-        }
+        is BlobStateDto.UnavailableAtSource -> DownloadProblem(
+            text = "Archivo no disponible en el origen",
+            hash = msg.blake3Hex,
+            onRetryDownload = onRetryDownload
+        )
+
+        is BlobStateDto.SourceChanged -> DownloadProblem(
+            text = "El archivo original cambió después de enviarse. Pide que lo envíen otra vez.",
+            hash = msg.blake3Hex,
+            onRetryDownload = onRetryDownload
+        )
+    }
+}
+
+@Composable
+private fun DownloadProblem(
+    text: String,
+    hash: String?,
+    onRetryDownload: (blake3Hex: String) -> Unit
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error
+    )
+    RetryButton("Reintentar", hash, onRetryDownload)
+}
+
+@Composable
+private fun RetryButton(
+    label: String,
+    hash: String?,
+    onRetryDownload: (blake3Hex: String) -> Unit
+) {
+    if (hash.isNullOrBlank()) return
+    OutlinedButton(
+        onClick = { onRetryDownload(hash) },
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Refresh,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(label)
     }
 }
 
@@ -550,5 +573,5 @@ private fun formatByteSize(bytes: ULong): String {
 
 private fun formatTimestamp(createdAtMs: ULong): String {
     val millis = createdAtMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()
-    return DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(millis))
+    return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(millis))
 }

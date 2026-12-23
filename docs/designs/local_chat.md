@@ -2,7 +2,7 @@
 
 *   **Author:** Ingenico97
 *   **Status:** Approved
-*   **Date:** 2026-12-22 (última actualización: 2026-12-23, v0.1.1)
+*   **Date:** 2026-12-22 (última actualización: 2026-12-23, v0.2.0)
 
 --------------------------------------------------------------------------------
 
@@ -175,6 +175,7 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 
 ### Interfaces de Plataforma
 
+*   **Interfaz (v0.2.0):** la barra superior tiene solo estado de los equipos, buscar y ajustes; los ajustes se abren junto al chat, que sirve de vista previa. Tres reglas se implementan igual en Rust y Kotlin y se prueban contra los mismos archivos de `testdata/`: los colores derivados de cada paleta (contraste mínimo 4,5:1), la búsqueda sin tildes y el Markdown básico. El Markdown solo cambia lo que se muestra, nunca lo que se guarda, envía o copia, y un enlace siempre deja ver su dirección real. La búsqueda recorre el historial con `list_messages`. Las miniaturas aceptan solo PNG y JPEG reconocidos por su contenido, con límites de tamaño y memoria. Lo que otra app comparte en Android se acepta solo como `content://` ajeno, se confirma antes de enviar y se copia a `Descargas`, porque el permiso de lectura prestado termina al cerrar la app.
 *   **Cliente de escritorio (`desktop-app`, `egui`/`eframe`):** hilo cronológico con enlaces clicables validados (`http`/`https`), envío de texto, arrastrar y soltar archivos (uno o varios; directorios rechazados con aviso), pegado de texto e imágenes del portapapeles (con límite de tamaño antes de codificar a PNG temporal), botón para abrir cada archivo recibido (directo solo para una lista de tipos seguros; el resto se muestra seleccionado en su carpeta), marca `Zone.Identifier` en lo recibido, una sola ventana por sesión de Windows, hora local, botón para abrir `Transferencia local`, botón "Reintentar descarga" para adjuntos no disponibles, panel de emparejamiento (QR + dirección/código manual + confirmación visual de 6 dígitos) y lista de pares con acción "Revocar dispositivo".
 *   **Cliente Android (Jetpack Compose + UniFFI):** hilo cronológico con enlaces validados, envío de texto, selector `OpenDocument`, botón "Reintentar descarga", pantalla de emparejamiento (escáner QR CameraX + ZXing local con permiso `CAMERA` solicitado en tiempo de ejecución, vista QR propio, ingreso manual corto y confirmación de 6 dígitos), lista de pares con "Revocar dispositivo", ciclo de vida en primer plano atado a `ProcessLifecycleOwner` (con gracia de 20 s en `ON_STOP`), `WifiManager.MulticastLock` adquirido en primer plano y `FLAG_KEEP_SCREEN_ON` activo únicamente cuando hay transferencias en curso.
 

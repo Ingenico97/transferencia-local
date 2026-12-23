@@ -1,5 +1,10 @@
 package com.transferencialocal
 
+import android.graphics.drawable.ColorDrawable
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.toArgb
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
@@ -25,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -33,8 +39,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import com.transferencialocal.ui.ChatActions
 import com.transferencialocal.ui.ChatScreen
 import com.transferencialocal.ui.PairingScreen
+import com.transferencialocal.ui.theme.AppTheme
+import com.transferencialocal.ui.theme.opaque
 
 private enum class ActiveScreen {
     CHAT,
@@ -47,12 +56,48 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val firstStart = savedInstanceState == null
+        val reopened = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        // Coming back to the app must not offer the same shared files again.
+        if (firstStart && !reopened) viewModel.receiveShare(intent)
+        val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
+            .getOrNull().orEmpty()
 
         setContent {
-            MaterialTheme {
+            val appearance by viewModel.appearance.state.collectAsState()
+            val dark = appearance.isDark(isSystemInDarkTheme())
+            val seed = appearance.seed(dark)
+            LaunchedEffect(seed, dark) {
+                val bars = if (dark) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+                window.setBackgroundDrawable(ColorDrawable(opaque(seed.bg).toArgb()))
+            }
+            AppTheme(seed, dark) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     val uiState by viewModel.uiState.collectAsState()
                     var currentScreen by rememberSaveable { mutableStateOf(ActiveScreen.CHAT) }
+
+                    val actions = remember {
+                        ChatActions(
+                            sendText = viewModel::sendText,
+                            sendAttachment = viewModel::sendAttachment,
+                            loadOlder = viewModel::loadOlderMessages,
+                            openFile = ::openReceivedFile,
+                            retryDownload = viewModel::retryBlobDownload,
+                            openUrl = ::openValidatedUrl,
+                            openDevices = { currentScreen = ActiveScreen.PAIRING },
+                            dismissWarning = viewModel::dismissWarning,
+                            dismissError = viewModel::dismissError,
+                            setAppearance = viewModel.appearance::set,
+                            confirmShare = viewModel::confirmShare,
+                            discardShare = viewModel::discardShare,
+                            consumeSharedText = viewModel::consumeSharedText
+                        )
+                    }
 
                     // Keep the screen awake ONLY while at least one file transfer is active.
                     LaunchedEffect(uiState.keepScreenOn) {
@@ -125,15 +170,12 @@ class MainActivity : ComponentActivity() {
                         ActiveScreen.CHAT -> {
                             ChatScreen(
                                 uiState = uiState,
-                                onSendText = viewModel::sendText,
-                                onSendAttachment = viewModel::sendAttachment,
-                                onLoadOlderMessages = viewModel::loadOlderMessages,
-                                onOpenFile = ::openReceivedFile,
-                                onRetryDownload = viewModel::retryBlobDownload,
-                                onOpenUrl = ::openValidatedUrl,
-                                onNavigateToPairing = { currentScreen = ActiveScreen.PAIRING },
-                                onDismissWarning = viewModel::dismissWarning,
-                                onDismissError = viewModel::dismissError
+                                appearance = appearance,
+                                dark = dark,
+                                versionName = versionName,
+                                images = viewModel.images,
+                                parsed = viewModel::parsed,
+                                actions = actions
                             )
                         }
 
@@ -158,6 +200,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        viewModel.receiveShare(intent)
     }
 
     private fun openValidatedUrl(rawUrl: String) {

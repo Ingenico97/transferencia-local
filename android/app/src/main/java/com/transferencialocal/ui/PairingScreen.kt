@@ -295,7 +295,7 @@ fun PairingScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Recomendado: en el otro equipo pulsa «Emparejar» y luego el botón de 60 segundos, " +
+                        text = "Recomendado: en el otro equipo abre esta misma sección y pulsa el botón de 60 segundos, " +
                             "y escanea aquí el código QR. Emparejar comparte todo el historial del chat.",
                         style = MaterialTheme.typography.bodySmall
                     )

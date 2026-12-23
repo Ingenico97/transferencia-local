@@ -13,7 +13,7 @@
 
 4. Para emparejar con Android: deja la app abierta en ambos, en el mismo Wi-Fi.
    En el PC pulsa "Emparejar" y luego "Iniciar emparejamiento (60 s)".
-   En Android toca "Emparejar" y "Escanear código QR".
+   En Android toca "Emparejar un equipo" y "Escanear código QR".
    Compara los 6 dígitos y acepta en los dos.
 
    Emparejar comparte TODO el historial del chat entre ambos equipos.

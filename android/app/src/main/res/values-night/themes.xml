@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only the first instant, before the app applies the chosen palette. -->
+    <style name="Theme.TransferenciaLocal" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#12181E</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>

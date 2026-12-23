@@ -2,6 +2,7 @@ package com.transferencialocal
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -20,7 +21,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,6 +39,7 @@ import uniffi.core_ffi.PairingPayloadDto
 import uniffi.core_ffi.PeerDto
 import uniffi.core_ffi.UiEventListener
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 data class PendingSasConfirmation(
     val sessionId: String,
@@ -60,7 +64,14 @@ data class ChatUiState(
     val errorMessage: String? = null,
     val pairingStatusMessage: String? = null,
     val isSendingAttachment: Boolean = false,
-    val hasMoreHistory: Boolean = true
+    val hasMoreHistory: Boolean = true,
+    val isLoadingHistory: Boolean = false,
+    /** Loading older messages failed; wait for the person before trying again. */
+    val historyFailed: Boolean = false,
+    /** Sent by another app and not confirmed yet. */
+    val incomingShare: IncomingShare? = null,
+    /** Text shared by another app, for the message field. */
+    val sharedText: String? = null
 ) {
     val keepScreenOn: Boolean
         get() = activeTransferCount > 0
@@ -71,9 +82,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     companion object {
         private const val BACKGROUND_GRACE_MS = 20_000L
         private const val PAGE_SIZE = 50u
+        /** The largest page the storage gives; used while a search goes through the history. */
+        private const val SEARCH_PAGE_SIZE = 200u
     }
 
     private val appContext: Context = application.applicationContext
+    val appearance = AppearanceStore(appContext)
+    val images = ImageLoader(appContext.contentResolver)
+    private val parsedMessages = ConcurrentHashMap<String, ParsedMessage>()
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
@@ -408,23 +424,91 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
     }
 
-    fun loadOlderMessages() {
-        val oldestId = _uiState.value.messages.firstOrNull()?.msgId ?: return
+    /** Text of a message with its formats, computed once: messages never change. */
+    fun parsed(msg: MessageDto): ParsedMessage =
+        parsedMessages.getOrPut(msg.msgId) { ParsedMessage(msg) }
+
+    /** Loads a page of older messages, or all of them if [all] (a search covers everything). */
+    fun loadOlderMessages(all: Boolean = false) {
+        val before = _uiState.getAndUpdate { it.copy(isLoadingHistory = true, historyFailed = false) }
+        if (before.isLoadingHistory) return
+        val pageSize = if (all) SEARCH_PAGE_SIZE else PAGE_SIZE
         viewModelScope.launch(Dispatchers.IO) {
-            val activeNode = node ?: return@launch
             try {
-                val older = activeNode.listMessages(beforeMsgId = oldestId, limit = PAGE_SIZE)
-                _uiState.update { state ->
-                    val existingIds = state.messages.mapTo(HashSet()) { it.msgId }
-                    val uniqueOlder = older.filterNot { it.msgId in existingIds }
-                    state.copy(
-                        messages = uniqueOlder + state.messages,
-                        hasMoreHistory = older.size >= PAGE_SIZE.toInt()
-                    )
-                }
+                do {
+                    val activeNode = node ?: break
+                    val oldestId = _uiState.value.messages.firstOrNull()?.msgId ?: break
+                    val older = activeNode.listMessages(beforeMsgId = oldestId, limit = pageSize)
+                    val more = older.size >= pageSize.toInt()
+                    _uiState.update { state ->
+                        val existingIds = state.messages.mapTo(HashSet()) { it.msgId }
+                        val uniqueOlder = older.filterNot { it.msgId in existingIds }
+                        state.copy(messages = uniqueOlder + state.messages, hasMoreHistory = more)
+                    }
+                } while (all && more && isActive)
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(errorMessage = formatError("No se pudieron cargar mensajes anteriores", t))
+                    it.copy(
+                        historyFailed = true,
+                        errorMessage = formatError("No se pudieron cargar mensajes anteriores", t)
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isLoadingHistory = false) }
+            }
+        }
+    }
+
+    fun receiveShare(intent: Intent) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val share = IncomingShares.read(appContext, intent, ::resolveDisplayName) ?: return@launch
+            _uiState.update {
+                // Files need a confirmation; text only goes to the message field, still unsent.
+                if (share.files.isEmpty()) it.copy(sharedText = share.text) else it.copy(incomingShare = share)
+            }
+        }
+    }
+
+    fun discardShare() {
+        _uiState.update { it.copy(incomingShare = null) }
+    }
+
+    fun consumeSharedText() {
+        _uiState.update { it.copy(sharedText = null) }
+    }
+
+    fun confirmShare() {
+        val share = _uiState.getAndUpdate { it.copy(incomingShare = null) }.incomingShare ?: return
+        if (share.text != null) _uiState.update { it.copy(sharedText = share.text) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeNode = node ?: return@launch
+            _uiState.update { it.copy(isSendingAttachment = true) }
+            val problems = mutableListOf<String>()
+            try {
+                for (file in share.files) {
+                    try {
+                        val copy = IncomingShares.copyToDownloads(appContext, file)
+                        val dto = activeNode.sendAttachment(
+                            sourceLocator = copy.toString(),
+                            originalName = file.name,
+                            mimeType = runCatching { appContext.contentResolver.getType(copy) }.getOrNull(),
+                            caption = null
+                        )
+                        eventListener.onMessageAdded(dto)
+                    } catch (t: Throwable) {
+                        problems += formatError("«${file.name}»", t)
+                    }
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        isSendingAttachment = false,
+                        errorMessage = if (problems.isEmpty()) {
+                            it.errorMessage
+                        } else {
+                            "No se pudo enviar " + problems.joinToString("; ")
+                        }
+                    )
                 }
             }
         }

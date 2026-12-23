@@ -37,11 +37,11 @@ Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
 
 **PC con celular o tablet (recomendado, con código QR):**
 1. Conecta ambos al **mismo Wi-Fi** y deja la app **abierta en los dos**.
-2. En el PC pulsa **Emparejar** y luego **Iniciar emparejamiento (60 s)**. Aparece un código QR.
-3. En Android toca **Emparejar → Escanear código QR** y apunta al QR del PC. Solo Android puede escanear; un PC no.
+2. En el PC pulsa **Emparejar** (si ya tienes equipos, haz clic en sus nombres, arriba) y luego **Iniciar emparejamiento (60 s)**. Aparece un código QR.
+3. En Android toca **Emparejar un equipo** (o el estado, bajo el título) **→ Escanear código QR** y apunta al QR del PC. Solo Android puede escanear; un PC no.
 4. Aparece un código de **6 dígitos** en ambas pantallas. Si es idéntico, pulsa **Coincide, emparejar** en los dos antes de 30 segundos.
 
-**Android con Android:** en uno toca **Emparejar → Generar QR y código (60 s)** y escanéalo con el otro.
+**Android con Android:** en uno abre la misma pantalla, toca **Generar QR y código (60 s)** y escanéalo con el otro.
 
 **PC con PC (código manual):** en uno pulsa **Emparejar → Iniciar emparejamiento (60 s)**. En el otro pulsa **Emparejar** y, en la sección 2, escribe la dirección y el código de 8 caracteres que muestra el primero. Usa este modo solo si no puedes escanear el QR, y compara siempre los 6 dígitos.
 
@@ -61,6 +61,15 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 ### 6. Desinstalar
 - **Windows:** borra la carpeta del programa. Tu historial, tus claves y tus emparejamientos quedan en `%LOCALAPPDATA%\TransferenciaLocal`; borra también esa carpeta si quieres eliminarlos.
 - **Android:** desinstala la app; se borran su historial y sus claves. Los archivos de `Descargas` se conservan.
+
+### 7. Usarla a tu gusto
+- **Temas:** en **Ajustes** eliges tema claro, oscuro o el del sistema, y una paleta para el día y otra para la noche (Catppuccin, Dracula, Everforest, Gruvbox Material, Monokai, Nord, One, Tokyo Night, Solarized, Vesper y la original). También puedes ajustar tus propios colores. Se guarda en cada dispositivo.
+- **Tamaño de lectura:** dos dedos sobre el chat en Android; `Ctrl` y la rueda, `Ctrl` `+`, `Ctrl` `−` o `Ctrl` `0` en Windows. El texto se reacomoda al ancho de la pantalla.
+- **Buscar:** la lupa (o `Ctrl` `F`) busca en todo el historial, sin importar mayúsculas ni tildes, y puede mostrar solo enlaces o solo archivos.
+- **Imágenes:** las PNG y JPEG se ven en el chat. Tócalas para abrirlas y acercarte a un detalle.
+- **Texto con formato:** se muestran títulos (`# `), listas (`- `), citas (`> `), `**negrita**`, `*cursiva*` y código entre acentos graves. Al copiar obtienes siempre el texto original.
+- **Compartir desde Android:** en la galería, el navegador u otra app toca **Compartir → Transferencia Local**. Antes de enviar un archivo te pide confirmarlo, y guarda una copia en `Descargas`.
+- **Copiar en Android:** mantén presionado un mensaje.
 
 ---
 

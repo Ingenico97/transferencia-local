@@ -1905,11 +1905,34 @@ mod tests {
         use windows::core::{HSTRING, PWSTR};
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
         use windows::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
             SDDL_REVISION_1, SE_FILE_OBJECT,
         };
         use windows::Win32::Security::{
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // Both sides are written by Windows, which shortens some accounts (`LA`, the built-in
+        // administrator).
+        let as_text = |descriptor: PSECURITY_DESCRIPTOR| {
+            let mut text = PWSTR::null();
+            // SAFETY: Windows allocates both, which are read while valid and freed once.
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    parts,
+                    &mut text,
+                    None,
+                )
+                .unwrap();
+                let rules = text.to_string().unwrap();
+                let _ = LocalFree(HLOCAL(text.0.cast()));
+                let _ = LocalFree(HLOCAL(descriptor.0));
+                rules
+            }
         };
 
         let dir = TempDir::new().unwrap();
@@ -1919,11 +1942,11 @@ mod tests {
         write_token(&path, &new_token()).unwrap();
         assert!(is_token(&fs::read_to_string(&path).unwrap()));
 
-        let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let mut text = PWSTR::null();
-        // SAFETY: Windows allocates both results, which are read while valid and freed once.
-        let rules = unsafe {
+        let sid = current_user_sid().unwrap();
+        let mut real = PSECURITY_DESCRIPTOR::default();
+        let mut expected = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the strings outlive the calls, and `as_text` frees each result once.
+        unsafe {
             GetNamedSecurityInfoW(
                 &HSTRING::from(path.as_path()),
                 SE_FILE_OBJECT,
@@ -1932,25 +1955,19 @@ mod tests {
                 None,
                 None,
                 None,
-                &mut descriptor,
+                &mut real,
             )
             .ok()
             .unwrap();
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(format!("O:{sid}D:P(A;;FA;;;{sid})")),
                 SDDL_REVISION_1,
-                parts,
-                &mut text,
+                &mut expected,
                 None,
             )
             .unwrap();
-            let rules = text.to_string().unwrap();
-            let _ = LocalFree(HLOCAL(text.0.cast()));
-            let _ = LocalFree(HLOCAL(descriptor.0));
-            rules
-        };
-        let sid = current_user_sid().unwrap();
-        assert_eq!(rules, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        }
+        assert_eq!(as_text(real), as_text(expected));
     }
 
     #[tokio::test(flavor = "multi_thread")]

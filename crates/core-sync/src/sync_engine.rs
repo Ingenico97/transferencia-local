@@ -53,6 +53,9 @@ const NETWORK_FAILURES_BEFORE_NOTICE: u32 = 3;
 /// Messages that arrive together are confirmed together.
 const ACK_DELAY: Duration = Duration::from_millis(250);
 const NOT_YET_RECHECK: Duration = Duration::from_secs(60);
+/// How long a connected peer may take to answer before its connection is considered dead.
+const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVENESS_PROBE_STEP: Duration = Duration::from_millis(50);
 
 fn network_retry_delay(failures: u32) -> Duration {
     Duration::from_secs(1u64 << failures.min(6)).min(Duration::from_secs(60))
@@ -256,6 +259,8 @@ struct ActivePeerSession {
     is_v2: bool,
     /// Wakes the task that confirms to this peer what we have received.
     ack: Arc<Notify>,
+    /// A task is already checking whether this peer still answers.
+    probing: Arc<AtomicBool>,
 }
 
 /// The single task responsible for fetching one attachment.
@@ -1530,6 +1535,7 @@ impl EngineCore {
 
                 if is_trusted && self.should_initiate_outbound(&peer_id) {
                     self.try_dial_peer_if_running(peer_id, sync_addr).await;
+                    self.check_moved_peer(peer_id, sync_addr).await;
                 }
             }
             DiscoveryEvent::PeerRemoved { device_id } => {
@@ -1556,6 +1562,59 @@ impl EngineCore {
         };
         self.spawn_outbound_dial(endpoint, peer_id, addr, shutdown_rx)
             .await;
+    }
+
+    /// A connected peer is announced at another address: it may have restarted without its goodbye
+    /// reaching us. Find out now instead of waiting for `MAX_IDLE_TIMEOUT`, and dial it if so.
+    async fn check_moved_peer(self: &Arc<Self>, peer_id: DeviceId, addr: SocketAddr) {
+        let (conn, control_tx, probing) = {
+            let peers = self.active_peers.lock().await;
+            let Some(session) = peers.get(&peer_id) else { return };
+            if session.conn.close_reason().is_some() || session.conn.remote_address() == addr {
+                return;
+            }
+            if session.probing.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            (
+                session.conn.clone(),
+                session.control_tx.clone(),
+                Arc::clone(&session.probing),
+            )
+        };
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            if !core.peer_answers(&conn, &control_tx).await {
+                conn.close(VarInt::from_u32(0), b"peer stopped answering");
+                core.try_dial_peer_if_running(peer_id, addr).await;
+            }
+            probing.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// `true` if anything arrives through `conn` shortly after sending the peer something it must
+    /// acknowledge. A peer that vanished without a goodbye otherwise looks connected for up to
+    /// `MAX_IDLE_TIMEOUT`.
+    async fn peer_answers(&self, conn: &Connection, control_tx: &mpsc::Sender<ControlMessage>) -> bool {
+        let received_before = conn.stats().udp_rx.datagrams;
+        // Harmless for any version: it only repeats what this device already has. If the channel is
+        // full, the messages already waiting in it serve the same purpose.
+        if let Ok(vv) = self.read_capped_version_vector().await {
+            let _ = control_tx.try_send(ControlMessage::DeltaRequest { from_vector: vv });
+        }
+        let deadline = tokio::time::Instant::now() + LIVENESS_PROBE_TIMEOUT;
+        loop {
+            if conn.close_reason().is_some() {
+                return false;
+            }
+            if conn.stats().udp_rx.datagrams > received_before {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(LIVENESS_PROBE_STEP).await;
+        }
     }
 
     async fn connect_known_offline_peers(
@@ -1795,14 +1854,28 @@ impl EngineCore {
         let delta_in_flight = Arc::new(AtomicBool::new(false));
         let stable_id = conn.stable_id();
         let ack = Arc::new(Notify::new());
-        {
+        loop {
             let mut peers = self.active_peers.lock().await;
             if let Some(existing) = peers.get(&peer_id) {
                 if existing.conn.close_reason().is_none() {
                     if existing.is_canonical && !is_canonical {
-                        // Existing canonical connection wins; close this non-canonical duplicate.
-                        conn.close(VarInt::from_u32(0), b"tie-breaker duplicate");
-                        return;
+                        // Normally a duplicate of two simultaneous dials, and the canonical one
+                        // wins. But the peer may be back after vanishing without a goodbye: then
+                        // the existing connection is dead and must not block the new one.
+                        let old_conn = existing.conn.clone();
+                        let old_control = existing.control_tx.clone();
+                        drop(peers);
+                        let old_alive = tokio::select! {
+                            // The peer itself discarded the duplicate.
+                            _ = conn.closed() => return,
+                            alive = self.peer_answers(&old_conn, &old_control) => alive,
+                        };
+                        if old_alive {
+                            conn.close(VarInt::from_u32(0), b"tie-breaker duplicate");
+                            return;
+                        }
+                        old_conn.close(VarInt::from_u32(0), b"peer stopped answering");
+                        continue;
                     }
                     // Either new connection is canonical or same-side reconnect: replace old.
                     existing
@@ -1818,8 +1891,10 @@ impl EngineCore {
                     is_canonical,
                     is_v2,
                     ack: Arc::clone(&ack),
+                    probing: Arc::new(AtomicBool::new(false)),
                 },
             );
+            break;
         }
 
         if let Ok(mut online) = self.online_peer_ids.write() {
@@ -2067,6 +2142,9 @@ impl EngineCore {
             }
         }
 
+        // The peer may have ended only the control stream, its goodbye being lost. Close our side
+        // too, or a download still waiting on this connection would hang until `stall_timeout`.
+        conn.close(VarInt::from_u32(0), b"session ended");
         writer_task.abort();
         ack_task.abort();
         blob_accept_task.abort();

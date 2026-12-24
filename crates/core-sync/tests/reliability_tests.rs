@@ -11,7 +11,8 @@ use common::*;
 use core_storage::{AttachmentMeta, BlobState, Storage};
 use core_sync::{
     build_pairing_server_config, build_sync_client_config, build_sync_server_config,
-    generate_ed25519_identity, read_frame, write_frame, BlobRequest, EngineEvent, PairingMessage,
+    generate_ed25519_identity, read_frame, write_frame, BlobRequest, ControlMessage, EngineEvent,
+    PairingMessage,
     TransferConfig, TransferManager, TrustStore, FIXED_SNI,
 };
 use quinn::Endpoint;
@@ -310,6 +311,125 @@ async fn interrupted_download_resumes_on_reconnect() {
     assert!(reads.load(Ordering::SeqCst) > 1 << 20, "must resume, not restart");
     a.engine.stop().await;
     b.engine.stop().await;
+}
+
+/// Two paired nodes connected through a relay. The first one has the smaller id: it is the one
+/// that dials, and the connections it starts win over those of the other.
+async fn connect_through_relay() -> (TestNode, TestNode, UdpRelay) {
+    let a = TestNode::new("Relay-A");
+    let b = TestNode::new("Relay-B");
+    a.engine.start().await.unwrap();
+    b.engine.start().await.unwrap();
+    pair_nodes_via_qr(&a, &b).await;
+    restart_disconnected(&[&a, &b]).await;
+    let (dialer, other) = if a.device_id() < b.device_id() { (a, b) } else { (b, a) };
+    let relay = UdpRelay::between(dialer.sync_addr(), other.sync_addr()).await;
+    announce(&dialer, &other, relay.addr).await;
+    wait_online(&dialer, Duration::from_secs(10)).await;
+    wait_online(&other, Duration::from_secs(10)).await;
+    (dialer, other, relay)
+}
+
+/// `gone` disappears without its goodbye arriving, so `stays` still believes it is connected.
+async fn vanish_and_restart(gone: &TestNode, stays: &TestNode, relay: &UdpRelay) {
+    relay.cut();
+    gone.engine.stop().await;
+    gone.engine.start().await.unwrap();
+    assert!(
+        stays.engine.list_peers().await.unwrap().iter().any(|p| p.online),
+        "the test needs the goodbye to be lost"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_back_at_another_address_after_a_lost_goodbye_is_dialed_again() {
+    let (dialer, other, relay) = connect_through_relay().await;
+    vanish_and_restart(&other, &dialer, &relay).await;
+    announce(&dialer, &other, other.sync_addr()).await;
+    wait_online(&other, Duration::from_secs(15)).await;
+    other.engine.send_text("de vuelta".into()).await.unwrap();
+    wait_until_message_count(&dialer, 1, Duration::from_secs(5)).await;
+    dialer.engine.stop().await;
+    other.engine.stop().await;
+}
+
+/// The device that should dial knows nothing: the returning one has to get in by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_back_after_a_lost_goodbye_is_not_rejected_as_a_duplicate() {
+    let (dialer, other, relay) = connect_through_relay().await;
+    vanish_and_restart(&other, &dialer, &relay).await;
+    announce(&other, &dialer, dialer.sync_addr()).await;
+    // Queued before connecting, so that only a session that lasts can deliver it.
+    other.engine.send_text("de vuelta".into()).await.unwrap();
+    wait_until_message_count(&dialer, 1, Duration::from_secs(30)).await;
+    dialer.engine.stop().await;
+    other.engine.stop().await;
+}
+
+/// A second address for a peer that is fine must not cost it its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connected_peer_announced_at_another_address_stays_connected() {
+    let (dialer, other, _relay) = connect_through_relay().await;
+    let mut rx = dialer.engine.subscribe();
+    announce(&dialer, &other, other.sync_addr()).await;
+    let went_offline = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::PeerStatusChanged { .. }) = rx.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(went_offline.is_err(), "a healthy connection was replaced");
+    dialer.engine.stop().await;
+    other.engine.stop().await;
+}
+
+/// Only the end of the control stream arrives, not the goodbye: a download waiting on that
+/// connection must end with it instead of hanging until its own timeout.
+#[tokio::test]
+async fn download_does_not_outlive_the_control_stream() {
+    let a = TestNode::new("Eof-A");
+    let b = TestNode::new("Eof-B");
+    a.engine.start().await.unwrap();
+    b.engine.start().await.unwrap();
+    pair_nodes_via_qr(&a, &b).await;
+    b.engine.stop().await;
+    send_file(&b, "colgado.bin", &sample_data(6, 1 << 20)).await;
+    let (record, _) = b.engine.list_messages(None, 1).await.unwrap().remove(0);
+
+    let ident = b.engine.storage().get_or_init_identity("Eof-B").unwrap();
+    let trust = Arc::new(TrustStore::new());
+    trust.upsert_trusted(a.device_id(), a.engine.local_info().cert_sha256);
+    let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(
+        build_sync_client_config(
+            ident.identity_cert_der.as_deref().unwrap(),
+            ident.identity_key_pkcs8.as_deref().unwrap(),
+            trust,
+        )
+        .unwrap(),
+    );
+    let conn = ep.connect(a.sync_addr(), FIXED_SNI).unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ControlMessage::Hello {
+        device_id: b.device_id(),
+        display_name: "Eof-B".into(),
+        version_vector: vec![],
+    };
+    write_frame(&mut send, &hello).await.unwrap();
+    let _: ControlMessage = read_frame(&mut recv).await.unwrap();
+    write_frame(&mut send, &ControlMessage::NewMessage(record)).await.unwrap();
+    // Take the request for the file and never answer it.
+    let _request = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
+        .await
+        .expect("the file was never requested")
+        .unwrap();
+    send.finish().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the connection was left open");
+    a.engine.stop().await;
 }
 
 #[tokio::test]

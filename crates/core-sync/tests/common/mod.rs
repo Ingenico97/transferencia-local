@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -413,4 +413,56 @@ pub fn sample_data(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[2] ^ seed)
         .collect()
+}
+
+/// Forwards UDP between two nodes that only know each other by its address, until it is cut.
+/// Cutting it is how a goodbye gets lost: neither side learns that the other one is gone.
+pub struct UdpRelay {
+    pub addr: SocketAddr,
+    cut: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UdpRelay {
+    pub async fn between(a: SocketAddr, b: SocketAddr) -> Self {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let is_cut = Arc::clone(&cut);
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                // Windows reports here that an earlier datagram found nobody listening.
+                let Ok((len, from)) = socket.recv_from(&mut buf).await else { continue };
+                if is_cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let to = if from == a { b } else { a };
+                let _ = socket.send_to(&buf[..len], to).await;
+            }
+        });
+        Self { addr, cut, task }
+    }
+
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for UdpRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Tell `node` that `peer` is reachable at `addr`.
+pub async fn announce(node: &TestNode, peer: &TestNode, addr: SocketAddr) {
+    node.engine
+        .inject_discovered_peer(DiscoveredPeer {
+            device_id: peer.device_id(),
+            display_name: None,
+            sync_addr: addr,
+            pair_addr: None,
+        })
+        .await;
 }

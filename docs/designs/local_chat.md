@@ -743,7 +743,7 @@ La v0.3.0 reemplaza dos límites de este documento, sin cambiar los mensajes del
 
 ## Puente local (HTTP en 127.0.0.1)
 
-Permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, `localchat/2` ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
+Desde la v0.4.0, permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, `localchat/2` ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
 
 ### Seguridad
 

@@ -25,6 +25,13 @@ uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
+# Puente local (HTTP solo en 127.0.0.1)
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde_json = "1"
+serde.workspace = true
+subtle.workspace = true
+rand.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Bandeja del sistema
@@ -41,7 +48,11 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Registry",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

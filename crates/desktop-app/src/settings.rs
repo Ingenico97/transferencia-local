@@ -12,6 +12,9 @@ use crate::theme::{self, Rgb, Seed, PALETTES};
 pub const SETTINGS_FILE: &str = "apariencia.txt";
 pub const ZOOM_MIN: u32 = 80;
 pub const ZOOM_MAX: u32 = 200;
+pub const DEFAULT_BRIDGE_PORT: u16 = 41721;
+/// Lower ports are reserved for system services.
+pub const MIN_BRIDGE_PORT: u16 = 1024;
 /// Id of the palette with the person's own colors.
 pub const OWN: &str = "propia";
 
@@ -35,6 +38,9 @@ pub struct Settings {
     pub notifications: bool,
     /// The person already knows where the window goes when it is closed.
     pub tray_explained: bool,
+    /// Other programs on this PC can read and send through the local bridge.
+    pub bridge_enabled: bool,
+    pub bridge_port: u16,
 }
 
 impl Default for Settings {
@@ -52,6 +58,8 @@ impl Default for Settings {
             close_to_tray: true,
             notifications: true,
             tray_explained: false,
+            bridge_enabled: false,
+            bridge_port: DEFAULT_BRIDGE_PORT,
         }
     }
 }
@@ -132,6 +140,12 @@ impl Settings {
                 "bandeja" => out.close_to_tray = value != "no",
                 "avisos" => out.notifications = value != "no",
                 "bandeja_explicada" => out.tray_explained = value == "si",
+                "puente" => out.bridge_enabled = value == "si",
+                "puente_puerto" => {
+                    if let Some(port) = parse_bridge_port(value) {
+                        out.bridge_port = port;
+                    }
+                }
                 "tamano" => {
                     if let Ok(v) = value.parse::<i64>() {
                         out.set_zoom(v);
@@ -168,9 +182,11 @@ impl Settings {
             ("bandeja", self.close_to_tray),
             ("avisos", self.notifications),
             ("bandeja_explicada", self.tray_explained),
+            ("puente", self.bridge_enabled),
         ] {
             out.push_str(&format!("{key}={}\n", if on { "si" } else { "no" }));
         }
+        out.push_str(&format!("puente_puerto={}\n", self.bridge_port));
         if let Some(path) = self.inbox.as_ref().and_then(|p| p.to_str()) {
             out.push_str(&format!("carpeta={path}\n"));
         }
@@ -189,6 +205,10 @@ impl Settings {
         }
         out
     }
+}
+
+pub fn parse_bridge_port(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|p| *p >= MIN_BRIDGE_PORT)
 }
 
 fn to_hex(c: Rgb) -> String {
@@ -269,6 +289,8 @@ mod tests {
         store.current.inbox = Some(dir.path().join("Recibidos de Ñuñoa = 1"));
         store.current.close_to_tray = false;
         store.current.tray_explained = true;
+        store.current.bridge_enabled = true;
+        store.current.bridge_port = 50_123;
         store.save_if_changed();
         assert!(!store.is_dirty());
         assert_eq!(SettingsStore::load(dir.path()).current, store.current);
@@ -283,6 +305,11 @@ mod tests {
         assert_eq!(s.light.palette, "original", "Vesper has no light variant");
         assert_eq!(s.dark.palette, "original", "own colors were unreadable");
         assert_eq!(s.zoom, ZOOM_MAX);
+        for text in ["", "puente=quizas\npuente_puerto=80", "puente_puerto=99999", "puente_puerto=x"] {
+            let s = Settings::parse(text);
+            assert!(!s.bridge_enabled, "off unless it was turned on");
+            assert_eq!(s.bridge_port, DEFAULT_BRIDGE_PORT);
+        }
         assert_eq!(Settings::parse("colores_dia=ñandu1 a b").light.own, None);
     }
 }

@@ -1336,6 +1336,65 @@ fn deleted_message_leaves_no_content_and_no_gap() {
 }
 
 #[test]
+fn forward_reading_pages_without_losses_or_repeats() {
+    let (_dir, storage) = open_temp_storage();
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let body = MessageBody::Text {
+            content: format!("mensaje {n}"),
+        };
+        ids.push(storage.insert_local_message(body).unwrap().msg_id);
+    }
+    storage.delete_message(&ids[2]).unwrap().unwrap();
+    let after = |cursor, limit| {
+        storage
+            .list_messages_after(cursor, limit)
+            .unwrap()
+            .iter()
+            .map(|m| m.msg_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(after(None, 2), [ids[0], ids[1]]);
+    assert_eq!(after(Some(ids[1]), 2), [ids[3], ids[4]], "salta el borrado");
+    assert_eq!(after(Some(ids[2]), 1), [ids[3]], "un borrado sirve de cursor");
+    assert!(after(Some(ids[4]), 10).is_empty());
+    assert!(matches!(
+        storage.list_messages_after(Some([9; 16]), 10),
+        Err(StorageError::NotFound)
+    ));
+
+    let me = storage.get_or_init_identity("PC").unwrap().device_id;
+    let page = storage.list_messages_by_origin_after(&me, 1, 2).unwrap();
+    assert_eq!(page.iter().map(|m| m.origin_seq).collect::<Vec<_>>(), [2, 3]);
+    assert!(page[1].is_deleted(), "el borrado se informa para poder avanzar");
+    let rest = storage.list_messages_by_origin_after(&me, 3, 200).unwrap();
+    assert_eq!(rest.iter().map(|m| m.origin_seq).collect::<Vec<_>>(), [4, 5]);
+    for seq in [5, u64::MAX] {
+        assert!(storage.list_messages_by_origin_after(&me, seq, 200).unwrap().is_empty());
+    }
+}
+
+/// Un mensaje escrito sin conexión llega después que otros más nuevos: por `msg_id` quedaría atrás,
+/// por secuencia de origen no.
+#[test]
+fn late_offline_message_is_found_by_origin_sequence() {
+    let (_dir, storage) = open_temp_storage();
+    let mine = storage
+        .insert_local_message(MessageBody::Text {
+            content: "desde el PC".into(),
+        })
+        .unwrap();
+    let late = remote_text(7, 1, mine.created_at_ms - 60_000, "sin conexión");
+    storage.insert_remote_message(&late).unwrap();
+
+    assert!(storage.list_messages_after(Some(mine.msg_id), 10).unwrap().is_empty());
+    let found = storage
+        .list_messages_by_origin_after(&late.origin_device, 0, 10)
+        .unwrap();
+    assert_eq!(found, [late]);
+}
+
+#[test]
 fn deletions_stay_local_when_both_copies_meet() {
     let (_dir, storage) = open_temp_storage();
     let original = remote_text(7, 1, 1_700_000_000_000, "hola");

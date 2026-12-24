@@ -78,6 +78,37 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **En Windows:** pega con `Ctrl` `V` capturas y archivos copiados del Explorador, o arrástralos a la ventana; verás una vista previa antes de enviarlos. `Enter` envía, `Shift` `Enter` baja de línea y `Esc` cierra lo que esté abierto.
 - **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes** y lo ven todos.
 
+### 8. Conectar otros programas del PC (puente local)
+Otros programas de tu PC, como TradingRough, pueden enviar mensajes y archivos al chat y leer lo que respondes desde Android. Viene apagado.
+
+1. En Windows abre **Ajustes → Puente local** y activa **Permitir que otros programas usen el chat**. Si el puerto `41721` está ocupado, escribe otro.
+2. Pulsa **Copiar token** (la contraseña del puente) y pégalo en el programa. También está en `%LOCALAPPDATA%\TransferenciaLocal\bridge_token`.
+3. Si crees que alguien más lo tiene, pulsa **Cambiar token**: el anterior deja de servir de inmediato.
+
+Ejemplo en PowerShell:
+
+```powershell
+$token = Get-Content "$env:LOCALAPPDATA\TransferenciaLocal\bridge_token"
+$h = @{ Authorization = "Bearer $token" }
+$url = "http://127.0.0.1:41721"
+
+# Enviar un mensaje (en Windows PowerShell 5.1 hay que convertirlo a UTF-8 para no perder las tildes)
+$body = [Text.Encoding]::UTF8.GetBytes((@{ text = "**Señal** de compra" } | ConvertTo-Json))
+Invoke-RestMethod "$url/messages" -Method Post -Headers $h -ContentType "application/json" -Body $body
+
+# Enviar una imagen
+$body = [Text.Encoding]::UTF8.GetBytes((@{ path = "C:\graficos\eurusd.png"; caption = "EUR/USD" } | ConvertTo-Json))
+Invoke-RestMethod "$url/files" -Method Post -Headers $h -ContentType "application/json" -Body $body
+
+# Leer lo nuevo de un equipo Android
+$android = (Invoke-RestMethod "$url/health" -Headers $h).peers[0]
+$desde = $android.last_origin_seq   # guárdalo: es el punto desde donde seguir
+$r = Invoke-RestMethod "$url/messages?origin_device=$($android.device_id)&after_origin_seq=$desde" -Headers $h
+$desde = $r.next_after_origin_seq
+```
+
+El detalle de cada dirección, los errores y cómo consultar sin perder ni repetir mensajes está en [docs/designs/local_chat.md](docs/designs/local_chat.md#puente-local-http-en-127001).
+
 ---
 
 ## Privacidad y seguridad
@@ -86,6 +117,7 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Aislado incluso en Wi-Fi compartido:** el canal de sincronización usa **mTLS con certificados fijados** sobre QUIC (`quinn` + `rustls`). Cualquier otro equipo en tu misma red (incluso si instala esta misma app) es rechazado en el *handshake* TLS salvo que tú actives el emparejamiento de 60 s y confirmes el código de 6 dígitos en tu pantalla. *(Por mDNS en la LAN solo se anuncia el nombre del equipo y el puerto UDP para descubrirse; nunca mensajes, nombres de archivos ni claves.)*
 - **Cero nube y cero caché duplicado:** los mensajes se guardan solo localmente en `redb`, los archivos se verifican con `BLAKE3` en streaming (`64 KiB` por chunk) con reanudación `.part`, y en Android `allowBackup` está deshabilitado para no subir tu base ni claves a Google Drive.
 - **Controles de seguridad incluidos:** saneamiento estricto de nombres de archivo contra *path traversal*, validación de enlaces (`http`/`https` únicamente), apertura directa en Windows solo para tipos de archivo seguros y marca de *archivo llegado desde otro equipo* (Mark of the Web) en todo lo recibido.
+- **Puente local apagado por defecto:** si lo activas, atiende solo a programas de este mismo PC (`127.0.0.1`), nunca a la red ni a páginas web, y exige un token que solo tu usuario de Windows puede leer. Cualquier programa que tenga ese token puede leer todo el chat y enviar en tu nombre, incluidos archivos de tu PC.
 - **Código QR recomendado:** el QR lleva una clave aleatoria de 128 bits que autentica a los dos equipos. El código manual es más corto; está reforzado contra intentos de adivinarlo, pero su seguridad depende de que compares los 6 dígitos.
 
 ---

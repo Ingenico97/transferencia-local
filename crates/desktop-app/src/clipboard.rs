@@ -132,6 +132,18 @@ pub fn encode_rgba_to_staging_png(
     })
 }
 
+/// Copy something secret without leaving it in the Windows clipboard history or its cloud copy.
+pub fn copy_secret(text: &str) -> Result<(), arboard::Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    let set = clipboard.set();
+    #[cfg(windows)]
+    let set = {
+        use arboard::SetExtWindows;
+        set.exclude_from_history().exclude_from_cloud()
+    };
+    set.text(text)
+}
+
 fn read_files(clipboard: &mut arboard::Clipboard) -> Option<Vec<PathBuf>> {
     clipboard
         .get()

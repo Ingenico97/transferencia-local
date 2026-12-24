@@ -2,8 +2,11 @@
 
 use egui::{vec2, Button, Color32, RichText, Sense, Stroke, Theme, ThemePreference, Ui, WidgetInfo, WidgetType};
 
+use crate::bridge::BridgeStatus;
 use crate::icons::{icon_button, Icon};
-use crate::settings::{palette_seed, Settings, OWN, ZOOM_MAX, ZOOM_MIN};
+use crate::settings::{
+    palette_seed, parse_bridge_port, Settings, MIN_BRIDGE_PORT, OWN, ZOOM_MAX, ZOOM_MIN,
+};
 use crate::theme::{bold, contrast, Colors, Seed, PALETTES};
 
 pub enum PanelAction {
@@ -14,6 +17,8 @@ pub enum PanelAction {
     DefaultInbox,
     Rename,
     WindowsNotifications,
+    CopyBridgeToken,
+    RotateBridgeToken,
 }
 
 /// Data shown under "Más".
@@ -25,6 +30,7 @@ pub struct PanelInfo {
     pub notifications_blocked: bool,
     pub device: String,
     pub sync_port: u16,
+    pub bridge: BridgeStatus,
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -160,6 +166,72 @@ fn row(ui: &mut Ui, title: &str, detail: &str, button: Option<&str>) -> bool {
     clicked
 }
 
+/// Text field that only changes the port when the person finishes typing a valid one.
+fn port_field(ui: &mut Ui, port: &mut u16) {
+    let id = ui.id().with("bridge_port");
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| port.to_string());
+    let label = ui.label("Puerto");
+    let field = egui::TextEdit::singleline(&mut text)
+        .id(id.with("field"))
+        .char_limit(5)
+        .desired_width(64.0);
+    let r = ui.add(field).labelled_by(label.id);
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        if parse_bridge_port(&text).is_none() {
+            let c = Colors::get(ui.ctx());
+            let note = format!("De {MIN_BRIDGE_PORT} a {}", u16::MAX);
+            ui.label(RichText::new(note).size(12.5).color(c.warn));
+        }
+    } else {
+        if let Some(new) = parse_bridge_port(&text).filter(|_| r.lost_focus()) {
+            *port = new;
+        }
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+fn bridge(ui: &mut Ui, settings: &mut Settings, status: &BridgeStatus) -> Option<PanelAction> {
+    let c = Colors::get(ui.ctx());
+    let mut action = None;
+    section(ui, "Puente local");
+    ui.checkbox(&mut settings.bridge_enabled, "Permitir que otros programas usen el chat");
+    ui.label(
+        RichText::new(
+            "Solo desde este PC. Un programa que tenga el token puede leer todo el chat y enviar \
+             mensajes y archivos.",
+        )
+        .size(12.5)
+        .color(c.muted),
+    );
+    ui.horizontal(|ui| port_field(ui, &mut settings.bridge_port));
+    let (text, color) = match status {
+        BridgeStatus::Off => ("Apagado".to_owned(), c.muted),
+        BridgeStatus::Starting => ("Encendiendo…".to_owned(), c.muted),
+        BridgeStatus::On(port) => (format!("Activo en http://127.0.0.1:{port}"), c.ink),
+        BridgeStatus::Failed(reason) => (reason.clone(), c.error),
+    };
+    ui.label(RichText::new(text).size(12.5).color(color));
+    // Always there, so that the list does not jump when the bridge is turned on or off.
+    ui.add_enabled_ui(matches!(status, BridgeStatus::On(_)), |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Copiar token").clicked() {
+                action = Some(PanelAction::CopyBridgeToken);
+            }
+            if ui
+                .button("Cambiar token")
+                .on_hover_text("El actual deja de servir de inmediato.")
+                .clicked()
+            {
+                action = Some(PanelAction::RotateBridgeToken);
+            }
+        });
+    });
+    action
+}
+
 pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<PanelAction> {
     let mut action = None;
     ui.add_space(8.0);
@@ -278,6 +350,10 @@ pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<Pa
             );
             own_colors(ui, settings, theme);
 
+            if let Some(asked) = bridge(ui, settings, &info.bridge) {
+                action = Some(asked);
+            }
+
             section(ui, "Más");
             let about = format!(
                 "Versión {} · UDP {}",
@@ -287,4 +363,58 @@ pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<Pa
             row(ui, "Acerca de", &about, None);
         });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    fn frame(ctx: &egui::Context, port: &mut u16, events: Vec<Event>) {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| port_field(ui, port));
+        });
+    }
+
+    fn key(key: Key) -> Vec<Event> {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        vec![event(true), event(false)]
+    }
+
+    #[test]
+    fn port_changes_only_when_a_valid_one_is_finished() {
+        let ctx = egui::Context::default();
+        let mut port = 41_721;
+        let mut edit = |typed: &str| {
+            frame(&ctx, &mut port, vec![]);
+            frame(&ctx, &mut port, key(Key::Tab));
+            frame(&ctx, &mut port, key(Key::End));
+            for _ in 0..5 {
+                frame(&ctx, &mut port, key(Key::Backspace));
+            }
+            let before = port;
+            for c in typed.chars() {
+                frame(&ctx, &mut port, vec![Event::Text(c.into())]);
+                assert_eq!(port, before, "not while typing");
+            }
+            frame(&ctx, &mut port, key(Key::Enter));
+            frame(&ctx, &mut port, vec![]);
+            port
+        };
+        assert_eq!(edit("41735"), 41_735);
+        assert_eq!(edit("80"), 41_735, "too low");
+        assert_eq!(edit("99999"), 41_735, "too high");
+        assert_eq!(edit(""), 41_735);
+        assert_eq!(edit("50000"), 50_000);
+    }
 }

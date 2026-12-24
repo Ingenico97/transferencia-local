@@ -334,6 +334,7 @@ Dependencias exactas del workspace (`[workspace.dependencies]`):
     *   Base de datos: `%LOCALAPPDATA%\TransferenciaLocal\local_chat.redb`
     *   Staging `.part`: `%LOCALAPPDATA%\TransferenciaLocal\staging\<blake3_lower_hex>.part`
     *   Logs: `%LOCALAPPDATA%\TransferenciaLocal\logs\local_chat.log`
+    *   Token del puente local: `%LOCALAPPDATA%\TransferenciaLocal\bridge_token` (se crea al activarlo por primera vez)
     *   Buzón recibido: `dirs::document_dir().join("Transferencia local")` (respaldo si `document_dir()` devuelve `None`: `%USERPROFILE%\Transferencia local` con advertencia en UI)
 *   **Android:**
     *   Base de datos: `<context.filesDir>/local_chat.redb`
@@ -414,6 +415,8 @@ BlobState =
     *   `insert_local_message(&self, body: MessageBody) -> Result<MessageRecord, StorageError>`
     *   `insert_remote_message(&self, record: &MessageRecord) -> Result<InsertOutcome, StorageError>` (`Inserted` | `Duplicate` | `GapDetected { expected_seq: u64 }` | `OriginRevoked`)
     *   `list_messages(&self, before_msg_id: Option<[u8; 16]>, limit: usize) -> Result<Vec<MessageRecord>, StorageError>` (`before_msg_id` exclusivo, resultado cronológico ascendente, `limit` acotado a `1..=200`; si `before_msg_id` no existe retorna lista vacía)
+    *   `list_messages_after(&self, after_msg_id: Option<[u8; 16]>, limit: usize) -> Result<Vec<MessageRecord>, StorageError>` (hacia adelante, sin los borrados; un cursor desconocido es `NotFound`)
+    *   `list_messages_by_origin_after(&self, origin: &DeviceId, after_origin_seq: u64, limit: usize) -> Result<Vec<MessageRecord>, StorageError>` (por secuencia de origen, sin huecos; incluye los borrados)
     *   `delta_after(&self, remote_vv: &BTreeMap<DeviceId, u64>, max_bytes: usize, max_count: usize) -> Result<(Vec<MessageRecord>, bool), StorageError>` (usa `checked_add(1)` ante `u64::MAX`, orden ascendente por `origin_seq`)
     *   `version_vector(&self) -> Result<BTreeMap<DeviceId, u64>, StorageError>`
     *   `trusted_peers(&self) -> Result<Vec<TrustedPeer>, StorageError>` / `upsert_trusted_peer(&self, peer: &TrustedPeer) -> Result<(), StorageError>` (permite actualizar un `device_id` existente cuando `len == MAX_TRUSTED_PEERS`, error `TrustedPeersFull` para un nuevo par sobre el límite) / `update_peer_last_addr(&self, id: DeviceId, addr: &str) -> Result<(), StorageError>`
@@ -737,3 +740,45 @@ La v0.3.0 reemplaza dos límites de este documento, sin cambiar los mensajes del
 *   **Segundo plano en Android.** Un servicio en primer plano opcional (`connectedDevice`) mantiene el motor activo; el `ChatViewModel` vive en `TransferApp`, no en la pantalla.
 *   **Confirmaciones.** Tras recibir, un equipo envía un `DeltaRequest` con su vector de versiones. Quien no tiene nada nuevo no responde, y quien lo recibe sabe qué mensajes propios llegaron. Un archivo se da por entregado con `BlobAvailable`; si la conexión se corta justo antes, basta con que QUIC haya confirmado todos sus bytes. La v0.2.0 no confirma al recibir: su entrega se conoce al reconectarse.
 *   **Tablas nuevas**, que se crean al abrir una base anterior y que la v0.2.0 ignora: `peer_acks`, `blob_receipts`, `cancelled_blobs` y `nicknames`.
+
+## Puente local (HTTP en 127.0.0.1)
+
+Permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, `localchat/2` ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
+
+### Seguridad
+
+*   **Apagado por defecto** (`puente=no`, `puente_puerto=41721` en `apariencia.txt`; puerto entre 1024 y 65535). Escucha solo en `127.0.0.1`: no se anuncia por mDNS ni necesita reglas de firewall.
+*   **Controles, en este orden:** cabecera `Origin` presente (403), `Host` distinto de `127.0.0.1:<puerto>` o `localhost:<puerto>` (403), `POST` sin `Content-Type: application/json` (415) y `Authorization: Bearer <token>` ausente o incorrecto (401, comparación en tiempo constante). Los dos primeros impiden que una página web use el puente desde el navegador.
+*   **Token:** 32 bytes de `OsRng` en hexadecimal. El archivo nace con permisos solo para el usuario actual y sin herencia, y se reemplaza de una vez. Al cambiarlo, el anterior deja de servir de inmediato. Al copiarlo no queda en el historial del portapapeles de Windows, y `redact_log_text` lo oculta en los registros.
+*   **Límites:** 128 KiB por petición en `/messages` y 16 KiB en `/files`, 8 peticiones a la vez (la siguiente recibe 503) y 30 s para recibir una petición o responder una consulta. Un envío no se corta por tiempo ni porque el programa cuelgue, porque podría completarse igual y un reintento lo duplicaría.
+*   **Cierre:** el puente se detiene antes que `engine.stop()`, dentro de los mismos 3 s. Una copia a medias se cancela y no se envía.
+*   **Riesgo aceptado:** quien tenga el token puede leer todo el historial y enviar cualquier archivo local que el usuario pueda leer. Los programas que ya corren con ese usuario pueden leer el archivo del token.
+
+### Direcciones
+
+Las respuestas son JSON; los errores tienen la forma `{"error": "motivo"}`. Los campos y parámetros desconocidos se rechazan con 400.
+
+| Dirección | Uso |
+|---|---|
+| `GET /health` | `status`, `version`, `device_id`, `display_name`, `sync_port`, `last_origin_seq` y `peers` (`device_id`, `display_name`, `online`, `last_origin_seq`). |
+| `POST /messages` | `{"text": "…"}`, hasta 65536 bytes, con Markdown básico. Devuelve 201 y el mensaje. |
+| `POST /files` | `{"path": "C:\\…\\a.png", "caption": "…", "copy_to_inbox": true}`. Devuelve 201 y el mensaje. |
+| `GET /messages` | Lista mensajes. Filtros: `limit` (1 a 200; 50 si falta), `only_remote`, `origin_device` y `since_ms`. Cursores, solo uno a la vez: `after_origin_seq`, `after_id` o `before_id`. |
+
+Cada mensaje trae `msg_id`, `origin_device`, `origin_name`, `origin_seq`, `is_local`, `created_at_ms` y `type`: `text` (con `text`) o `file` (con `file`: `name`, `size_bytes`, `mime_type`, `blake3`, `caption`, `state`, `received_bytes` y `path`).
+
+### Consultar sin perder ni repetir mensajes
+
+1.  Con `GET /health`, tomar de `peers` el `device_id` de cada equipo Android. Para leer solo lo que llegue desde ahora, partir de su `last_origin_seq`; para leer todo, partir de `0`.
+2.  Repetir `GET /messages?origin_device=<device_id>&after_origin_seq=<n>`, guardando cada vez `next_after_origin_seq` como el nuevo `<n>`. Si `has_more` es `true`, volver a pedir de inmediato. `next_after_origin_seq` también avanza sobre los mensajes borrados, que no aparecen en la lista.
+3.  Hacerlo por separado para cada equipo.
+
+`after_id` y `since_ms` sirven para recorrer el historial, no para esperar respuestas: un mensaje escrito sin conexión llega con un `msg_id` y una fecha anteriores a otros ya leídos, y se perdería.
+
+Un mensaje con archivo llega antes que el archivo. Mientras `file.state` no sea `available`, `path` es `null`: hay que volver a pedir ese mensaje (`after_origin_seq=<origin_seq - 1>&limit=1`). Los otros estados son `pending`, `downloading`, `cancelled`, `unavailable_at_source`, `source_changed` y `missing` (estaba completo, pero ya no está en el disco).
+
+### Envío de archivos
+
+*   Con `copy_to_inbox` en `true` se envía una copia guardada en la carpeta de recibidos, así que el original se puede borrar o cambiar enseguida. Con `false` se comparte el original, que debe seguir en su lugar hasta que los demás equipos lo descarguen.
+*   Se rechazan con 400 las rutas relativas, de red (también las unidades asignadas, como `Z:`), de dispositivo, con flujos alternativos (`archivo:otro`) y las carpetas; con 403 los enlaces simbólicos, lo que en realidad está fuera de los discos del PC y los archivos internos de la app. Si el archivo no existe responde 404, si supera 4 GiB 413 y si falta espacio 507.
+*   Si otro programa tiene el archivo bloqueado responde **423**: basta con cerrarlo y reintentar.

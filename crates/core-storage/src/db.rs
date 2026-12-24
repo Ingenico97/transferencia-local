@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::Path;
 
 use rand::rngs::OsRng;
@@ -407,6 +408,65 @@ impl Storage {
         }
 
         records.reverse();
+        Ok(records)
+    }
+
+    /// Lista hasta `limit` mensajes (acotado a `1..=200`) estrictamente posteriores a `after_msg_id`,
+    /// en orden cronológico ascendente y sin los borrados; con `None`, desde el primero. Si
+    /// `after_msg_id` no existe devuelve `NotFound`: una lista vacía parecería «no hay novedades».
+    ///
+    /// Un mensaje escrito sin conexión llega con un `msg_id` anterior a otros ya leídos. Para no
+    /// perder ninguno hay que usar [`Self::list_messages_by_origin_after`].
+    pub fn list_messages_after(
+        &self,
+        after_msg_id: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let clamped_limit = limit.clamp(1, MAX_LIST_MESSAGES_LIMIT);
+        let read_txn = self.db.begin_read()?;
+        let messages = read_txn.open_table(MESSAGES_TABLE)?;
+
+        let mut records = Vec::with_capacity(clamped_limit);
+        match after_msg_id {
+            None => collect_visible(messages.iter()?, clamped_limit, &mut records)?,
+            Some(cursor) => {
+                if messages.get(&cursor)?.is_none() {
+                    return Err(StorageError::NotFound);
+                }
+                let later = (Bound::Excluded(cursor), Bound::Unbounded);
+                collect_visible(messages.range::<[u8; 16]>(later)?, clamped_limit, &mut records)?;
+            }
+        }
+        Ok(records)
+    }
+
+    /// Lista hasta `limit` mensajes (acotado a `1..=200`) escritos en `origin` con secuencia mayor
+    /// que `after_origin_seq`, en orden de secuencia. Las secuencias de un equipo llegan siempre sin
+    /// huecos, así que avanzar con la última recibida no pierde ni repite mensajes. Incluye los
+    /// borrados (ver [`MessageRecord::is_deleted`]) para que quien consulta también avance sobre ellos.
+    pub fn list_messages_by_origin_after(
+        &self,
+        origin: &DeviceId,
+        after_origin_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let clamped_limit = limit.clamp(1, MAX_LIST_MESSAGES_LIMIT);
+        let Some(first) = after_origin_seq.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let read_txn = self.db.begin_read()?;
+        let origin_index = read_txn.open_table(ORIGIN_INDEX_TABLE)?;
+        let messages = read_txn.open_table(MESSAGES_TABLE)?;
+
+        let mut records = Vec::new();
+        for entry in origin_index
+            .range((*origin, first)..=(*origin, u64::MAX))?
+            .take(clamped_limit)
+        {
+            let (_, msg_id) = entry?;
+            let raw = messages.get(&msg_id.value())?.ok_or(StorageError::NotFound)?;
+            records.push(decode_postcard_exact(raw.value())?);
+        }
         Ok(records)
     }
 

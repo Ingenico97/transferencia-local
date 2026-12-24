@@ -821,16 +821,40 @@ impl LocalChatEngine {
     ) -> Result<Vec<(MessageRecord, Option<LocalBlobEntry>)>, SyncError> {
         let storage = Arc::clone(&self.core.storage);
         tokio::task::spawn_blocking(move || {
-            let records = storage.list_messages(before_msg_id, limit)?;
-            let mut out = Vec::with_capacity(records.len());
-            for rec in records {
-                let blob = match &rec.body {
-                    MessageBody::Attachment(meta) => storage.get_blob(&meta.blake3)?,
-                    MessageBody::Text { .. } => None,
-                };
-                out.push((rec, blob));
-            }
-            Ok(out)
+            with_blobs(&storage, storage.list_messages(before_msg_id, limit)?)
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+    }
+
+    /// Like [`Self::list_messages`], but strictly after `after_msg_id` (`None`: from the first one).
+    /// An unknown cursor is an error, not an empty page.
+    pub async fn list_messages_after(
+        &self,
+        after_msg_id: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<(MessageRecord, Option<LocalBlobEntry>)>, SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || {
+            with_blobs(&storage, storage.list_messages_after(after_msg_id, limit)?)
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+    }
+
+    /// Messages written on `origin` after its sequence `after_origin_seq`, deleted ones included.
+    /// Sequences have no gaps, so following them neither loses nor repeats messages, even those
+    /// written offline that arrive late.
+    pub async fn list_messages_by_origin_after(
+        &self,
+        origin: DeviceId,
+        after_origin_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<(MessageRecord, Option<LocalBlobEntry>)>, SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || {
+            let records = storage.list_messages_by_origin_after(&origin, after_origin_seq, limit)?;
+            with_blobs(&storage, records)
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
@@ -1327,6 +1351,22 @@ impl LocalChatEngine {
     pub fn storage(&self) -> Arc<Storage> {
         Arc::clone(&self.core.storage)
     }
+}
+
+/// Pair each record with what is known here about its attachment.
+fn with_blobs(
+    storage: &Storage,
+    records: Vec<MessageRecord>,
+) -> Result<Vec<(MessageRecord, Option<LocalBlobEntry>)>, SyncError> {
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let blob = match &rec.body {
+            MessageBody::Attachment(meta) => storage.get_blob(&meta.blake3)?,
+            MessageBody::Text { .. } => None,
+        };
+        out.push((rec, blob));
+    }
+    Ok(out)
 }
 
 impl EngineCore {

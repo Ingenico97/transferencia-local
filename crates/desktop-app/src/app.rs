@@ -18,8 +18,9 @@ use egui::{Color32, Context, Id, Key, Modifiers, RichText, Ui};
 use tracing::{info, warn};
 
 use crate::background::{self, Tray};
+use crate::bridge::{BridgeController, BridgeStatus};
 use crate::clipboard::{
-    cleanup_clipboard_temp, is_ctrl_v_held, read_clipboard_beyond_text, read_clipboard_content,
+    cleanup_clipboard_temp, copy_secret, is_ctrl_v_held, read_clipboard_beyond_text, read_clipboard_content,
     ClipboardContent, PasteShortcut, PreparedClipboardImage,
 };
 use crate::chat_view::{show_reader, ChatAction, ChatInput, ChatView};
@@ -198,6 +199,8 @@ enum UiNotification {
 /// Active running application state once `LocalChatEngine` opened cleanly.
 struct RunningApp {
     engine: LocalChatEngine,
+    /// `None` only while the app is closing.
+    bridge: Option<BridgeController>,
     sink: Arc<DesktopBlobSink>,
     staging_dir: PathBuf,
     local_info: LocalInfo,
@@ -302,6 +305,7 @@ impl TransferenciaApp {
                     egui_ctx,
                     engine,
                     sink,
+                    config.data_dir,
                     config.staging_dir,
                     inbox_problem.map(|text| UiBanner {
                         kind: BannerKind::Warning,
@@ -337,6 +341,7 @@ impl TransferenciaApp {
         egui_ctx: Context,
         engine: LocalChatEngine,
         sink: Arc<DesktopBlobSink>,
+        data_dir: PathBuf,
         staging_dir: PathBuf,
         initial_banner: Option<UiBanner>,
     ) -> RunningApp {
@@ -422,8 +427,19 @@ impl TransferenciaApp {
             start_ctx.request_repaint();
         });
 
+        let bridge_ctx = egui_ctx.clone();
+        let bridge = BridgeController::new(
+            rt.handle(),
+            engine.clone(),
+            Arc::clone(&sink),
+            data_dir,
+            staging_dir.clone(),
+            move || bridge_ctx.request_repaint(),
+        );
+
         RunningApp {
             engine,
+            bridge: Some(bridge),
             sink,
             staging_dir,
             local_info,
@@ -474,6 +490,10 @@ impl eframe::App for TransferenciaApp {
         match &mut self.mode {
             AppMode::Running(app) => {
                 app.drain_notifications(&self.rt);
+                if let Some(bridge) = &app.bridge {
+                    let settings = &self.settings.current;
+                    bridge.set(settings.bridge_enabled.then_some(settings.bridge_port));
+                }
                 if background::is_hidden() {
                     // Nobody to draw for.
                     return;
@@ -521,12 +541,20 @@ impl eframe::App for TransferenciaApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save_if_changed();
-        if let AppMode::Running(app) = &self.mode {
+        if let AppMode::Running(app) = &mut self.mode {
             let engine = app.engine.clone();
+            let bridge = app.bridge.take();
             info!("Closing desktop window; stopping LocalChatEngine cleanly");
-            let _ = self
-                .rt
-                .block_on(async move { tokio::time::timeout(Duration::from_secs(3), engine.stop()).await });
+            let _ = self.rt.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(3), async move {
+                    // First the bridge, so that nothing new arrives while the engine closes.
+                    if let Some(bridge) = bridge {
+                        bridge.close().await;
+                    }
+                    engine.stop().await;
+                })
+                .await
+            });
         }
     }
 }
@@ -671,6 +699,7 @@ fn render_startup_error_screen(
                                                             ctx.clone(),
                                                             engine,
                                                             Arc::clone(&state.sink),
+                                                            state.config.data_dir.clone(),
                                                             state.config.staging_dir.clone(),
                                                             Some(banner),
                                                         ),
@@ -721,6 +750,7 @@ fn render_startup_error_screen(
                                                 ctx.clone(),
                                                 engine,
                                                 Arc::clone(&state.sink),
+                                                state.config.data_dir.clone(),
                                                 state.config.staging_dir.clone(),
                                                 None,
                                             ));
@@ -1359,6 +1389,33 @@ impl RunningApp {
         }
     }
 
+    fn copy_bridge_token(&mut self) {
+        let Some(token) = self.bridge.as_ref().and_then(BridgeController::token) else {
+            return;
+        };
+        match copy_secret(&token) {
+            Ok(()) => self.show_flash("Token copiado"),
+            Err(e) => self.show_error(format!("No se pudo copiar el token: {e}")),
+        }
+    }
+
+    fn rotate_bridge_token(&mut self) {
+        let Some(bridge) = &self.bridge else {
+            return;
+        };
+        match bridge.rotate_token() {
+            Ok(()) => self.show_flash("Token cambiado. Actualízalo en tus programas."),
+            Err(e) => self.show_error(format!("No se pudo cambiar el token: {e}")),
+        }
+    }
+
+    fn show_error(&mut self, text: String) {
+        self.banner = Some(UiBanner {
+            kind: BannerKind::Error,
+            text,
+        });
+    }
+
     fn copy_image(&self, rt: &Arc<tokio::runtime::Runtime>, path: String) {
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -1603,6 +1660,10 @@ impl RunningApp {
                     has_tray,
                     notifications_blocked: self.are_notifications_blocked(),
                     sync_port: self.local_info.sync_port,
+                    bridge: self
+                        .bridge
+                        .as_ref()
+                        .map_or(BridgeStatus::Off, BridgeController::status),
                 };
                 let action = egui::SidePanel::right("settings_panel")
                     .exact_width(330.0)
@@ -1617,6 +1678,8 @@ impl RunningApp {
                     Some(PanelAction::ChooseInbox) => self.choose_inbox(rt),
                     Some(PanelAction::DefaultInbox) => self.change_inbox(settings, None),
                     Some(PanelAction::Rename) => self.ask_rename(None),
+                    Some(PanelAction::CopyBridgeToken) => self.copy_bridge_token(),
+                    Some(PanelAction::RotateBridgeToken) => self.rotate_bridge_token(),
                     Some(PanelAction::WindowsNotifications) => {
                         let _ = open::that_detached("ms-settings:notifications");
                     }

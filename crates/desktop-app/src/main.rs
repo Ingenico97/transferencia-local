@@ -5,6 +5,7 @@
 
 mod app;
 mod background;
+mod bridge;
 mod chat_view;
 mod clipboard;
 mod delivery;
@@ -161,7 +162,7 @@ impl<'a> MakeWriter<'a> for RotatingRedactingWriter {
     }
 }
 
-/// Defensively redact pairing tokens, manual codes, private key fields, and message contents
+/// Defensively redact pairing and bridge tokens, manual codes, private key fields, and message contents
 /// from any log line written to disk.
 pub fn redact_log_text(input: &str) -> String {
     let mut out = input.to_string();
@@ -173,6 +174,11 @@ pub fn redact_log_text(input: &str) -> String {
         "hmac_proof=",
         "proof=",
         "content=",
+        "bridge_token=",
+        // The scheme and the token are separate words: each one needs its own entry.
+        "Authorization:",
+        "Bearer ",
+        "bearer ",
     ] {
         out = redact_key_value_token(&out, key);
     }
@@ -395,6 +401,22 @@ mod tests {
         assert!(redacted.contains("content=<redacted>"));
         assert!(redacted.contains("identity_key_pkcs8=<redacted>"));
         assert!(redacted.contains("addr=192.168.1.5:50000"));
+    }
+
+    #[test]
+    fn log_redaction_strips_the_bridge_token() {
+        let token = "0123456789abcdef".repeat(4);
+        for line in [
+            format!("Authorization: Bearer {token}"),
+            format!("authorization: bearer {token} fin"),
+            format!("headers={{\"authorization\": \"Bearer {token}\"}}"),
+            format!("bridge_token={token}"),
+            format!("bridge_token=\"{token}\""),
+        ] {
+            let redacted = redact_log_text(&line);
+            assert!(!redacted.contains("0123"), "{redacted}");
+            assert!(redacted.contains("<redacted>"));
+        }
     }
 
     #[test]

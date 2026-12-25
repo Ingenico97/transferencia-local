@@ -3,6 +3,7 @@ package com.transferencialocal
 import android.app.PendingIntent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
 import uniffi.core_ffi.BlobStateDto
 import uniffi.core_ffi.ChatMetaDto
 import uniffi.core_ffi.MessageDto
@@ -47,6 +48,7 @@ object ApkInstall {
         PendingIntent.FLAG_UPDATE_CURRENT or
             if (sdk >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
 
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S, parameter = 0)
     fun canRequireConfirmation(sdk: Int): Boolean = sdk >= Build.VERSION_CODES.S
 
     /** From Android 11 on, an app reads its own files in Downloads by their path. */

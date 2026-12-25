@@ -12,6 +12,8 @@ import androidx.lifecycle.ViewModelStoreOwner
 class TransferApp : Application(), ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
 
+    val installer: ApkInstaller by lazy { ApkInstaller(this) }
+
     /** Use it from the main thread. */
     val chat: ChatViewModel by lazy {
         ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(this))[ChatViewModel::class.java]

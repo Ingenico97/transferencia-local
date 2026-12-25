@@ -77,7 +77,7 @@ object IncomingShares {
             put(MediaStore.Downloads.DISPLAY_NAME, MediaStoreHelpers.safeDownloadDisplayName(file.name, ""))
             put(
                 MediaStore.Downloads.MIME_TYPE,
-                MediaStoreHelpers.normalizeMediaStoreMime(runCatching { resolver.getType(file.uri) }.getOrNull())
+                MediaStoreHelpers.mimeFor(file.name, runCatching { resolver.getType(file.uri) }.getOrNull())
             )
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             put(MediaStore.Downloads.IS_PENDING, 1)

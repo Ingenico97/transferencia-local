@@ -10,6 +10,7 @@ object MediaStoreHelpers {
     const val MAX_READ_CHUNK_BYTES: Int = 65_536
     const val MAX_FILE_SIZE_BYTES: Long = 4_294_967_296L
     const val FALLBACK_MIME_TYPE: String = "application/octet-stream"
+    const val APK_MIME_TYPE: String = "application/vnd.android.package-archive"
 
     private val RFC6838_MIME_REGEX =
         Regex("""^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$""")
@@ -32,6 +33,27 @@ object MediaStoreHelpers {
             return FALLBACK_MIME_TYPE
         }
         return cleaned
+    }
+
+    /** Lower case and without the dot; empty if [name] has none. */
+    private fun extensionOf(name: String?): String {
+        val clean = name.orEmpty().trim(' ', '.')
+        return clean.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    }
+
+    /**
+     * The extension decides, and the type sent by the other device only counts for a name without
+     * one: `foto.jpg` never becomes an app. Bundles (`.xapk`, `.apkm`, `.apks`) are not an APK.
+     */
+    fun isApk(name: String?, mimeType: String?): Boolean {
+        val extension = extensionOf(name)
+        return if (extension.isEmpty()) normalizeMediaStoreMime(mimeType) == APK_MIME_TYPE else extension == "apk"
+    }
+
+    /** Type to save or open a file with, which never contradicts [isApk]. */
+    fun mimeFor(name: String?, mimeType: String?): String {
+        if (isApk(name, mimeType)) return APK_MIME_TYPE
+        return normalizeMediaStoreMime(mimeType).takeIf { it != APK_MIME_TYPE } ?: FALLBACK_MIME_TYPE
     }
 
     /**

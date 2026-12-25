@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -44,8 +45,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.transferencialocal.ui.ChatActions
 import com.transferencialocal.ui.ChatScreen
+import com.transferencialocal.ui.InstallDialog
 import com.transferencialocal.ui.PairingScreen
 import com.transferencialocal.ui.theme.AppTheme
 import com.transferencialocal.ui.theme.opaque
@@ -58,13 +62,19 @@ private enum class ActiveScreen {
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ChatViewModel get() = (application as TransferApp).chat
+    private val installer: ApkInstaller get() = (application as TransferApp).installer
+
+    companion object {
+        const val ACTION_INSTALL = "com.transferencialocal.INSTALAR"
+        const val EXTRA_MESSAGE = "mensaje"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val firstStart = savedInstanceState == null
         val reopened = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         // Coming back to the app must not offer the same shared files again.
-        if (firstStart && !reopened) viewModel.receiveShare(intent)
+        if (firstStart && !reopened) receive(intent)
         val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
             .getOrNull().orEmpty()
 
@@ -125,6 +135,7 @@ class MainActivity : ComponentActivity() {
                             sendAttachments = viewModel::sendAttachments,
                             loadOlder = viewModel::loadOlderMessages,
                             openFile = ::openReceivedFile,
+                            installApk = viewModel::askInstall,
                             retryDownload = viewModel::retryBlobDownload,
                             openUrl = ::openValidatedUrl,
                             openDevices = { currentScreen = ActiveScreen.PAIRING },
@@ -139,6 +150,27 @@ class MainActivity : ComponentActivity() {
                             copyImage = { locator, name -> copyImage(this@MainActivity, locator, name) },
                             rename = { renaming = it },
                             setKeepConnected = viewModel::setKeepConnected
+                        )
+                    }
+
+                    val installStep by installer.step.collectAsState()
+                    LaunchedEffect(Unit) {
+                        // Android only lets the visible screen open its confirmation.
+                        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                            installer.step.collect {
+                                val question = installer.takeQuestion() ?: return@collect
+                                runCatching { startActivity(question) }.onFailure { installer.questionFailed() }
+                            }
+                        }
+                    }
+                    installStep?.let { step ->
+                        InstallDialog(
+                            step = step,
+                            ownPackage = packageName,
+                            activeTransfers = uiState.activeTransferCount,
+                            onInstall = installer::install,
+                            onOpenSettings = ::openInstallSettings,
+                            onClose = installer::close
                         )
                     }
 
@@ -248,7 +280,34 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        viewModel.receiveShare(intent)
+        receive(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from the settings of Android, maybe after it closed the app.
+        installer.takeRemembered()?.let(viewModel::askInstall)
+    }
+
+    private fun receive(intent: Intent) {
+        if (intent.action == ACTION_INSTALL) {
+            val msgId = intent.getStringExtra(EXTRA_MESSAGE)
+            // Used up: turning the screen or coming back must not ask again.
+            setIntent(Intent(this, MainActivity::class.java))
+            if (msgId != null) viewModel.askInstall(msgId)
+        } else {
+            viewModel.receiveShare(intent)
+        }
+    }
+
+    private fun openInstallSettings() {
+        installer.rememberRequest()
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)))
+        } catch (_: Exception) {
+            installer.takeRemembered()
+            Toast.makeText(this, "Busca «Instalar apps desconocidas» en los Ajustes de Android.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun openValidatedUrl(rawUrl: String) {
@@ -274,14 +333,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openReceivedFile(localLocator: String, mimeType: String?) {
+    private fun openReceivedFile(localLocator: String, fileName: String, mimeType: String?) {
+        // Apps are installed with [ApkInstaller], never handed over like a document.
+        if (MediaStoreHelpers.isApk(fileName, mimeType)) return
         val uri = runCatching { Uri.parse(localLocator) }.getOrNull()
         if (uri == null || uri.scheme != "content") {
             Toast.makeText(this, "Ubicación de archivo no válida.", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val safeMime = MediaStoreHelpers.normalizeMediaStoreMime(mimeType)
+        val safeMime = MediaStoreHelpers.mimeFor(fileName, mimeType)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, safeMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

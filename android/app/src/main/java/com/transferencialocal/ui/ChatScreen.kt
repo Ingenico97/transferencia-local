@@ -105,6 +105,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.transferencialocal.ApkInstall
 import com.transferencialocal.Appearance
 import com.transferencialocal.ChatSearch
 import com.transferencialocal.ChatUiState
@@ -143,7 +144,8 @@ class ChatActions(
     val sendAttachments: (List<Pair<Uri, Boolean>>) -> Unit,
     /** With `true`, everything that is left (a search covers the whole history). */
     val loadOlder: (Boolean) -> Unit,
-    val openFile: (locator: String, mimeType: String?) -> Unit,
+    val openFile: (locator: String, fileName: String, mimeType: String?) -> Unit,
+    val installApk: (msgId: String) -> Unit,
     val retryDownload: (blake3Hex: String) -> Unit,
     val openUrl: (String) -> Unit,
     val openDevices: () -> Unit,
@@ -481,7 +483,7 @@ fun ChatScreen(
                 images = images,
                 open = open,
                 onCopy = { actions.copyImage(open.locator, open.name) },
-                onOpenFile = { actions.openFile(open.locator, open.mimeType) },
+                onOpenFile = { actions.openFile(open.locator, open.name, open.mimeType) },
                 onClose = { image = null }
             )
         }
@@ -1003,8 +1005,13 @@ private fun MessageBubble(
                     Item("Copiar enlace$which") { copyText(context, link, "Enlace copiado") }
                 }
                 val locator = msg.localLocator?.takeIf { msg.blobState is BlobStateDto.Available && it.isNotBlank() }
-                if (locator != null) {
-                    Item("Abrir") { actions.openFile(locator, msg.mimeType) }
+                if (ApkInstall.isOffered(msg)) {
+                    Item("Instalar") { actions.installApk(msg.msgId) }
+                } else if (locator != null) {
+                    // An app sent from here is not installed from here.
+                    if (!ApkInstall.isApk(msg)) {
+                        Item("Abrir") { actions.openFile(locator, parsed.fileName.orEmpty(), msg.mimeType) }
+                    }
                     if (ImageLoader.looksLikeImage(parsed.fileName.orEmpty(), msg.sizeBytes)) {
                         Item("Copiar imagen") { actions.copyImage(locator, parsed.fileName.orEmpty()) }
                     }
@@ -1057,8 +1064,10 @@ private fun Attachment(
                 fontSize = 13.sp
             )
         }
-        if (locator != null) {
-            TextButton(onClick = { actions.openFile(locator, msg.mimeType) }) { Text("Abrir") }
+        if (ApkInstall.isOffered(msg)) {
+            TextButton(onClick = { actions.installApk(msg.msgId) }) { Text("Instalar") }
+        } else if (locator != null && !ApkInstall.isApk(msg)) {
+            TextButton(onClick = { actions.openFile(locator, name, msg.mimeType) }) { Text("Abrir") }
         }
     }
 
@@ -1185,7 +1194,7 @@ private fun formatTime(ms: ULong): String =
 /** The date comes from another device: an absurd one must not break the chat. */
 private fun safeMillis(ms: ULong): Long = ms.coerceAtMost(253_402_300_799_000u).toLong()
 
-private fun formatByteSize(bytes: ULong): String {
+internal fun formatByteSize(bytes: ULong): String {
     val value = bytes.toDouble()
     return when {
         value < 1024.0 -> "${bytes} B"

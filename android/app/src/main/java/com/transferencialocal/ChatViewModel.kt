@@ -548,10 +548,47 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 activeNode.sendAttachment(
                     sourceLocator = file.uri.toString(),
                     originalName = file.name,
-                    mimeType = runCatching { appContext.contentResolver.getType(file.uri) }.getOrNull(),
+                    mimeType = typeOf(file.uri, file.name),
                     caption = null
                 )
             }
+        }
+    }
+
+    /** `null` leaves the core to guess it from the name. */
+    private fun typeOf(uri: Uri, name: String): String? =
+        runCatching { appContext.contentResolver.getType(uri) }.getOrNull()?.let { MediaStoreHelpers.mimeFor(name, it) }
+
+    /** Asks to install the received file of a message, which may not be on screen yet. */
+    fun askInstall(msgId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeNode = awaitNode()
+            // The names of the devices arrive together with the first messages.
+            _uiState.first { it.isInitialized || it.errorMessage != null }
+            val msg = activeNode?.let { findMessage(it, msgId) }
+            if (msg == null || !ApkInstall.isOffered(msg)) {
+                reportWarning("Ese archivo ya no está disponible para instalar.")
+                return@launch
+            }
+            val request = ApkRequest(
+                msgId = msg.msgId,
+                sender = _uiState.value.nameOf(msg.originDeviceHex),
+                fileName = msg.sanitizedName ?: msg.originalName ?: "Archivo",
+                sizeBytes = msg.sizeBytes?.toLong() ?: 0,
+                locator = ApkInstall.locatorOf(msg, _uiState.value.meta).orEmpty()
+            )
+            withContext(Dispatchers.Main) { getApplication<TransferApp>().installer.ask(request) }
+        }
+    }
+
+    private fun findMessage(activeNode: LocalChatNode, msgId: String): MessageDto? {
+        _uiState.value.messages.firstOrNull { it.msgId == msgId }?.let { return it }
+        var before: String? = null
+        while (true) {
+            val page = runCatching { activeNode.listMessages(before, SEARCH_PAGE_SIZE) }.getOrNull().orEmpty()
+            page.firstOrNull { it.msgId == msgId }?.let { return it }
+            if (page.size < SEARCH_PAGE_SIZE.toInt()) return null
+            before = page.first().msgId
         }
     }
 
@@ -635,7 +672,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             activeNode.sendAttachment(
                 sourceLocator = copy.toString(),
                 originalName = file.name,
-                mimeType = runCatching { appContext.contentResolver.getType(copy) }.getOrNull(),
+                mimeType = typeOf(copy, file.name),
                 caption = null
             )
         }

@@ -132,10 +132,27 @@ object Notifier {
         post(context, msgId) { id ->
             setContentTitle(sender)
             setContentText("Archivo recibido: $name")
-            val open = Intent(Intent.ACTION_VIEW)
-                .setDataAndType(Uri.parse(locator), MediaStoreHelpers.normalizeMediaStoreMime(mime))
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addAction(0, "Abrir", view(context, id, open))
+            when {
+                // The app asks first. Any app can open its screen, so only the message travels here
+                // and the rest is read from the chat.
+                MediaStoreHelpers.isApk(name, mime) -> {
+                    val install = view(
+                        context,
+                        id,
+                        Intent(context, MainActivity::class.java)
+                            .setAction(MainActivity.ACTION_INSTALL)
+                            .putExtra(MainActivity.EXTRA_MESSAGE, msgId)
+                    )
+                    setContentIntent(install)
+                    addAction(0, "Instalar", install)
+                }
+                MediaStoreHelpers.isAllowedContentLocator(locator) -> {
+                    val open = Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(Uri.parse(locator), MediaStoreHelpers.mimeFor(name, mime))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addAction(0, "Abrir", view(context, id, open))
+                }
+            }
         }
 
     private fun view(context: Context, id: Int, intent: Intent): PendingIntent = PendingIntent.getActivity(

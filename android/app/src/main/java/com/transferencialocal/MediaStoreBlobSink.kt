@@ -40,7 +40,7 @@ class MediaStoreBlobSink(context: Context) : PlatformBlobSink {
         }
 
         val displayName = MediaStoreHelpers.safeDownloadDisplayName(sanitizedName, blake3Hex)
-        val safeMime = MediaStoreHelpers.normalizeMediaStoreMime(mimeType)
+        val safeMime = MediaStoreHelpers.mimeFor(sanitizedName, mimeType)
 
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, displayName)

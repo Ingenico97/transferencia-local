@@ -103,7 +103,9 @@ impl BlobSink for TestBlobSink {
     }
 
     fn remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome {
-        if !chosen_here && Path::new(local_locator).parent() != Some(self.inbox_dir.as_path()) {
+        // Same folder even when Windows gives it in its short form (RUNNER~1), as the real app does.
+        let real = |dir: &Path| fs::canonicalize(dir).ok();
+        if !chosen_here && Path::new(local_locator).parent().and_then(real) != real(&self.inbox_dir) {
             return DeletionOutcome::KeptOutside;
         }
         if self.locked.load(Ordering::SeqCst) {
@@ -168,7 +170,16 @@ impl TestNode {
         cfg.transfer.disk_reserve_bytes = 0;
         f(&mut cfg);
 
-        let engine = LocalChatEngine::new(cfg, Arc::clone(&sink) as Arc<dyn BlobSink>).unwrap();
+        // When reopening, the last owner may still be closing the database file.
+        let mut tries = 0;
+        let engine = loop {
+            match LocalChatEngine::new(cfg.clone(), Arc::clone(&sink) as Arc<dyn BlobSink>) {
+                Ok(engine) => break engine,
+                Err(_) if tries < 100 => tries += 1,
+                Err(e) => panic!("could not open the engine: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         Self {
             _tmp: tmp,
             staging_dir,

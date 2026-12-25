@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::deletions::DeletionStatus;
 use crate::error::StorageError;
 
 /// Identificador único de dispositivo de 16 bytes (UUIDv4).
@@ -130,6 +131,12 @@ pub struct ChatMeta {
     pub nicknames: BTreeMap<DeviceId, String>,
     /// Desde cuándo se registran entregas; de lo anterior no se sabe.
     pub tracking_since_ms: u64,
+    /// Borrados pedidos en este equipo que también alcanzan a otros, del más reciente al más antiguo.
+    pub deletions: Vec<DeletionStatus>,
+    /// Dónde guardó la app cada archivo que recibió.
+    pub received: BTreeMap<[u8; 32], String>,
+    /// Última versión de `localchat` que usó cada equipo; falta si no se conecta desde la v0.5.0.
+    pub protocols: BTreeMap<DeviceId, u8>,
 }
 
 /// Contenido de un mensaje (texto plano o metadato de adjunto).
@@ -179,6 +186,8 @@ pub enum BlobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
     Inserted,
+    /// Aquí solo había llegado la marca de borrado y este es el original.
+    Recovered,
     Duplicate,
     GapDetected { expected_seq: u64 },
     OriginRevoked,

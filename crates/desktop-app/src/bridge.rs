@@ -1281,7 +1281,9 @@ fn create_private(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_storage::{AttachmentMeta, InsertOutcome};
+    use core_storage::{
+        AttachmentMeta, DeletionLog, DeletionOrder, DeletionScope, InsertOutcome,
+    };
     use core_sync::{EngineConfig, EngineEvent};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1382,12 +1384,8 @@ mod tests {
         }
 
         fn receive(&self, seq: u64, created_at_ms: u64, body: MessageBody) -> MessageRecord {
-            let mut msg_id = [seq as u8; 16];
-            msg_id[..6].copy_from_slice(&created_at_ms.to_be_bytes()[2..]);
-            msg_id[6] = 0x70;
-            msg_id[8] = 0x80;
             let record = MessageRecord {
-                msg_id,
+                msg_id: msg_id_of(seq, created_at_ms),
                 origin_device: ANDROID,
                 origin_seq: seq,
                 created_at_ms,
@@ -1408,6 +1406,14 @@ mod tests {
         fn saved(&self) -> usize {
             self.engine.storage().list_messages(None, 200).unwrap().len()
         }
+    }
+
+    fn msg_id_of(seq: u64, created_at_ms: u64) -> [u8; 16] {
+        let mut msg_id = [seq as u8; 16];
+        msg_id[..6].copy_from_slice(&created_at_ms.to_be_bytes()[2..]);
+        msg_id[6] = 0x70;
+        msg_id[8] = 0x80;
+        msg_id
     }
 
     /// A request written by hand, to control every header.
@@ -1748,7 +1754,22 @@ mod tests {
         assert!(texts(&s.get(&by_id).await.1).is_empty(), "this is why it is not enough");
 
         let deleted = s.engine.storage().list_messages_by_origin_after(&ANDROID, 2, 1).unwrap();
-        s.engine.delete_message(deleted[0].msg_id).await.unwrap();
+        let here = DeletionScope::Devices(vec![s.engine.local_info().device_id]);
+        s.engine.delete_message(deleted[0].msg_id, here, false, None).await.unwrap();
+        // Another device orders to delete "cinco", which is here, and "siete", which is not yet.
+        let later = [(5, now - 3_600_000 + 5), (7, now + 7)];
+        let orders = later.map(|(seq, created_at_ms)| DeletionOrder {
+            order_id: [seq as u8; 16],
+            issuer: ANDROID,
+            created_at_ms: now,
+            msg_id: msg_id_of(seq, created_at_ms),
+            scope: DeletionScope::Everywhere,
+            delete_files: false,
+            was_attachment: false,
+            message_at_ms: created_at_ms,
+        });
+        let log = DeletionLog { orders: orders.to_vec(), results: Vec::new() };
+        s.engine.storage().receive_deletions(&log).unwrap();
 
         let mut seen = Vec::new();
         let mut cursor = 0;
@@ -1762,11 +1783,16 @@ mod tests {
             assert!(next > cursor, "always moves on, also past what was deleted");
             cursor = next;
         }
-        assert_eq!(seen, ["uno", "dos", "cuatro", "cinco"]);
+        assert_eq!(seen, ["uno", "dos", "cuatro"]);
         assert_eq!(cursor, 5);
 
         s.receive_text(6, now - 1, "seis");
         assert_eq!(texts(&s.get(&poll(cursor, 10)).await.1), ["seis"]);
+        s.receive_text(7, now + 7, "siete");
+        s.receive_text(8, now + 8, "ocho");
+        let (_, page) = s.get(&poll(6, 10)).await;
+        assert_eq!(texts(&page), ["ocho"]);
+        assert_eq!(page["next_after_origin_seq"], 8);
         s.bridge.close().await;
     }
 

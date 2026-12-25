@@ -36,6 +36,8 @@ zeroize.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Bandeja del sistema
 tray-icon = { version = "0.21", default-features = false }
+# Lo usa la macro `implement` de `windows`; misma versión
+windows-core = "0.58"
 # Notificaciones, Papelera y fotos HEIC (misma versión que ya usa egui)
 windows = { version = "0.58", features = [
     "implement",

@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use core_storage::{publish_staging_to_dir, DeviceId, LocalBlobEntry};
+use core_storage::{publish_staging_to_dir, DeletionOutcome, DeviceId, LocalBlobEntry};
 use core_sync::{
-    build_pairing_manual_client_config, generate_ed25519_identity, BlobReader, BlobSink,
-    DiscoveredPeer, EngineConfig, EngineEvent, LocalChatEngine, SinkError, FIXED_SNI,
+    build_pairing_manual_client_config, build_sync_client_config_up_to, generate_ed25519_identity,
+    BlobReader, BlobSink, DiscoveredPeer, EngineConfig, EngineEvent, LocalChatEngine, SinkError,
+    SyncError, TrustStore, FIXED_SNI,
 };
 use quinn::{ConnectionError, Endpoint, VarInt};
 use tempfile::TempDir;
@@ -45,6 +46,8 @@ pub struct TestBlobSink {
     /// Next publications fail with this error while the counter is above zero.
     pub fail_publications: AtomicU32,
     pub min_offset_tracker: Arc<RwLock<Option<Arc<AtomicU64>>>>,
+    /// As if every file were open in another program.
+    pub locked: AtomicBool,
 }
 
 impl TestBlobSink {
@@ -54,6 +57,7 @@ impl TestBlobSink {
             inbox_dir,
             fail_publications: AtomicU32::new(0),
             min_offset_tracker: Arc::new(RwLock::new(None)),
+            locked: AtomicBool::new(false),
         }
     }
 
@@ -98,6 +102,19 @@ impl BlobSink for TestBlobSink {
         }))
     }
 
+    fn remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome {
+        if !chosen_here && Path::new(local_locator).parent() != Some(self.inbox_dir.as_path()) {
+            return DeletionOutcome::KeptOutside;
+        }
+        if self.locked.load(Ordering::SeqCst) {
+            return DeletionOutcome::FileFailed;
+        }
+        match fs::remove_file(local_locator) {
+            Ok(()) => DeletionOutcome::FileDeleted,
+            Err(_) => DeletionOutcome::FileMissing,
+        }
+    }
+
     fn resolve_source_meta(&self, source_locator: &str) -> Result<u64, SinkError> {
         let meta = fs::metadata(source_locator)?;
         if !meta.is_file() {
@@ -121,7 +138,23 @@ impl TestNode {
     }
 
     pub fn with_config(name: &str, f: impl FnOnce(&mut EngineConfig)) -> Self {
-        let tmp = TempDir::new().unwrap();
+        Self::open(TempDir::new().unwrap(), name, f)
+    }
+
+    /// Close the app and open it again on the same data.
+    pub async fn reopen(self, name: &str, f: impl FnOnce(&mut EngineConfig)) -> Self {
+        self.engine.stop().await;
+        let Self { _tmp, engine, sink, .. } = self;
+        let storage = Arc::downgrade(&engine.storage());
+        drop((engine, sink));
+        // Connections being closed may still hold the database for a moment.
+        while storage.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self::open(_tmp, name, f)
+    }
+
+    fn open(tmp: TempDir, name: &str, f: impl FnOnce(&mut EngineConfig)) -> Self {
         let data_dir = tmp.path().join("data");
         let staging_dir = tmp.path().join("staging");
         let inbox_dir = tmp.path().join("inbox");
@@ -465,4 +498,21 @@ pub async fn announce(node: &TestNode, peer: &TestNode, addr: SocketAddr) {
             pair_addr: None,
         })
         .await;
+}
+
+/// TLS configuration for a peer whose messages the test writes by hand, as a v0.4.0 app would.
+pub fn scripted_client_config(
+    cert_der: &[u8],
+    key_pkcs8_der: &[u8],
+    trust: Arc<TrustStore>,
+) -> Result<quinn::ClientConfig, SyncError> {
+    build_sync_client_config_up_to(cert_der, key_pkcs8_der, trust, 2)
+}
+
+pub async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !check().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }

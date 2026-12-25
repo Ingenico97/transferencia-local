@@ -95,8 +95,21 @@ impl DeliveryInfo<'_> {
             self.meta.acks.get(&id).is_some_and(|seq| *seq >= record.origin_seq)
                 && file.is_none_or(|h| self.meta.receipts.get(&h).is_some_and(|r| r.contains(&id)))
         };
-        let total = self.peers.len();
-        let done = self.peers.iter().filter(has_it).count();
+        // Whoever was ordered to delete it is not expected to have it.
+        let peers: Vec<&PeerInfo> = self
+            .peers
+            .iter()
+            .filter(|p| {
+                !self.meta.deletions.iter().any(|d| {
+                    d.order.msg_id == record.msg_id && d.order.scope.includes(&p.device_id)
+                })
+            })
+            .collect();
+        if peers.is_empty() {
+            return Delivery::Unknown;
+        }
+        let total = peers.len();
+        let done = peers.iter().copied().filter(has_it).count();
         if done == total {
             return Delivery::Delivered;
         }
@@ -106,7 +119,7 @@ impl DeliveryInfo<'_> {
         if done > 0 {
             return Delivery::Partly(done, total);
         }
-        if !self.peers.iter().any(|p| p.online) {
+        if !peers.iter().any(|p| p.online) {
             return Delivery::Waiting;
         }
         if self.now_ms.saturating_sub(record.created_at_ms) < SENDING_MS {
@@ -120,7 +133,7 @@ impl DeliveryInfo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_storage::AttachmentMeta;
+    use core_storage::{AttachmentMeta, DeletionOrder, DeletionScope, DeletionStatus};
     use std::collections::BTreeSet;
 
     const ME: DeviceId = [1; 16];
@@ -197,6 +210,25 @@ mod tests {
         assert_eq!(state!(true, 200_000), Delivery::Interrupted);
         meta.receipts.insert(HASH, BTreeSet::from([[2; 16], [3; 16]]));
         assert_eq!(state!(true, 200_000), Delivery::Delivered);
+        // One of them was ordered to delete it: only the other one counts.
+        meta.receipts.clear();
+        interrupted.clear();
+        meta.acks.remove(&[2; 16]);
+        meta.deletions = vec![DeletionStatus {
+            order: DeletionOrder {
+                order_id: [0; 16],
+                issuer: ME,
+                created_at_ms: 1,
+                msg_id: [0; 16],
+                scope: DeletionScope::Devices(vec![[2; 16]]),
+                delete_files: false,
+                was_attachment: false,
+                message_at_ms: 1,
+            },
+            devices: vec![],
+            dismissed: false,
+        }];
+        assert_eq!(state!(false, 200_000), Delivery::Delivered);
         meta.cancelled.insert(HASH);
         assert_eq!(state!(true, 200_000), Delivery::Cancelled);
 

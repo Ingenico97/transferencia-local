@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import uniffi.core_ffi.FileRemovalDto
 import uniffi.core_ffi.PlatformBlobSink
 import uniffi.core_ffi.SinkException
 import java.io.File
@@ -25,6 +26,7 @@ import java.util.Locale
 class MediaStoreBlobSink(context: Context) : PlatformBlobSink {
 
     private val contentResolver: ContentResolver = context.applicationContext.contentResolver
+    private val packageName: String = context.packageName
 
     override fun publishVerifiedBlob(
         stagingPath: String,
@@ -227,6 +229,26 @@ class MediaStoreBlobSink(context: Context) : PlatformBlobSink {
             throw e
         } catch (t: Throwable) {
             throw mapToSinkException("No se pudo resolver el tamaño del archivo", t)
+        }
+    }
+
+    override fun removeFile(localLocator: String, chosenHere: Boolean): FileRemovalDto {
+        if (!MediaStoreHelpers.isDownloadsRow(localLocator)) return FileRemovalDto.OUTSIDE
+        val uri = Uri.parse(localLocator)
+        return try {
+            val columns = arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+            val (owner, folder) = contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) to cursor.getString(1).orEmpty() else null
+            } ?: return FileRemovalDto.MISSING
+            if (!chosenHere) {
+                // Android itself remembers which app created each file.
+                if (owner != packageName) return FileRemovalDto.FAILED
+                if (!folder.startsWith(Environment.DIRECTORY_DOWNLOADS + "/")) return FileRemovalDto.OUTSIDE
+            }
+            if (contentResolver.delete(uri, null, null) > 0) FileRemovalDto.DELETED else FileRemovalDto.FAILED
+        } catch (_: Exception) {
+            // Without the person in front, Android does not let an app delete what is not its own.
+            FileRemovalDto.FAILED
         }
     }
 

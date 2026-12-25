@@ -13,8 +13,7 @@ use core_storage::{
     MAX_FILE_SIZE_BYTES, MAX_RESUME_RESETS, MAX_TEXT_MESSAGE_BYTES,
 };
 use core_sync::{
-    build_pairing_manual_client_config, build_pairing_qr_client_config, build_sync_client_config,
-    build_sync_server_config, cert_sha256, generate_ed25519_identity, read_frame, write_frame,
+    build_pairing_manual_client_config, build_pairing_qr_client_config,     build_sync_server_config, cert_sha256, generate_ed25519_identity, read_frame, write_frame,
     BlobRequest, BlobResponse, ControlMessage, DiscoveredPeer, DownloadOutcome, EngineEvent,
     PairingMessage, PairingMode, TransferManager, TrustStore, ERR_LIMIT_EXCEEDED, ERR_PAIRING_AUTH_FAILED,
     ERR_PAIRING_BUSY, FIXED_SNI,
@@ -269,7 +268,7 @@ async fn test_untrusted_cert_rejected_on_sync_and_clock_skew_accepted() {
     rogue_trust.upsert_trusted(server.device_id(), server.engine.local_info().cert_sha256);
 
     let rogue_cfg =
-        build_sync_client_config(&rogue_gen.cert_der, &rogue_gen.key_pkcs8_der, rogue_trust)
+        scripted_client_config(&rogue_gen.cert_der, &rogue_gen.key_pkcs8_der, rogue_trust)
             .unwrap();
     let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(rogue_cfg);
@@ -305,7 +304,7 @@ async fn test_untrusted_cert_rejected_on_sync_and_clock_skew_accepted() {
     let client_trust = Arc::new(TrustStore::new());
     client_trust.upsert_trusted(server.device_id(), server.engine.local_info().cert_sha256);
     let skew_cfg =
-        build_sync_client_config(&skew_cert_der, &skew_key_der, client_trust).unwrap();
+        scripted_client_config(&skew_cert_der, &skew_key_der, client_trust).unwrap();
     ep.set_default_client_config(skew_cfg);
 
     let skew_conn = ep
@@ -768,7 +767,7 @@ async fn test_o1_part_resume_and_prefix_mismatch_reset_limit() {
         let srv_cfg =
             build_sync_server_config(&srv_gen.cert_der, &srv_gen.key_pkcs8_der, srv_trust).unwrap();
         let cli_cfg =
-            build_sync_client_config(&cli_gen.cert_der, &cli_gen.key_pkcs8_der, cli_trust).unwrap();
+            scripted_client_config(&cli_gen.cert_der, &cli_gen.key_pkcs8_der, cli_trust).unwrap();
 
         let srv_ep = Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let srv_addr = srv_ep.local_addr().unwrap();
@@ -898,7 +897,7 @@ async fn test_multi_peer_unavailable_at_source_partial_serves_not_yet_and_retry(
             .unwrap();
         let cli_trust = Arc::new(TrustStore::new());
         cli_trust.upsert_trusted(node_a.device_id(), node_a.engine.local_info().cert_sha256);
-        let cli_cfg = build_sync_client_config(
+        let cli_cfg = scripted_client_config(
             b_ident.identity_cert_der.as_deref().unwrap(),
             b_ident.identity_key_pkcs8.as_deref().unwrap(),
             cli_trust,
@@ -1035,7 +1034,7 @@ async fn test_revocation_blocks_direct_connection_and_transitive_relay() {
             .unwrap();
         let cli_trust = Arc::new(TrustStore::new());
         cli_trust.upsert_trusted(node_a.device_id(), node_a.engine.local_info().cert_sha256);
-        let cli_cfg = build_sync_client_config(
+        let cli_cfg = scripted_client_config(
             c_ident.identity_cert_der.as_deref().unwrap(),
             c_ident.identity_key_pkcs8.as_deref().unwrap(),
             cli_trust,
@@ -1129,7 +1128,7 @@ async fn test_protocol_rejections_oversized_frame_text_and_attachment_size() {
     let cli_trust = Arc::new(TrustStore::new());
     cli_trust.upsert_trusted(server.device_id(), server.engine.local_info().cert_sha256);
     let cli_cfg =
-        build_sync_client_config(&peer_gen.cert_der, &peer_gen.key_pkcs8_der, cli_trust).unwrap();
+        scripted_client_config(&peer_gen.cert_der, &peer_gen.key_pkcs8_der, cli_trust).unwrap();
     let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(cli_cfg);
 
@@ -1331,7 +1330,7 @@ async fn test_gap_detection_triggers_delta_request_and_recovers() {
     let cli_trust = Arc::new(TrustStore::new());
     cli_trust.upsert_trusted(server.device_id(), server.engine.local_info().cert_sha256);
     let cli_cfg =
-        build_sync_client_config(&peer_gen.cert_der, &peer_gen.key_pkcs8_der, cli_trust).unwrap();
+        scripted_client_config(&peer_gen.cert_der, &peer_gen.key_pkcs8_der, cli_trust).unwrap();
     let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(cli_cfg);
 

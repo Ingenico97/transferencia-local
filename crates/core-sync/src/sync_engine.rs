@@ -9,7 +9,8 @@ use std::time::Duration;
 use core_storage::{
     cleanup_stale_part_files, now_unix_ms, part_file_name, sanitize_display_name, sanitize_filename,
     sanitize_mime_type, truncate_utf8, AttachmentMeta, BlobState, DeviceId, InsertOutcome,
-    LocalBlobEntry, MessageBody, MessageRecord, Storage, StorageError, TrustedPeer,
+    AppliedDeletion, DeletionLog, DeletionOutcome, DeletionScope, LocalBlobEntry, MessageBody,
+    MessageRecord, Storage, StorageError, TrustedPeer,
     DEFAULT_SYNC_PORT, MAX_CAPTION_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_DELTA_BATCH_COUNT,
     MAX_FILE_SIZE_BYTES, MAX_ORIGINAL_NAME_BYTES, MAX_TEXT_MESSAGE_BYTES,
     ChatMeta, MAX_VERSION_VECTOR_ENTRIES, PAIRING_CONFIRM_TIMEOUT_SECS, PAIRING_TTL_SECS,
@@ -35,10 +36,11 @@ use crate::pairing::{
 use crate::protocol::{
     encode_frame, read_frame, reset_bidi_stream, validate_control_message,
     validate_message_record, write_frame, ControlMessage, FrameError, DELTA_BATCH_MAX_BYTES,
-    ERR_INVALID_FRAME, ERR_LIMIT_EXCEEDED, ERR_REVOKED,
+    MAX_DELETIONS_PER_FRAME, MAX_ORIGINALS_PER_REQUEST, ERR_INVALID_FRAME, ERR_LIMIT_EXCEEDED, ERR_REVOKED,
 };
 use crate::tls::{
-    build_sync_client_config, build_sync_server_config, negotiated_sync_v2, TrustStore, FIXED_SNI,
+    build_sync_client_config_up_to, build_sync_server_config_up_to, negotiated_sync_version,
+    TrustStore, FIXED_SNI, SYNC_VERSION,
 };
 use crate::transfer::{hash_blob_reader, DownloadOutcome, TransferConfig, TransferManager};
 
@@ -105,6 +107,11 @@ pub trait BlobSink: Send + Sync {
     fn destination_dir(&self) -> Option<PathBuf> {
         None
     }
+
+    /// Delete a file from the disk because its message was deleted. Unless `chosen_here` (the
+    /// person picked it on this device), it must refuse anything outside the received files
+    /// folder and must never ask anything: there may be nobody in front of the screen.
+    fn remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome;
 }
 
 /// Configuration for [`LocalChatEngine`].
@@ -132,6 +139,8 @@ pub struct EngineConfig {
     pub pairing_ip_cooldown: Duration,
     /// Disk reserve and timeouts applied to attachment transfers.
     pub transfer: TransferConfig,
+    /// Highest `localchat` version to speak. Lowered only by tests, to act as an older app.
+    pub max_sync_version: u8,
 }
 
 impl EngineConfig {
@@ -152,6 +161,7 @@ impl EngineConfig {
             pairing_confirm_timeout: Duration::from_secs(PAIRING_CONFIRM_TIMEOUT_SECS),
             pairing_ip_cooldown: PAIRING_IP_COOLDOWN,
             transfer: TransferConfig::default(),
+            max_sync_version: SYNC_VERSION,
         }
     }
 }
@@ -224,11 +234,11 @@ pub enum EngineEvent {
     ActiveTransferCountChanged {
         count: u32,
     },
-    /// A message was deleted on this device.
+    /// A message was deleted on this device, by the person or by an order from another one.
     MessageRemoved {
         msg_id: [u8; 16],
     },
-    /// Something in [`ChatMeta`] changed: deliveries, cancellations or nicknames.
+    /// Something in [`ChatMeta`] changed: deliveries, cancellations, deletions or nicknames.
     ChatMetaChanged,
     UploadProgress {
         blake3: [u8; 32],
@@ -255,12 +265,30 @@ struct ActivePeerSession {
     /// True iff this connection matches the canonical tie-breaker direction
     /// (`min(local_id, peer_id)` initiated the QUIC connection).
     is_canonical: bool,
-    /// Peer negotiated `localchat/2` and understands `BlobAvailable`.
-    is_v2: bool,
+    /// Negotiated `localchat` version: 2 adds `BlobAvailable`, 3 adds deletions.
+    version: u8,
+    /// Wakes the task that tells this peer about deletions and asks it for missing originals.
+    deletions: Arc<Notify>,
     /// Wakes the task that confirms to this peer what we have received.
     ack: Arc<Notify>,
     /// A task is already checking whether this peer still answers.
     probing: Arc<AtomicBool>,
+}
+
+/// What was already exchanged about deletions with one connected peer.
+#[derive(Default)]
+struct PeerDeletions {
+    orders: HashSet<[u8; 16]>,
+    results: HashSet<([u8; 16], DeviceId)>,
+    /// Originals already requested on this connection.
+    requested: HashSet<[u8; 16]>,
+}
+
+impl PeerDeletions {
+    fn note(&mut self, log: &DeletionLog) {
+        self.orders.extend(log.orders.iter().map(|o| o.order_id));
+        self.results.extend(log.results.iter().map(|r| (r.order_id, r.device_id)));
+    }
 }
 
 /// The single task responsible for fetching one attachment.
@@ -326,6 +354,9 @@ struct EngineCore {
     downloads: Mutex<HashMap<[u8; 32], DownloadSlot>>,
     advertised_ip: RwLock<IpAddr>,
     pending_confirmations: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Only one task at a time deletes files from the disk. How each one ended stays here
+    /// for whoever asked for it on this device.
+    file_deletions: Mutex<HashMap<[u8; 16], DeletionOutcome>>,
     runtime: Mutex<Option<RunningState>>,
 }
 
@@ -404,6 +435,7 @@ impl LocalChatEngine {
             downloads: Mutex::new(HashMap::new()),
             advertised_ip: RwLock::new(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             pending_confirmations: Mutex::new(HashMap::new()),
+            file_deletions: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
         });
 
@@ -447,15 +479,17 @@ impl LocalChatEngine {
         // Seed pending/partial attachments from persistent storage.
         self.core.seed_pending_attachments().await?;
 
-        let server_cfg = build_sync_server_config(
+        let server_cfg = build_sync_server_config_up_to(
             &self.core.cert_der,
             &self.core.key_pkcs8_der,
             Arc::clone(&self.core.trust_store),
+            self.core.config.max_sync_version,
         )?;
-        let client_cfg = build_sync_client_config(
+        let client_cfg = build_sync_client_config_up_to(
             &self.core.cert_der,
             &self.core.key_pkcs8_der,
             Arc::clone(&self.core.trust_store),
+            self.core.config.max_sync_version,
         )?;
 
         let bind_ip = self
@@ -641,6 +675,10 @@ impl LocalChatEngine {
             pairing_event_tx,
         });
 
+        // Files left to delete when the app was closed.
+        let core = Arc::clone(&self.core);
+        tokio::spawn(async move { core.run_file_deletions().await });
+
         info!(
             "LocalChatEngine started on UDP port {} (device {})",
             actual_port,
@@ -732,7 +770,7 @@ impl LocalChatEngine {
             record: record.clone(),
             blob: None,
         });
-        self.core.broadcast_new_message(record.clone(), None).await;
+        self.core.broadcast_new_message(record.clone()).await;
         Ok(record)
     }
 
@@ -811,7 +849,7 @@ impl LocalChatEngine {
             record: record.clone(),
             blob: Some(blob_entry.clone()),
         });
-        self.core.broadcast_new_message(record.clone(), None).await;
+        self.core.broadcast_new_message(record.clone()).await;
         // Peers may remember that we did not have (or had changed) a file with this content.
         self.core.announce_blob_available(blob_entry.blake3).await;
         Ok((record, blob_entry))
@@ -907,53 +945,58 @@ impl LocalChatEngine {
             .map_err(SyncError::from)
     }
 
-    /// Delete a message on this device only. Whoever syncs from here later gets an empty mark in
-    /// its place. Returns where its attachment is, if no other message uses it, so that the caller
-    /// can also remove the file.
-    pub async fn delete_message(&self, msg_id: [u8; 16]) -> Result<Option<String>, SyncError> {
-        let storage = Arc::clone(&self.core.storage);
-        let (deleted, unused) = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
-            let deleted = storage.delete_message(&msg_id)?;
-            let unused = match deleted.as_ref().map(|(record, _)| &record.body) {
-                Some(MessageBody::Attachment(meta)) => storage
-                    .find_attachment_by_blake3(&meta.blake3)?
-                    .is_none()
-                    .then_some(meta.blake3),
-                _ => None,
-            };
-            Ok((deleted, unused))
+    /// Delete a message on the devices of `scope`. The ones that are off, or have an older version,
+    /// do it when they come back; any other device relays the order. With `delete_files`, each one
+    /// also deletes the file, but only if it received it and still keeps it unchanged in its folder
+    /// for received files. `chosen_file` is the file the person agreed to delete on this device.
+    ///
+    /// Returns what happened here, or `None` if this device was not included or no longer had it.
+    pub async fn delete_message(
+        &self,
+        msg_id: [u8; 16],
+        scope: DeletionScope,
+        delete_files: bool,
+        chosen_file: Option<String>,
+    ) -> Result<Option<DeletionOutcome>, SyncError> {
+        let core = &self.core;
+        let storage = Arc::clone(&core.storage);
+        let issued = tokio::task::spawn_blocking(move || {
+            storage.issue_deletion(&msg_id, scope, delete_files, chosen_file)
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
-
-        let Some((_, entry)) = deleted else {
+        let Some((_, applied)) = issued else {
             return Ok(None);
         };
-        if let Some(blake3) = unused {
-            self.stop_transfers(blake3).await?;
-            let part = self.core.config.staging_dir.join(part_file_name(&blake3));
-            let _ = tokio::task::spawn_blocking(move || fs::remove_file(part)).await;
+        let _ = core.events_tx.send(EngineEvent::ChatMetaChanged);
+        core.wake_deletions().await;
+        let Some(applied) = applied else {
+            return Ok(None);
+        };
+        core.after_deletion(&applied).await?;
+        if applied.outcome.is_some() {
+            return Ok(applied.outcome);
         }
-        let _ = self.core.events_tx.send(EngineEvent::MessageRemoved { msg_id });
-        Ok(entry
-            .filter(|e| e.state == BlobState::Available && !e.local_locator.is_empty())
-            .map(|e| e.local_locator))
+        core.run_file_deletions().await;
+        let ended = core.file_deletions.lock().await.remove(&applied.order_id);
+        // Without an answer, saving the result failed and it will be tried again on opening.
+        Ok(ended.or(Some(DeletionOutcome::FileFailed)))
     }
 
-    /// Stop sending and receiving an attachment until [`Self::retry_blob_download`].
-    pub async fn cancel_transfer(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
-        self.stop_transfers(blake3).await?;
+    /// Stop listing an answered deletion of [`ChatMeta::deletions`].
+    pub async fn dismiss_deletion(&self, order_id: [u8; 16]) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || storage.dismiss_deletion(&order_id))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
         let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
         Ok(())
     }
 
-    async fn stop_transfers(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
-        self.core.set_cancelled(blake3, true).await?;
-        self.core.pending_attachments.lock().await.remove(&blake3);
-        // A task without its slot ends by itself.
-        if let Some(slot) = self.core.downloads.lock().await.remove(&blake3) {
-            slot.notify.notify_one();
-        }
+    /// Stop sending and receiving an attachment until [`Self::retry_blob_download`].
+    pub async fn cancel_transfer(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
+        self.core.stop_transfers(blake3).await?;
+        let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
         Ok(())
     }
 
@@ -984,7 +1027,7 @@ impl LocalChatEngine {
         for (peer, tx) in sessions {
             let mut vector: BTreeMap<DeviceId, u64> = own.iter().copied().collect();
             vector.insert(core.device_id, acks.get(&peer).copied().unwrap_or(0));
-            core.enqueue_delta_batches(&tx, &vector).await?;
+            core.enqueue_delta_batches(&tx, peer, &vector).await?;
         }
         Ok(())
     }
@@ -1389,6 +1432,220 @@ impl EngineCore {
             .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
     }
 
+    async fn stop_transfers(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
+        self.set_cancelled(blake3, true).await?;
+        self.pending_attachments.lock().await.remove(&blake3);
+        // A task without its slot ends by itself.
+        if let Some(slot) = self.downloads.lock().await.remove(&blake3) {
+            slot.notify.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Finish what the database cannot do when a message is deleted here.
+    async fn after_deletion(&self, applied: &AppliedDeletion) -> Result<(), SyncError> {
+        if let Some(blake3) = applied.unused_blob {
+            self.stop_transfers(blake3).await?;
+            let part = self.config.staging_dir.join(part_file_name(&blake3));
+            let _ = tokio::task::spawn_blocking(move || fs::remove_file(part)).await;
+        }
+        if applied.was_visible {
+            let _ = self.events_tx.send(EngineEvent::MessageRemoved {
+                msg_id: applied.msg_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Delete the files whose message is already gone, and note how each one ended.
+    async fn run_file_deletions(&self) {
+        let mut ended = self.file_deletions.lock().await;
+        let storage = Arc::clone(&self.storage);
+        let sink = Arc::clone(&self.blob_sink);
+        let done = tokio::task::spawn_blocking(move || {
+            let mut done = Vec::new();
+            for task in storage.file_tasks().unwrap_or_default() {
+                let outcome = if task.chosen_here {
+                    sink.remove_file(&task.locator, true)
+                } else {
+                    match is_unchanged(&*sink, &task.locator, &task.blake3) {
+                        Ok(true) => sink.remove_file(&task.locator, false),
+                        Ok(false) => DeletionOutcome::KeptEdited,
+                        Err(SinkError::NotFound(_)) => DeletionOutcome::FileMissing,
+                        Err(e) => {
+                            warn!("could not check a file before deleting it: {e}");
+                            DeletionOutcome::FileFailed
+                        }
+                    }
+                };
+                match storage.finish_file_task(&task, outcome) {
+                    Ok(()) => {
+                        done.push((task.order_id, outcome));
+                    }
+                    Err(e) => warn!("could not save the result of a deletion: {e}"),
+                }
+            }
+            done
+        })
+        .await
+        .unwrap_or_default();
+        if done.is_empty() {
+            return;
+        }
+        ended.extend(done);
+        drop(ended);
+        let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+        self.wake_deletions().await;
+    }
+
+    /// There is something new about deletions to tell, or to ask, every peer that understands them.
+    async fn wake_deletions(&self) {
+        for session in self.active_peers.lock().await.values() {
+            session.deletions.notify_one();
+        }
+    }
+
+    async fn deletion_log(&self) -> Result<DeletionLog, SyncError> {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.deletion_log())
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
+            .map_err(SyncError::from)
+    }
+
+    /// Send a peer the deletions it does not know yet and ask it for the missing originals.
+    async fn share_deletions(
+        &self,
+        control_tx: &mpsc::Sender<ControlMessage>,
+        known: &Mutex<PeerDeletions>,
+    ) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.storage);
+        let (log, missing) = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+            Ok((storage.deletion_log()?, storage.missing_originals()?))
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+
+        // Not held while sending: the reader needs it, and the peer may be waiting for us to read.
+        let (orders, results, ask) = {
+            let mut known = known.lock().await;
+            let orders: Vec<_> = log
+                .orders
+                .iter()
+                .filter(|o| !known.orders.contains(&o.order_id))
+                .cloned()
+                .collect();
+            let results: Vec<_> = log
+                .results
+                .iter()
+                .filter(|r| !known.results.contains(&(r.order_id, r.device_id)))
+                .copied()
+                .collect();
+            known.note(&log);
+            let ask: Vec<[u8; 16]> = missing
+                .into_iter()
+                .filter(|id| known.requested.insert(*id))
+                .collect();
+            (orders, results, ask)
+        };
+        // Orders first: a result means nothing without its order.
+        for part in orders.chunks(MAX_DELETIONS_PER_FRAME) {
+            let _ = control_tx
+                .send(ControlMessage::Deletions { orders: part.to_vec(), results: Vec::new() })
+                .await;
+        }
+        for part in results.chunks(MAX_DELETIONS_PER_FRAME) {
+            let _ = control_tx
+                .send(ControlMessage::Deletions { orders: Vec::new(), results: part.to_vec() })
+                .await;
+        }
+        for part in ask.chunks(MAX_ORIGINALS_PER_REQUEST) {
+            let _ = control_tx
+                .send(ControlMessage::OriginalsRequest { msg_ids: part.to_vec() })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Obey and keep what a peer knows about deletions.
+    async fn receive_deletions(self: &Arc<Self>, log: DeletionLog) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.storage);
+        let (applied, changed) =
+            tokio::task::spawn_blocking(move || storage.receive_deletions(&log))
+                .await
+                .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        for deletion in &applied {
+            self.after_deletion(deletion).await?;
+        }
+        if applied.iter().any(|d| d.outcome.is_none()) {
+            // A big file takes a while to check: the conversation goes on meanwhile.
+            let core = Arc::clone(self);
+            tokio::spawn(async move { core.run_file_deletions().await });
+        }
+        if changed {
+            let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+            self.wake_deletions().await;
+        }
+        Ok(())
+    }
+
+    /// Answer an `OriginalsRequest` with the messages this device still has.
+    async fn send_originals(
+        &self,
+        control_tx: &mpsc::Sender<ControlMessage>,
+        peer_id: DeviceId,
+        msg_ids: Vec<[u8; 16]>,
+    ) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.storage);
+        let records = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+            let mut records = Vec::new();
+            for id in &msg_ids {
+                records.extend(storage.get_message(id)?);
+            }
+            storage.hide_deleted_for(&peer_id, &mut records)?;
+            records.retain(|r| !r.is_deleted());
+            Ok(records)
+        })
+        .await
+        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+
+        // The largest message fits 14 times in a frame.
+        for part in records.chunks(14) {
+            let batch = ControlMessage::DeltaBatch { messages: part.to_vec(), has_more: false };
+            if control_tx.send(batch).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Relay a message just received to the other peers, without its content for those that must
+    /// delete it.
+    async fn relay_message(&self, record: MessageRecord, from_peer: DeviceId) {
+        let sessions: Vec<(DeviceId, mpsc::Sender<ControlMessage>)> = self
+            .active_peers
+            .lock()
+            .await
+            .iter()
+            .filter(|(id, _)| **id != from_peer)
+            .map(|(id, s)| (*id, s.control_tx.clone()))
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        let storage = Arc::clone(&self.storage);
+        let _ = tokio::task::spawn_blocking(move || {
+            for (id, tx) in sessions {
+                let mut copy = [record.clone()];
+                if storage.hide_deleted_for(&id, &mut copy).is_ok() {
+                    let [copy] = copy;
+                    let _ = tx.try_send(ControlMessage::NewMessage(copy));
+                }
+            }
+        })
+        .await;
+    }
+
     /// `vector` is what `peer` says it has: note which of our own messages reached it.
     async fn note_peer_vector(&self, peer: DeviceId, vector: &BTreeMap<DeviceId, u64>) {
         let Some(&seq) = vector.get(&self.device_id) else {
@@ -1761,7 +2018,8 @@ impl EngineCore {
         }
 
         let is_canonical = self.is_canonical_connection(&peer_id, is_initiator);
-        let is_v2 = negotiated_sync_v2(&conn);
+        let version = negotiated_sync_version(&conn);
+        let is_v2 = version >= 2;
 
         // Open (client) or accept (server) the dedicated bidirectional control stream first.
         let (mut ctrl_send, mut ctrl_recv) = if is_initiator {
@@ -1849,11 +2107,46 @@ impl EngineCore {
             }
         };
 
+        // Deletions go before any message, so that a deleted one is never shown on the way.
+        let known_deletions = Arc::new(Mutex::new(PeerDeletions::default()));
+        if version >= 3 {
+            let Ok(log) = self.deletion_log().await else {
+                conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"deletions error");
+                return;
+            };
+            let digest = log.digest();
+            if write_frame(&mut ctrl_send, &ControlMessage::DeletionDigest { digest })
+                .await
+                .is_err()
+            {
+                conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"digest send failed");
+                return;
+            }
+            let answer = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_frame::<_, ControlMessage>(&mut ctrl_recv),
+            )
+            .await;
+            match answer {
+                Ok(Ok(ControlMessage::DeletionDigest { digest: theirs })) => {
+                    // The usual case when reconnecting: nothing to send.
+                    if theirs == digest {
+                        known_deletions.lock().await.note(&log);
+                    }
+                }
+                _ => {
+                    conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"expected DeletionDigest");
+                    return;
+                }
+            }
+        }
+
         // Collision resolution via deterministic tie-breaker (smaller device_id wins).
         let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAPACITY);
         let delta_in_flight = Arc::new(AtomicBool::new(false));
         let stable_id = conn.stable_id();
         let ack = Arc::new(Notify::new());
+        let deletions = Arc::new(Notify::new());
         loop {
             let mut peers = self.active_peers.lock().await;
             if let Some(existing) = peers.get(&peer_id) {
@@ -1889,7 +2182,8 @@ impl EngineCore {
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
                     is_canonical,
-                    is_v2,
+                    version,
+                    deletions: Arc::clone(&deletions),
                     ack: Arc::clone(&ack),
                     probing: Arc::new(AtomicBool::new(false)),
                 },
@@ -1911,7 +2205,7 @@ impl EngineCore {
             // Peers dial from their main sync endpoint, so the remote address of an authenticated
             // incoming connection is also where they can be reached.
             let known_addr = dialed_addr.unwrap_or_else(|| conn.remote_address());
-            let _ = tokio::task::spawn_blocking(move || {
+            let new_version = tokio::task::spawn_blocking(move || {
                 if let Ok(Some(mut peer)) = storage.get_trusted_peer(peer_id) {
                     let mut changed = false;
                     if peer.display_name != peer_display_name {
@@ -1927,8 +2221,12 @@ impl EngineCore {
                         let _ = storage.upsert_trusted_peer(&peer);
                     }
                 }
+                storage.record_peer_protocol(peer_id, version)
             })
             .await;
+            if matches!(new_version, Ok(Ok(true))) {
+                let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
+            }
         }
 
         // Spawn dedicated writer task for the control stream.
@@ -1955,10 +2253,30 @@ impl EngineCore {
             }
         });
 
+        if version >= 3 {
+            if let Err(e) = self.share_deletions(&control_tx, &known_deletions).await {
+                warn!("failed to share deletions: {e}");
+            }
+        }
+        // The only one that shares from here on, so that orders and results keep their order.
+        let deletion_task = tokio::spawn({
+            let core = Arc::clone(&self);
+            let tx = control_tx.clone();
+            let known = Arc::clone(&known_deletions);
+            async move {
+                while version >= 3 && !tx.is_closed() {
+                    deletions.notified().await;
+                    if let Err(e) = core.share_deletions(&tx, &known).await {
+                        warn!("failed to share deletions: {e}");
+                    }
+                }
+            }
+        });
+
         // Enqueue initial bidirectional delta batches from our storage against peer's version_vector.
         let remote_vv: BTreeMap<DeviceId, u64> = remote_vv_vec.into_iter().collect();
         self.note_peer_vector(peer_id, &remote_vv).await;
-        if let Err(e) = self.enqueue_delta_batches(&control_tx, &remote_vv).await {
+        if let Err(e) = self.enqueue_delta_batches(&control_tx, peer_id, &remote_vv).await {
             warn!("failed to enqueue initial delta batches: {e}");
         }
 
@@ -2058,7 +2376,7 @@ impl EngineCore {
             }
 
             match msg {
-                ControlMessage::Hello { .. } => {
+                ControlMessage::Hello { .. } | ControlMessage::DeletionDigest { .. } => {
                     let _ = ctrl_recv.stop(VarInt::from_u32(ERR_INVALID_FRAME));
                     conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"duplicate Hello");
                     break;
@@ -2072,7 +2390,7 @@ impl EngineCore {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
-                        let res = self.enqueue_delta_batches(&control_tx, &from_vector).await;
+                        let res = self.enqueue_delta_batches(&control_tx, peer_id, &from_vector).await;
                         delta_in_flight.store(false, Ordering::SeqCst);
                         if let Err(e) = res {
                             warn!("failed to answer DeltaRequest: {e}");
@@ -2121,6 +2439,18 @@ impl EngineCore {
                     }
                     self.handle_blob_available(peer_id, blake3).await;
                 }
+                ControlMessage::Deletions { orders, results } => {
+                    let log = DeletionLog { orders, results };
+                    known_deletions.lock().await.note(&log);
+                    if let Err(e) = self.receive_deletions(log).await {
+                        warn!("failed to apply deletions: {e}");
+                    }
+                }
+                ControlMessage::OriginalsRequest { msg_ids } => {
+                    if let Err(e) = self.send_originals(&control_tx, peer_id, msg_ids).await {
+                        warn!("failed to answer OriginalsRequest: {e}");
+                    }
+                }
                 ControlMessage::NewMessage(rec) => {
                     match self.ingest_remote_record(peer_id, &rec).await {
                         Ok(IngestAction::Inserted) | Ok(IngestAction::Ignored) => {
@@ -2147,6 +2477,7 @@ impl EngineCore {
         conn.close(VarInt::from_u32(0), b"session ended");
         writer_task.abort();
         ack_task.abort();
+        deletion_task.abort();
         blob_accept_task.abort();
 
         // Remove this session only if it is still the registered connection for `peer_id`.
@@ -2200,6 +2531,7 @@ impl EngineCore {
     async fn enqueue_delta_batches(
         &self,
         control_tx: &mpsc::Sender<ControlMessage>,
+        peer_id: DeviceId,
         remote_vv: &BTreeMap<DeviceId, u64>,
     ) -> Result<(), SyncError> {
         let mut cursor = remote_vv.clone();
@@ -2208,7 +2540,13 @@ impl EngineCore {
             let storage = Arc::clone(&self.storage);
             let cursor_clone = cursor.clone();
             let (mut batch, mut has_more) = tokio::task::spawn_blocking(move || {
-                storage.delta_after(&cursor_clone, DELTA_BATCH_MAX_BYTES, MAX_DELTA_BATCH_COUNT)
+                let (mut batch, has_more) = storage.delta_after(
+                    &cursor_clone,
+                    DELTA_BATCH_MAX_BYTES,
+                    MAX_DELTA_BATCH_COUNT,
+                )?;
+                storage.hide_deleted_for(&peer_id, &mut batch)?;
+                Ok::<_, StorageError>((batch, has_more))
             })
             .await
             .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
@@ -2268,7 +2606,7 @@ impl EngineCore {
         let rec_clone = rec.clone();
         let db_res = tokio::task::spawn_blocking(move || {
             let outcome = storage.insert_remote_message(&rec_clone)?;
-            let stored = if outcome == InsertOutcome::Inserted {
+            let stored = if matches!(outcome, InsertOutcome::Inserted | InsertOutcome::Recovered) {
                 let normalized = storage.get_message(&rec_clone.msg_id)?;
                 let blob = match normalized.as_ref().map(|r| &r.body) {
                     Some(MessageBody::Attachment(meta)) => storage.get_blob(&meta.blake3)?,
@@ -2284,7 +2622,10 @@ impl EngineCore {
         .map_err(|e| (ERR_INVALID_FRAME, format!("spawn_blocking failed: {e}")))?;
 
         match db_res {
-            Ok((InsertOutcome::Inserted, Some((stored_rec, existing_blob)))) => {
+            Ok((
+                InsertOutcome::Inserted | InsertOutcome::Recovered,
+                Some((stored_rec, existing_blob)),
+            )) => {
                 if !stored_rec.is_deleted() {
                     let _ = self.events_tx.send(EngineEvent::MessageAdded {
                         record: stored_rec.clone(),
@@ -2293,8 +2634,13 @@ impl EngineCore {
                 }
 
                 // Transitive relay to other online peers (not back to sender).
-                self.broadcast_new_message(stored_rec.clone(), Some(from_peer))
-                    .await;
+                // What was deleted only here goes on whole to the ones that keep it.
+                let relayed = if stored_rec.is_deleted() { rec } else { &stored_rec };
+                self.relay_message(relayed.clone(), from_peer).await;
+                if rec.is_deleted() {
+                    // Perhaps it was deleted only there: another peer may still have it.
+                    self.wake_deletions().await;
+                }
 
                 // Queue attachment download if not already locally available.
                 if let MessageBody::Attachment(meta) = stored_rec.body {
@@ -2327,7 +2673,7 @@ impl EngineCore {
 
                 Ok(IngestAction::Inserted)
             }
-            Ok((InsertOutcome::Inserted, None))
+            Ok((InsertOutcome::Inserted | InsertOutcome::Recovered, None))
             | Ok((InsertOutcome::Duplicate, _))
             | Ok((InsertOutcome::OriginRevoked, _)) => Ok(IngestAction::Ignored),
             Ok((InsertOutcome::GapDetected { .. }, _)) => Ok(IngestAction::GapDetected),
@@ -2349,14 +2695,10 @@ impl EngineCore {
         }
     }
 
-    async fn broadcast_new_message(&self, record: MessageRecord, exclude_peer: Option<DeviceId>) {
+    async fn broadcast_new_message(&self, record: MessageRecord) {
         let senders: Vec<mpsc::Sender<ControlMessage>> = {
             let peers = self.active_peers.lock().await;
-            peers
-                .iter()
-                .filter(|(id, _)| Some(**id) != exclude_peer)
-                .map(|(_, s)| s.control_tx.clone())
-                .collect()
+            peers.values().map(|s| s.control_tx.clone()).collect()
         };
         for tx in senders {
             let _ = tx.try_send(ControlMessage::NewMessage(record.clone()));
@@ -2369,7 +2711,7 @@ impl EngineCore {
             let peers = self.active_peers.lock().await;
             peers
                 .values()
-                .filter(|s| s.is_v2)
+                .filter(|s| s.version >= 2)
                 .map(|s| s.control_tx.clone())
                 .collect()
         };
@@ -2846,6 +3188,20 @@ fn own_slot<'a>(
     downloads
         .get_mut(blake3)
         .filter(|slot| Arc::ptr_eq(&slot.notify, notify))
+}
+
+/// The file is still, byte by byte, the one that was received.
+fn is_unchanged(
+    sink: &dyn BlobSink,
+    locator: &str,
+    blake3: &[u8; 32],
+) -> Result<bool, SinkError> {
+    let mut reader = sink.open_blob_reader(locator)?;
+    let len = reader.len();
+    match hash_blob_reader(&mut *reader, len) {
+        Ok(actual) => Ok(actual == *blake3),
+        Err(e) => Err(SinkError::Io(e.to_string())),
+    }
 }
 
 /// New address to announce, or `None` while the current one is still valid or there is no network.

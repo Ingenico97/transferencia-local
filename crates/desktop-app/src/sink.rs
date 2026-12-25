@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use core_storage::{publish_staging_to_dir, StorageError, MAX_FILE_SIZE_BYTES};
+use core_storage::{publish_staging_to_dir, DeletionOutcome, StorageError, MAX_FILE_SIZE_BYTES};
 use core_sync::{BlobReader, BlobSink, SinkError};
 
 /// Name of the user inbox folder created inside Windows Documents (or user profile fallback).
@@ -253,6 +253,32 @@ impl BlobSink for DesktopBlobSink {
         Some(self.inbox_dir())
     }
 
+    fn remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome {
+        let path = Path::new(local_locator);
+        let target = match resolve_open_received_target(path) {
+            Ok((target, _)) => target,
+            Err(SinkError::NotFound(_)) => return DeletionOutcome::FileMissing,
+            Err(e) => {
+                tracing::warn!("a received file cannot be deleted: {e}");
+                return DeletionOutcome::FileFailed;
+            }
+        };
+        if chosen_here {
+            return match recycle_file(&target) {
+                Ok(()) => DeletionOutcome::FileDeleted,
+                Err(e) => {
+                    tracing::warn!("could not recycle a file: {e}");
+                    DeletionOutcome::FileFailed
+                }
+            };
+        }
+        // `target` has its links resolved: a folder that leads elsewhere does not count.
+        if !target.starts_with(self.inbox_dir()) {
+            return DeletionOutcome::KeptOutside;
+        }
+        recycle_silently(&target)
+    }
+
     fn blob_exists_with_size(&self, local_locator: &str, expected_size: u64) -> bool {
         if local_locator.is_empty() {
             return false;
@@ -402,6 +428,192 @@ pub fn recycle_file(path: &Path) -> Result<(), SinkError> {
 #[cfg(not(windows))]
 pub fn recycle_file(_path: &Path) -> Result<(), SinkError> {
     Err(SinkError::Io("no disponible en este sistema".into()))
+}
+
+/// Move a file to the Recycle Bin without ever showing anything. If the drive has no Recycle Bin,
+/// or the file does not fit in it, the file stays where it is.
+#[cfg(windows)]
+fn recycle_silently(path: &Path) -> DeletionOutcome {
+    let path = path.to_path_buf();
+    // The shell requires a thread with its own apartment.
+    let done = std::thread::spawn(move || recycle::silently(&path)).join();
+    match done {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::warn!("could not recycle a file: {e}");
+            DeletionOutcome::FileFailed
+        }
+        Err(_) => DeletionOutcome::FileFailed,
+    }
+}
+
+#[cfg(not(windows))]
+fn recycle_silently(_path: &Path) -> DeletionOutcome {
+    DeletionOutcome::KeptNoRecycleBin
+}
+
+#[cfg(windows)]
+mod recycle {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use core_storage::DeletionOutcome;
+    use windows::core::{implement, Result, HRESULT, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::E_ABORT;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+        IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NO_UI,
+        TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+
+    /// Windows announces before deleting whether the file will really go to the Recycle Bin.
+    #[implement(IFileOperationProgressSink)]
+    struct OnlyRecycle {
+        refused: Arc<AtomicBool>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for OnlyRecycle_Impl {
+        fn PreDeleteItem(&self, flags: u32, _item: Option<&IShellItem>) -> Result<()> {
+            if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+                self.refused.store(true, Ordering::SeqCst);
+                return Err(E_ABORT.into());
+            }
+            Ok(())
+        }
+        fn StartOperations(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _result: HRESULT) -> Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: &PCWSTR,
+            _: u32,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn silently(path: &Path) -> Result<DeletionOutcome> {
+        // SAFETY: this thread was created for this call, so nobody else depends on its apartment.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let result = in_apartment(path);
+            CoUninitialize();
+            result
+        }
+    }
+
+    /// # Safety
+    /// COM must be initialized on this thread.
+    unsafe fn in_apartment(path: &Path) -> Result<DeletionOutcome> {
+        let refused = Arc::new(AtomicBool::new(false));
+        let sink: IFileOperationProgressSink = OnlyRecycle {
+            refused: Arc::clone(&refused),
+        }
+        .into();
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        operation.SetOperationFlags(FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+        operation.DeleteItem(&item, &sink)?;
+        let performed = operation.PerformOperations();
+        if refused.load(Ordering::SeqCst) {
+            return Ok(DeletionOutcome::KeptNoRecycleBin);
+        }
+        performed?;
+        if operation.GetAnyOperationsAborted()?.as_bool() || path.exists() {
+            return Ok(DeletionOutcome::FileFailed);
+        }
+        Ok(DeletionOutcome::FileDeleted)
+    }
 }
 
 #[cfg(windows)]
@@ -625,5 +837,66 @@ mod tests {
         let (part, hash) = write_temp_staging(staging.path(), "b.part", b"own");
         let own = sink.publish_own_file(&part, "captura.png", &hash).unwrap();
         assert!(mark(&own).is_err());
+    }
+
+    #[test]
+    fn a_remote_deletion_never_leaves_the_received_files_folder() {
+        let tmp = TempDir::new().expect("temp dir");
+        let sink = DesktopBlobSink::with_inbox_dir(tmp.path().join("inbox"), false).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"mine").unwrap();
+        for sneaky in [original.clone(), sink.inbox_dir().join("..").join("original.txt")] {
+            let outcome = sink.remove_file(sneaky.to_str().unwrap(), false);
+            assert_eq!(outcome, DeletionOutcome::KeptOutside);
+        }
+        // Similar name, different folder.
+        let similar = tmp.path().join("inbox viejo");
+        fs::create_dir(&similar).unwrap();
+        fs::write(similar.join("a.txt"), b"a").unwrap();
+        let outcome = sink.remove_file(similar.join("a.txt").to_str().unwrap(), false);
+        assert_eq!(outcome, DeletionOutcome::KeptOutside);
+        assert!(original.exists() && similar.join("a.txt").exists());
+
+        let missing = sink.inbox_dir().join("no.txt");
+        assert_eq!(sink.remove_file(missing.to_str().unwrap(), false), DeletionOutcome::FileMissing);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_open_elsewhere_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempDir::new().expect("temp dir");
+        let sink = DesktopBlobSink::with_inbox_dir(tmp.path().join("inbox"), false).unwrap();
+        let file = sink.inbox_dir().join("abierto.txt");
+        fs::write(&file, b"x").unwrap();
+        // Like Word: nobody else may delete it meanwhile.
+        let open = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert_eq!(sink.remove_file(file.to_str().unwrap(), false), DeletionOutcome::FileFailed);
+        assert!(file.exists());
+        drop(open);
+    }
+
+    /// Leaves a small file in the real Recycle Bin: run it by hand with `--ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn recycles_only_where_there_is_a_recycle_bin() {
+        let tmp = TempDir::new().expect("temp dir");
+        let sink = DesktopBlobSink::with_inbox_dir(tmp.path().join("inbox"), false).unwrap();
+        let file = sink.inbox_dir().join("prueba de papelera.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(sink.remove_file(file.to_str().unwrap(), false), DeletionOutcome::FileDeleted);
+        assert!(!file.exists());
+
+        // The same disk seen as a network folder, which has none.
+        fs::write(&file, b"x").unwrap();
+        let network = file.to_str().unwrap().replacen(":", "$", 1);
+        let network = PathBuf::from(format!(r"\\localhost\{network}"));
+        if network.exists() {
+            assert_eq!(recycle_silently(&network), DeletionOutcome::KeptNoRecycleBin);
+            assert!(file.exists());
+        } else {
+            eprintln!("no administrative share here: network case not checked");
+        }
     }
 }

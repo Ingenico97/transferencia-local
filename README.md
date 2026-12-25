@@ -52,7 +52,13 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Si Android deja de recibir con la pantalla apagada**, abre los ajustes de la app en Android y, en *Batería*, elige **Sin restricciones**. En los Samsung suele hacer falta.
 - **Si no ves los avisos en Windows**, revisa *Configuración → Sistema → Notificaciones*. La app te lo dice en **Ajustes** cuando están apagadas.
 - **Bajo cada mensaje tuyo ves si llegó:** *Enviando*, *Entregado*, *Entregado a 1 de 2*, *Pendiente* o *Envío interrumpido*, con **Reintentar** cuando hace falta. Los archivos muestran su avance y se pueden cancelar.
-- **Borrar es solo en ese equipo.** Si borras un mensaje en todos, un equipo que emparejes después ya no lo recibirá. Si lo borraste en uno y otro lo conserva, el equipo nuevo recibe lo que tenga el primero que se conecte con él.
+- **Al borrar eliges dónde:** *Solo en este equipo*, *En todos mis equipos* o *Elegir equipos*.
+  - Si uno está apagado, lo borra cuando vuelve a conectarse, aunque el equipo que dio la orden ya no esté: los demás se la pasan. Una vez enviada, no se puede deshacer.
+  - Lo borrado *en todos* tampoco llega a los equipos que emparejes después.
+  - El borrado llega a los equipos con la v0.5.0 o posterior. Si uno tiene una versión anterior, la app te avisa y lo borra cuando lo actualices.
+  - En **Ajustes → Borrados pendientes** ves qué equipos faltan.
+- **Borrar también el archivo** es opcional. En los otros equipos solo se borran archivos que la app recibió desde la v0.5.0, que siguen en la carpeta de recibidos y que nadie editó. En un PC van a la Papelera; en Android se borran para siempre. Los originales de quien los envió no se tocan. Si un archivo se conserva, la app te dice por qué.
+- **Cualquier equipo emparejado puede borrar en los demás.** Empareja solo equipos tuyos o de total confianza.
 - **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
 - **Si un archivo falla**, su tarjeta muestra el motivo y un botón **Reintentar**. La app deja siempre un mínimo de 512 MiB libres en el disco.
 - **Si envías un archivo y luego lo modificas** antes de que el otro termine de descargarlo, el otro verá *"El archivo original cambió"*. Envíalo otra vez.

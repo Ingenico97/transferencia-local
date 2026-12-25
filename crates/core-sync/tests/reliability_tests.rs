@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use core_storage::{AttachmentMeta, BlobState, Storage};
 use core_sync::{
-    build_pairing_server_config, build_sync_client_config, build_sync_server_config,
+    build_pairing_server_config, build_sync_server_config,
     generate_ed25519_identity, read_frame, write_frame, BlobRequest, ControlMessage, EngineEvent,
     PairingMessage,
     TransferConfig, TransferManager, TrustStore, FIXED_SNI,
@@ -110,7 +110,7 @@ async fn silent_peer_times_out() {
     });
     let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(
-        build_sync_client_config(&cli.cert_der, &cli.key_pkcs8_der, cli_trust).unwrap(),
+        scripted_client_config(&cli.cert_der, &cli.key_pkcs8_der, cli_trust).unwrap(),
     );
     let conn = ep.connect(addr, FIXED_SNI).unwrap().await.unwrap();
     let (_sd_tx, sd_rx) = watch::channel(false);
@@ -403,7 +403,7 @@ async fn download_does_not_outlive_the_control_stream() {
     trust.upsert_trusted(a.device_id(), a.engine.local_info().cert_sha256);
     let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(
-        build_sync_client_config(
+        scripted_client_config(
             ident.identity_cert_der.as_deref().unwrap(),
             ident.identity_key_pkcs8.as_deref().unwrap(),
             trust,

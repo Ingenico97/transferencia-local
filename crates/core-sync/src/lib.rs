@@ -38,10 +38,11 @@ pub use sync_engine::{
 pub use tls::{
     build_pairing_manual_client_config, build_pairing_qr_client_config,
     build_pairing_server_config, build_pairing_transport_config, build_sync_client_config,
-    build_sync_server_config, build_sync_transport_config, negotiated_sync_v2, ring_crypto_provider,
+    build_sync_client_config_up_to, build_sync_server_config, build_sync_server_config_up_to,
+    build_sync_transport_config, negotiated_sync_version, ring_crypto_provider,
     TrustStore,
     TrustedCertEntry, FIXED_SNI, KEEP_ALIVE_INTERVAL, MAX_CONCURRENT_BIDI_STREAMS,
     MAX_CONCURRENT_UNI_STREAMS, MAX_IDLE_TIMEOUT, PAIRING_ALPN, RECEIVE_WINDOW, SEND_WINDOW,
-    STREAM_RECEIVE_WINDOW, SYNC_ALPN, SYNC_ALPN_V2,
+    STREAM_RECEIVE_WINDOW, SYNC_ALPN, SYNC_ALPN_V2, SYNC_ALPN_V3, SYNC_VERSION,
 };
 pub use transfer::{compute_reader_tail_blake3, hash_blob_reader, DownloadOutcome, TransferConfig, TransferManager};

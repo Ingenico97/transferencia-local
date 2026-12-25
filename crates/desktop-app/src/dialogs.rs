@@ -1,6 +1,6 @@
 //! Small windows over the chat: what is about to be sent, deleting and naming.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use core_storage::DeviceId;
 use egui::{vec2, Context, Key, Modifiers, RichText, Ui};
@@ -69,7 +69,7 @@ pub enum Answer<T> {
     Accept(T),
 }
 
-fn window(ctx: &Context, title: &str, add: impl FnOnce(&mut Ui)) {
+pub fn window(ctx: &Context, title: &str, add: impl FnOnce(&mut Ui)) {
     // Dims the chat and keeps the clicks away from it.
     let frame = egui::Frame::popup(&ctx.style()).inner_margin(18);
     egui::Modal::new(egui::Id::new("dialog")).frame(frame).show(ctx, |ui| {
@@ -80,7 +80,7 @@ fn window(ctx: &Context, title: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn keys(ctx: &Context) -> (bool, bool) {
+pub fn keys(ctx: &Context) -> (bool, bool) {
     ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::NONE, Key::Enter),
@@ -89,7 +89,7 @@ fn keys(ctx: &Context) -> (bool, bool) {
     })
 }
 
-fn buttons(ui: &mut Ui, accept: &str, enabled: bool, (enter, escape): (bool, bool)) -> Answer<()> {
+pub fn buttons(ui: &mut Ui, accept: &str, enabled: bool, (enter, escape): (bool, bool)) -> Answer<()> {
     let c = Colors::get(ui.ctx());
     let mut answer = Answer::Wait;
     ui.add_space(12.0);
@@ -166,41 +166,6 @@ pub fn confirm_send(
     if items.is_empty() {
         return Answer::Cancel;
     }
-    answer
-}
-
-#[derive(Debug, Clone)]
-pub struct DeleteAsk {
-    pub msg_id: [u8; 16],
-    /// The file received with the message, when it can be thrown away too.
-    pub file: Option<String>,
-    pub also_file: bool,
-    /// Another device is still missing it.
-    pub undelivered: bool,
-}
-
-pub fn confirm_delete(ctx: &Context, ask: &mut DeleteAsk) -> Answer<()> {
-    let keys = keys(ctx);
-    let mut answer = Answer::Wait;
-    window(ctx, "¿Borrar de este PC?", |ui| {
-        ui.label("Se borra solo en este equipo. Los demás conservan su copia.");
-        if ask.undelivered {
-            let warn = Colors::get(ui.ctx()).warn;
-            ui.label(
-                RichText::new("Aún no llega a todos tus equipos. Si lo borras ahora, puede que ya no lo reciban.")
-                    .color(warn),
-            );
-        }
-        if let Some(path) = &ask.file {
-            ui.add_space(6.0);
-            let name = Path::new(path)
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            ui.checkbox(&mut ask.also_file, "Enviar también el archivo a la Papelera");
-            ui.add(egui::Label::new(RichText::new(name).size(12.5)).truncate());
-        }
-        answer = buttons(ui, "Borrar", true, keys);
-    });
     answer
 }
 

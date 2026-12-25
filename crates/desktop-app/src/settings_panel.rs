@@ -12,6 +12,7 @@ use crate::theme::{bold, contrast, Colors, Seed, PALETTES};
 pub enum PanelAction {
     Close,
     Devices,
+    Deletions,
     OpenInbox,
     ChooseInbox,
     DefaultInbox,
@@ -24,6 +25,7 @@ pub enum PanelAction {
 /// Data shown under "Más".
 pub struct PanelInfo {
     pub peers: String,
+    pub deletions: String,
     pub inbox: String,
     pub has_tray: bool,
     /// Notifications are off in Windows itself.
@@ -250,6 +252,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<Pa
             section(ui, "General");
             if row(ui, "Equipos", &info.peers, Some("Ver")) {
                 action = Some(PanelAction::Devices);
+            }
+            if row(ui, "Borrados pendientes", &info.deletions, Some("Ver")) {
+                action = Some(PanelAction::Deletions);
             }
             if row(ui, "Este PC", &info.device, Some("Cambiar nombre")) {
                 action = Some(PanelAction::Rename);

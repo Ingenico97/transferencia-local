@@ -4,7 +4,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use core_storage::BlobState;
+use core_storage::{BlobState, DeletionOutcome, DeletionScope};
 use core_sync::EngineEvent;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -16,14 +16,6 @@ async fn pair() -> (TestNode, TestNode) {
     pair_nodes_via_qr(&a, &b).await;
     connect_paired_nodes(&a, &b).await;
     (a, b)
-}
-
-async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !check().await {
-        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -159,9 +151,11 @@ async fn deleted_everywhere_never_reaches_a_new_device() {
 
     let file_msg = a.engine.list_messages(None, 10).await.unwrap()[1].0.msg_id;
     for node in [&a, &b] {
-        assert!(node.engine.delete_message(secret.msg_id).await.unwrap().is_none());
-        let path = node.engine.delete_message(file_msg).await.unwrap();
-        assert!(path.unwrap().ends_with("secreto.bin"));
+        let here = || DeletionScope::Devices(vec![node.device_id()]);
+        let engine = &node.engine;
+        let done = engine.delete_message(secret.msg_id, here(), false, None).await.unwrap();
+        assert_eq!(done, Some(DeletionOutcome::Deleted));
+        engine.delete_message(file_msg, here(), false, None).await.unwrap();
         assert_eq!(node.engine.list_messages(None, 10).await.unwrap().len(), 1);
     }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
@@ -8,28 +8,29 @@ use rand::RngCore;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use uuid::{NoContext, Timestamp, Uuid};
 
+use crate::deletions;
 use crate::error::StorageError;
 use crate::sanitizer::{sanitize_display_name, sanitize_filename, sanitize_mime_type, truncate_utf8};
 use crate::types::{
     decode_postcard_exact, encode_postcard, now_unix_ms, uuidv7_timestamp_ms, AttachmentMeta,
     BlobState, ChatMeta, DeviceId, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody, MessageRecord,
-    TrustedPeer, DELETED_MARK, DB_SCHEMA_VERSION, MAX_CAPTION_BYTES, MAX_CERT_DER_BYTES, MAX_DISPLAY_NAME_BYTES,
+    TrustedPeer, DB_SCHEMA_VERSION, MAX_CAPTION_BYTES, MAX_CERT_DER_BYTES, MAX_DISPLAY_NAME_BYTES,
     MAX_FILENAME_BYTES, MAX_FILE_SIZE_BYTES, MAX_HLC_AHEAD_MS, MAX_LIST_MESSAGES_LIMIT, MAX_MIME_TYPE_BYTES,
     MAX_ORIGINAL_NAME_BYTES, MAX_TEXT_MESSAGE_BYTES, MAX_TRUSTED_PEERS, MAX_UUID_V7_MS,
 };
 
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const TRUSTED_PEERS_TABLE: TableDefinition<DeviceId, &[u8]> = TableDefinition::new("trusted_peers");
-const REVOKED_PEERS_TABLE: TableDefinition<DeviceId, u64> = TableDefinition::new("revoked_peers");
-const MESSAGES_TABLE: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("messages");
+pub(crate) const TRUSTED_PEERS_TABLE: TableDefinition<DeviceId, &[u8]> = TableDefinition::new("trusted_peers");
+pub(crate) const REVOKED_PEERS_TABLE: TableDefinition<DeviceId, u64> = TableDefinition::new("revoked_peers");
+pub(crate) const MESSAGES_TABLE: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("messages");
 const ORIGIN_INDEX_TABLE: TableDefinition<(DeviceId, u64), [u8; 16]> =
     TableDefinition::new("origin_index");
 const VERSION_VECTOR_TABLE: TableDefinition<DeviceId, u64> = TableDefinition::new("version_vector");
-const BLOBS_TABLE: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("blobs");
+pub(crate) const BLOBS_TABLE: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("blobs");
 // Tablas agregadas en la v0.3.0. Se crean al abrir una base anterior y la v0.2.0 las ignora, así
 // que no cambian `DB_SCHEMA_VERSION`.
 const PEER_ACKS_TABLE: TableDefinition<DeviceId, u64> = TableDefinition::new("peer_acks");
-const BLOB_RECEIPTS_TABLE: TableDefinition<([u8; 32], DeviceId), ()> =
+pub(crate) const BLOB_RECEIPTS_TABLE: TableDefinition<([u8; 32], DeviceId), ()> =
     TableDefinition::new("blob_receipts");
 const CANCELLED_BLOBS_TABLE: TableDefinition<[u8; 32], ()> = TableDefinition::new("cancelled_blobs");
 const NICKNAMES_TABLE: TableDefinition<DeviceId, &str> = TableDefinition::new("nicknames");
@@ -44,7 +45,7 @@ const META_KEY_TRACKING_SINCE_MS: &str = "tracking_since_ms";
 
 /// Almacenamiento local síncrono ACID sobre `redb`.
 pub struct Storage {
-    db: Database,
+    pub(crate) db: Database,
 }
 
 impl Storage {
@@ -71,6 +72,8 @@ impl Storage {
             let _ = write_txn.open_table(BLOB_RECEIPTS_TABLE)?;
             let _ = write_txn.open_table(CANCELLED_BLOBS_TABLE)?;
             let _ = write_txn.open_table(NICKNAMES_TABLE)?;
+            // Agregadas en la v0.5.0, con la misma regla.
+            deletions::create_tables(&write_txn)?;
 
             let existing_version = meta.get(META_KEY_SCHEMA_VERSION)?.map(|v| v.value().to_vec());
             match existing_version {
@@ -148,6 +151,16 @@ impl Storage {
         write_txn.commit()?;
 
         Ok(identity)
+    }
+
+    /// Identificador de este equipo, que ya debe existir.
+    pub fn device_id(&self) -> Result<DeviceId, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let id = meta.get(META_KEY_DEVICE_ID)?.ok_or(StorageError::NotFound)?;
+        id.value()
+            .try_into()
+            .map_err(|_| StorageError::Codec("invalid device_id length in meta".into()))
     }
 
     /// Persiste la clave privada Ed25519 (PKCS#8 DER) y el certificado X.509 DER locales en `meta`.
@@ -276,7 +289,7 @@ impl Storage {
         };
 
         let write_txn = self.db.begin_write()?;
-        let outcome = {
+        let outcome = 'done: {
             let mut meta = write_txn.open_table(META_TABLE)?;
             let revoked_peers = write_txn.open_table(REVOKED_PEERS_TABLE)?;
             let mut messages = write_txn.open_table(MESSAGES_TABLE)?;
@@ -331,6 +344,18 @@ impl Storage {
                 // mantiene lo suyo.
                 let same_slot = existing_record.msg_id == normalized_record.msg_id
                     && (existing_record.is_deleted() || normalized_record.is_deleted());
+                // Salvo que aquí solo hubiera llegado la marca: entonces este es el original.
+                if same_slot
+                    && !normalized_record.is_deleted()
+                    && existing_record.created_at_ms == normalized_record.created_at_ms
+                    && deletions::take_missing(&write_txn, &existing_msg_id)?
+                {
+                    messages.insert(
+                        &existing_msg_id,
+                        encode_postcard(&normalized_record)?.as_slice(),
+                    )?;
+                    break 'done InsertOutcome::Recovered;
+                }
                 if existing_record == normalized_record || same_slot {
                     return Ok(InsertOutcome::Duplicate);
                 }
@@ -355,7 +380,23 @@ impl Storage {
                 });
             }
 
-            let encoded = encode_postcard(&normalized_record)?;
+            // La orden de borrarlo puede haber llegado antes que él.
+            let ordered = match meta.get(META_KEY_DEVICE_ID)? {
+                Some(id) => match DeviceId::try_from(id.value()) {
+                    Ok(me) => deletions::is_ordered(&write_txn, &normalized_record.msg_id, &me)?,
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            let stored = if ordered {
+                deletions::deleted_mark(&normalized_record)
+            } else {
+                normalized_record.clone()
+            };
+            if normalized_record.is_deleted() && !ordered {
+                deletions::note_missing(&write_txn, &normalized_record.msg_id)?;
+            }
+            let encoded = encode_postcard(&stored)?;
             messages.insert(&normalized_record.msg_id, encoded.as_slice())?;
             origin_index.insert(
                 &(normalized_record.origin_device, normalized_record.origin_seq),
@@ -470,7 +511,7 @@ impl Storage {
         Ok(records)
     }
 
-    /// Borra el contenido de un mensaje en este equipo y deja [`DELETED_MARK`] en su lugar, que es
+    /// Borra el contenido de un mensaje en este equipo y deja [`crate::DELETED_MARK`] en su lugar, que es
     /// lo que recibirá quien se sincronice después. Devuelve el mensaje que había, o `None` si no
     /// existe o ya estaba borrado. Si era el último que usaba un archivo, también olvida dónde está
     /// ese archivo (sin tocar el archivo) y el segundo valor es la entrada olvidada.
@@ -480,52 +521,12 @@ impl Storage {
         msg_id: &[u8; 16],
     ) -> Result<Option<(MessageRecord, Option<LocalBlobEntry>)>, StorageError> {
         let write_txn = self.db.begin_write()?;
-        let result = {
-            let mut messages = write_txn.open_table(MESSAGES_TABLE)?;
-            let Some(bytes) = messages.get(msg_id)?.map(|v| v.value().to_vec()) else {
-                return Ok(None);
-            };
-            let old: MessageRecord = decode_postcard_exact(&bytes)?;
-            if old.is_deleted() {
-                return Ok(None);
-            }
-            let mark = MessageRecord {
-                body: MessageBody::Text {
-                    content: DELETED_MARK.into(),
-                },
-                ..old.clone()
-            };
-            messages.insert(msg_id, encode_postcard(&mark)?.as_slice())?;
-
-            let mut forgotten = None;
-            if let MessageBody::Attachment(meta) = &old.body {
-                let mut used = false;
-                for item in messages.iter()? {
-                    let (_, val) = item?;
-                    let record: MessageRecord = decode_postcard_exact(val.value())?;
-                    if matches!(&record.body, MessageBody::Attachment(m) if m.blake3 == meta.blake3)
-                    {
-                        used = true;
-                        break;
-                    }
-                }
-                if !used {
-                    let mut blobs = write_txn.open_table(BLOBS_TABLE)?;
-                    forgotten = match blobs.remove(&meta.blake3)? {
-                        Some(v) => Some(decode_postcard_exact(v.value())?),
-                        None => None,
-                    };
-                    let mut receipts = write_txn.open_table(BLOB_RECEIPTS_TABLE)?;
-                    receipts.retain_in(
-                        (meta.blake3, [0u8; 16])..=(meta.blake3, [0xff; 16]),
-                        |_, _| false,
-                    )?;
-                }
-            }
-            (old, forgotten)
+        let _ = deletions::take_missing(&write_txn, msg_id)?;
+        let Some(erased) = deletions::erase(&write_txn, msg_id)? else {
+            return Ok(None);
         };
         write_txn.commit()?;
-        Ok(Some(result))
+        Ok(Some((erased.record, erased.blob)))
     }
 
     /// Anota que `peer` ya tiene los mensajes propios hasta `seq`. `true` si es una novedad.
@@ -593,10 +594,15 @@ impl Storage {
         Ok(())
     }
 
-    /// Apodos, entregas y cancelaciones guardadas en este equipo.
+    /// Apodos, entregas, cancelaciones y borrados guardados en este equipo.
     pub fn chat_meta(&self) -> Result<ChatMeta, StorageError> {
+        let mut out = ChatMeta {
+            deletions: self.deletion_statuses()?,
+            received: self.received_files()?,
+            protocols: self.peer_protocols()?,
+            ..Default::default()
+        };
         let read_txn = self.db.begin_read()?;
-        let mut out = ChatMeta::default();
         for item in read_txn.open_table(PEER_ACKS_TABLE)?.iter()? {
             let (k, v) = item?;
             out.acks.insert(k.value(), v.value());
@@ -606,7 +612,7 @@ impl Storage {
             let (blake3, peer) = k.value();
             out.receipts
                 .entry(blake3)
-                .or_insert_with(BTreeSet::new)
+                .or_default()
                 .insert(peer);
         }
         for item in read_txn.open_table(CANCELLED_BLOBS_TABLE)?.iter()? {

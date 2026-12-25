@@ -23,6 +23,11 @@ pub const SYNC_ALPN: &[u8] = b"localchat/1";
 /// `ControlMessage::BlobAvailable`, `BlobResponse::NotYet` and `BlobResponse::Busy`, which are
 /// only ever sent on connections that negotiated this protocol.
 pub const SYNC_ALPN_V2: &[u8] = b"localchat/2";
+/// ALPN offered first since v0.5.0: everything in [`SYNC_ALPN_V2`], plus the synchronized deletion
+/// messages of `ControlMessage`.
+pub const SYNC_ALPN_V3: &[u8] = b"localchat/3";
+/// Highest `localchat` version this build speaks.
+pub const SYNC_VERSION: u8 = 3;
 /// ALPN protocol identifier for the ephemeral pairing channel (commit-then-reveal handshake).
 /// v0.1.0 (`localchat-pair/1`) is refused on purpose so an attacker cannot force a downgrade.
 pub const PAIRING_ALPN: &[u8] = b"localchat-pair/2";
@@ -223,15 +228,29 @@ impl TrustStore {
     }
 }
 
-/// Returns `true` if an established sync connection negotiated [`SYNC_ALPN_V2`].
-pub fn negotiated_sync_v2(conn: &quinn::Connection) -> bool {
-    conn.handshake_data()
+/// Version of `localchat` negotiated by an established sync connection.
+pub fn negotiated_sync_version(conn: &quinn::Connection) -> u8 {
+    let protocol = conn
+        .handshake_data()
         .and_then(|data| {
             data.downcast::<quinn::crypto::rustls::HandshakeData>()
                 .ok()
         })
-        .and_then(|data| data.protocol)
-        .is_some_and(|p| p == SYNC_ALPN_V2)
+        .and_then(|data| data.protocol);
+    match protocol.as_deref() {
+        Some(SYNC_ALPN_V3) => 3,
+        Some(SYNC_ALPN_V2) => 2,
+        _ => 1,
+    }
+}
+
+/// Protocols to offer, newest first.
+fn sync_alpns(max_version: u8) -> Vec<Vec<u8>> {
+    [(3, SYNC_ALPN_V3), (2, SYNC_ALPN_V2), (1, SYNC_ALPN)]
+        .into_iter()
+        .filter(|(version, _)| *version <= max_version)
+        .map(|(_, alpn)| alpn.to_vec())
+        .collect()
 }
 
 /// Parse an end-entity certificate without enforcing `notBefore`/`notAfter` calendar bounds.
@@ -566,6 +585,16 @@ pub fn build_sync_server_config(
     key_pkcs8_der: &[u8],
     trust_store: Arc<TrustStore>,
 ) -> Result<quinn::ServerConfig, SyncError> {
+    build_sync_server_config_up_to(cert_der, key_pkcs8_der, trust_store, SYNC_VERSION)
+}
+
+/// Like [`build_sync_server_config`], but behaving as a build that only speaks up to `max_version`.
+pub fn build_sync_server_config_up_to(
+    cert_der: &[u8],
+    key_pkcs8_der: &[u8],
+    trust_store: Arc<TrustStore>,
+    max_version: u8,
+) -> Result<quinn::ServerConfig, SyncError> {
     let provider = ring_crypto_provider();
     let (certs, key) = load_tls_credentials(cert_der, key_pkcs8_der)?;
     let verifier = Arc::new(SyncClientCertVerifier {
@@ -580,7 +609,7 @@ pub fn build_sync_server_config(
         .with_single_cert(certs, key)
         .map_err(|e| SyncError::Tls(format!("failed to load server identity: {e}")))?;
 
-    tls.alpn_protocols = vec![SYNC_ALPN_V2.to_vec(), SYNC_ALPN.to_vec()];
+    tls.alpn_protocols = sync_alpns(max_version);
     tls.max_early_data_size = 0;
 
     let quic_crypto = QuicServerConfig::try_from(tls)
@@ -600,6 +629,16 @@ pub fn build_sync_client_config(
     key_pkcs8_der: &[u8],
     trust_store: Arc<TrustStore>,
 ) -> Result<quinn::ClientConfig, SyncError> {
+    build_sync_client_config_up_to(cert_der, key_pkcs8_der, trust_store, SYNC_VERSION)
+}
+
+/// Like [`build_sync_client_config`], but behaving as a build that only speaks up to `max_version`.
+pub fn build_sync_client_config_up_to(
+    cert_der: &[u8],
+    key_pkcs8_der: &[u8],
+    trust_store: Arc<TrustStore>,
+    max_version: u8,
+) -> Result<quinn::ClientConfig, SyncError> {
     let provider = ring_crypto_provider();
     let (certs, key) = load_tls_credentials(cert_der, key_pkcs8_der)?;
     let verifier = Arc::new(SyncServerCertVerifier {
@@ -615,7 +654,7 @@ pub fn build_sync_client_config(
         .with_client_auth_cert(certs, key)
         .map_err(|e| SyncError::Tls(format!("failed to load client identity: {e}")))?;
 
-    tls.alpn_protocols = vec![SYNC_ALPN_V2.to_vec(), SYNC_ALPN.to_vec()];
+    tls.alpn_protocols = sync_alpns(max_version);
     tls.enable_early_data = false;
 
     let quic_crypto = QuicClientConfig::try_from(tls)

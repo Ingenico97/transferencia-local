@@ -46,6 +46,10 @@ object MediaStoreHelpers {
         return lower.startsWith("content://") && lower.length > "content://".length
     }
 
+    /** A row of `MediaStore.Downloads`, which is how this app names the files it creates. */
+    fun isDownloadsRow(locator: String): Boolean =
+        Regex("^content://media/[a-z0-9_-]+/downloads/[0-9]+$").matches(locator)
+
     /**
      * Ensures the display name passed to `MediaStore.Downloads` contains no path separators,
      * C0/C1 controls, or Unicode bidi characters and is never blank.

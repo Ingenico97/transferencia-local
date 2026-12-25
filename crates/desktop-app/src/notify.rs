@@ -130,18 +130,18 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
     let me = engine.local_info().device_id;
     let mut burst = Burst::new();
     // Files announced but not downloaded yet: who sent them and their name.
-    let mut expected: HashMap<[u8; 32], (String, String)> = HashMap::new();
-    let mut deliver = move |notice: Notice| {
-        let notice = match burst.next(Instant::now()) {
-            Some(true) => notice,
-            Some(false) => Notice {
+    let mut expected: HashMap<[u8; 32], (String, String, [u8; 16])> = HashMap::new();
+    let mut deliver = move |notice: Notice, msg_id: [u8; 16]| {
+        let (notice, msg_id) = match burst.next(Instant::now()) {
+            Some(true) => (notice, Some(msg_id)),
+            Some(false) => (Notice {
                 title: "Transferencia Local".into(),
                 body: "Hay más mensajes nuevos".into(),
                 buttons: vec![("Abrir", Action::ShowWindow)],
-            },
+            }, None),
             None => return,
         };
-        if let Err(e) = show(notice) {
+        if let Err(e) = show(notice, msg_id) {
             warn!("could not show a notification: {e}");
         }
     };
@@ -157,18 +157,18 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
                 let sender = sender_name(&engine, record.origin_device).await;
                 match record.body {
                     MessageBody::Text { content } if wanted() => {
-                        deliver(text_notice(&sender, &content));
+                        deliver(text_notice(&sender, &content), record.msg_id);
                     }
                     MessageBody::Text { .. } => {}
                     MessageBody::Attachment(meta) => match blob {
                         Some(b) if b.state == BlobState::Available => {
                             if wanted() {
                                 let path = PathBuf::from(b.local_locator);
-                                deliver(file_notice(&sender, &meta.original_name, path));
+                                deliver(file_notice(&sender, &meta.original_name, path), record.msg_id);
                             }
                         }
                         _ => {
-                            expected.insert(meta.blake3, (sender, meta.original_name));
+                            expected.insert(meta.blake3, (sender, meta.original_name, record.msg_id));
                         }
                     },
                 }
@@ -178,11 +178,16 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
                 state: BlobState::Available,
                 local_locator: Some(path),
             } => {
-                if let Some((sender, name)) = expected.remove(&blake3) {
+                if let Some((sender, name, msg_id)) = expected.remove(&blake3) {
                     if wanted() {
-                        deliver(file_notice(&sender, &name, PathBuf::from(path)));
+                        deliver(file_notice(&sender, &name, PathBuf::from(path)), msg_id);
                     }
                 }
+            }
+            // What was deleted must not stay readable in a notification.
+            EngineEvent::MessageRemoved { msg_id } => {
+                expected.retain(|_, (_, _, id)| *id != msg_id);
+                remove(msg_id);
             }
             _ => {}
         }
@@ -204,7 +209,7 @@ async fn sender_name(engine: &LocalChatEngine, id: [u8; 16]) -> String {
 }
 
 #[cfg(windows)]
-pub use win::{are_blocked, show};
+pub use win::{are_blocked, remove, show};
 
 #[cfg(windows)]
 mod win {
@@ -287,7 +292,21 @@ mod win {
         )
     }
 
-    pub fn show(notice: Notice) -> Result<(), String> {
+    const GROUP: &str = "mensajes";
+
+    fn tag(msg_id: [u8; 16]) -> HSTRING {
+        HSTRING::from(hex::encode(msg_id))
+    }
+
+    /// Take the notification of a message away, on screen or in the notification center.
+    pub fn remove(msg_id: [u8; 16]) {
+        // Fails when there is none, which is the usual case.
+        let _ = ToastNotificationManager::History().and_then(|history| {
+            history.RemoveGroupedTagWithId(&tag(msg_id), &HSTRING::from(GROUP), &HSTRING::from(APP_ID))
+        });
+    }
+
+    pub fn show(notice: Notice, msg_id: Option<[u8; 16]>) -> Result<(), String> {
         // Dropping a notification also drops its button handler.
         static ALIVE: Mutex<Vec<ToastNotification>> = Mutex::new(Vec::new());
 
@@ -296,6 +315,10 @@ mod win {
             let xml = XmlDocument::new()?;
             xml.LoadXml(&HSTRING::from(to_xml(&notice)))?;
             let toast = ToastNotification::CreateToastNotification(&xml)?;
+            if let Some(msg_id) = msg_id {
+                toast.SetTag(&tag(msg_id))?;
+                toast.SetGroup(&HSTRING::from(GROUP))?;
+            }
             let buttons = notice.buttons.clone();
             toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
                 move |_, args| {
@@ -333,9 +356,12 @@ pub fn are_blocked() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn show(_notice: Notice) -> Result<(), String> {
+pub fn show(_notice: Notice, _msg_id: Option<[u8; 16]>) -> Result<(), String> {
     Ok(())
 }
+
+#[cfg(not(windows))]
+pub fn remove(_msg_id: [u8; 16]) {}
 
 #[cfg(test)]
 mod tests {

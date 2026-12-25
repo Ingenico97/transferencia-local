@@ -41,7 +41,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -57,10 +56,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -111,6 +108,8 @@ import androidx.compose.ui.unit.sp
 import com.transferencialocal.Appearance
 import com.transferencialocal.ChatSearch
 import com.transferencialocal.ChatUiState
+import com.transferencialocal.DeleteDecision
+import com.transferencialocal.Deletion
 import com.transferencialocal.Delivery
 import com.transferencialocal.ImageLoader
 import com.transferencialocal.ParsedMessage
@@ -152,7 +151,8 @@ class ChatActions(
     val dismissError: () -> Unit,
     val setAppearance: (Appearance) -> Unit,
     val sendClipboard: () -> Unit,
-    val deleteMessage: (msgId: String, alsoFile: Boolean) -> Unit,
+    val deleteMessage: (msgId: String, decision: DeleteDecision) -> Unit,
+    val forgetDeletion: (orderId: String) -> Unit,
     val cancelTransfer: (blake3Hex: String) -> Unit,
     /** Try again to get a message of ours, and its file, to the others. */
     val resend: (blake3Hex: String?) -> Unit,
@@ -193,7 +193,9 @@ fun ChatScreen(
 
     /** Message whose text can be selected inside its bubble. */
     var selectingId by rememberSaveable { mutableStateOf<String?>(null) }
-    var deleting by remember { mutableStateOf<MessageDto?>(null) }
+    var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletionsOpen by rememberSaveable { mutableStateOf(false) }
+    val captions = remember(uiState.meta, uiState.peers) { Deletion.captions(uiState.meta, uiState::nameOf) }
 
     // A search covers the whole history, not only what is loaded.
     LaunchedEffect(searchOpen, uiState.hasMoreHistory, uiState.isLoadingHistory, uiState.historyFailed) {
@@ -292,6 +294,7 @@ fun ChatScreen(
                 appearance = appearance,
                 dark = dark,
                 peersLabel = peersLabel,
+                deletionsLabel = Deletion.summary(uiState.meta),
                 aboutLabel = "Versión $versionName · UDP ${uiState.localInfo?.syncPort ?: 0}",
                 deviceName = uiState.localInfo?.displayName.orEmpty(),
                 keepConnected = uiState.keepConnected,
@@ -299,6 +302,7 @@ fun ChatScreen(
                 onRename = { actions.rename("") },
                 onChange = actions.setAppearance,
                 onOpenDevices = actions.openDevices,
+                onOpenDeletions = { deletionsOpen = true },
                 onClose = { settingsOpen = false },
                 modifier = modifier
             )
@@ -346,6 +350,19 @@ fun ChatScreen(
                     Column(Modifier.fillMaxSize()) {
                         uiState.errorMessage?.let { Notice(it, colors.error, actions.dismissError) }
                         uiState.bannerWarning?.let { Notice(it, colors.warn, actions.dismissWarning) }
+                        Deletion.waiting(uiState.meta)?.let { text ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button) { deletionsOpen = true }
+                                    .padding(horizontal = 16.dp)
+                                    .heightIn(min = 40.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text, color = colors.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Text("Ver", color = colors.link, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                         if (uiState.messages.isEmpty()) {
                             EmptyChat(uiState, actions.openDevices)
                         } else if (shown.isEmpty()) {
@@ -380,7 +397,8 @@ fun ChatScreen(
                                                 msg.blake3Hex in uiState.meta?.cancelled.orEmpty(),
                                             selecting = selectingId == msg.msgId,
                                             onSelect = { on -> selectingId = if (on) msg.msgId else null },
-                                            onDelete = { deleting = msg },
+                                            onDelete = { deletingId = msg.msgId },
+                                            deletion = captions[msg.msgId],
                                             maxBubble = bubbleMax,
                                             scale = appearance.zoom / 100f,
                                             highlight = if (needle.isEmpty()) {
@@ -469,12 +487,15 @@ fun ChatScreen(
         }
     }
 
-    deleting?.let { msg ->
-        val undelivered = rememberDelivery(msg, uiState).let { it != Delivery.Unknown && it != Delivery.Delivered }
-        DeleteDialog(msg, parsed(msg).fileName, undelivered, onDismiss = { deleting = null }) { alsoFile ->
-            deleting = null
-            actions.deleteMessage(msg.msgId, alsoFile)
+    // Gone if another device deletes it first.
+    uiState.messages.firstOrNull { it.msgId == deletingId }?.let { msg ->
+        DeleteDialog(msg, parsed(msg).fileName, uiState, onDismiss = { deletingId = null }) { decision ->
+            deletingId = null
+            actions.deleteMessage(msg.msgId, decision)
         }
+    }
+    if (deletionsOpen) {
+        DeletionsDialog(uiState, onForget = actions.forgetDeletion) { deletionsOpen = false }
     }
 }
 
@@ -490,45 +511,6 @@ private fun rememberDelivery(msg: MessageDto, uiState: ChatUiState): Delivery {
         }
     }
     return delivery
-}
-
-@Composable
-private fun DeleteDialog(
-    msg: MessageDto,
-    fileName: String?,
-    undelivered: Boolean,
-    onDismiss: () -> Unit,
-    onDelete: (Boolean) -> Unit
-) {
-    // Never the person's own original, only what was received.
-    val hasFile = !msg.isLocal && msg.blobState is BlobStateDto.Available && !msg.localLocator.isNullOrBlank()
-    var alsoFile by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("¿Borrar de este equipo?") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Se borra solo aquí. Los demás conservan su copia.")
-                if (undelivered) {
-                    Text(
-                        "Aún no llega a todos tus equipos. Si lo borras ahora, puede que ya no lo reciban.",
-                        color = LocalAppColors.current.warn
-                    )
-                }
-                if (hasFile) {
-                    Row(
-                        Modifier.toggleable(alsoFile, role = Role.Checkbox) { alsoFile = it }.heightIn(min = 48.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(checked = alsoFile, onCheckedChange = null)
-                        Text("Borrar también el archivo «${fileName.orEmpty()}»", Modifier.padding(start = 10.dp))
-                    }
-                }
-            }
-        },
-        confirmButton = { Button(onClick = { onDelete(alsoFile) }) { Text("Borrar") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
-    )
 }
 
 /**
@@ -915,6 +897,8 @@ private fun MessageBubble(
     selecting: Boolean,
     onSelect: (Boolean) -> Unit,
     onDelete: () -> Unit,
+    /** How the deletion ordered on other devices goes. */
+    deletion: String?,
     maxBubble: Dp,
     scale: Float,
     highlight: Highlight,
@@ -984,6 +968,7 @@ private fun MessageBubble(
                 }
                 if (short != null && !selecting) SmallLink("Leer completo", onRead)
                 if (onShowInChat != null) SmallLink("Ver en el chat", onShowInChat)
+                deletion?.let { Text(it, color = colors.muted, fontSize = 12.sp) }
                 Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
                     delivery.label?.let {
                         Text(it, color = if (delivery.isProblem) colors.error else colors.muted, fontSize = 12.sp)
@@ -1026,7 +1011,7 @@ private fun MessageBubble(
                 }
                 Item(if (isText) "Copiar mensaje" else "Copiar nombre", copy)
                 if (parsed.blocks.isNotEmpty()) Item("Seleccionar texto") { onSelect(true) }
-                Item("Borrar de este equipo…", onDelete)
+                Item("Borrar…", onDelete)
             }
         }
     }

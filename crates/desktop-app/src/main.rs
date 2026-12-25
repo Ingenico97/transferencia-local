@@ -8,6 +8,7 @@ mod background;
 mod bridge;
 mod chat_view;
 mod clipboard;
+mod deletion;
 mod delivery;
 mod dialogs;
 mod icons;

@@ -258,7 +258,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
 
         override fun onMessageRemoved(msgId: String) {
+            Notifier.forget(appContext, msgId)
+            expectedFiles.values.removeIf { it.msgId == msgId }
+            parsedMessages.remove(msgId)
+            val hash = _uiState.value.messages.firstOrNull { it.msgId == msgId }?.blake3Hex
             _uiState.update { state -> state.copy(messages = state.messages.filterNot { it.msgId == msgId }) }
+            if (hash != null && _uiState.value.messages.none { it.blake3Hex == hash }) images.forget(hash)
         }
 
         override fun onChatMetaChanged() {
@@ -648,17 +653,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
     }
 
-    /** Deletes a message here, and its received file too if [alsoFile]. */
-    fun deleteMessage(msgId: String, alsoFile: Boolean) = onNode("No se pudo borrar el mensaje") { activeNode ->
-        val locator = activeNode.deleteMessage(msgId)
-        if (!alsoFile) return@onNode
-        if (locator == null) {
-            reportWarning("Mensaje borrado. El archivo se conserva porque otro mensaje también lo usa.")
-            return@onNode
+    fun deleteMessage(msgId: String, decision: DeleteDecision) = onNode("No se pudo borrar el mensaje") { activeNode ->
+        val here = activeNode.deleteMessage(msgId, decision.scope, decision.deleteFiles, decision.chosenFile)
+        val (text, stays) = Deletion.notice(decision, here)
+        if (stays) {
+            reportWarning(text)
+        } else {
+            viewModelScope.launch(Dispatchers.Main) { Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show() }
         }
-        val deleted = runCatching { appContext.contentResolver.delete(Uri.parse(locator), null, null) }.getOrDefault(0)
-        if (deleted == 0) reportWarning("El mensaje se borró, pero Android no dejó borrar el archivo. Puedes hacerlo desde Descargas.")
     }
+
+    /** Takes an answered deletion off the list. */
+    fun forgetDeletion(orderId: String) = onNode("No se pudo quitar de la lista") { it.dismissDeletion(orderId) }
 
     fun cancelTransfer(blake3Hex: String) {
         _uiState.update { state -> state.copy(uploads = state.uploads.filterKeys { it.first != blake3Hex }) }

@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod db;
+pub mod deletions;
 pub mod error;
 pub mod sanitizer;
 pub mod types;
@@ -12,6 +13,10 @@ pub use blob::{
     write_chunk_and_sync, write_chunk_at,
 };
 pub use db::Storage;
+pub use deletions::{
+    validate_deletion_order, AppliedDeletion, DeletionLog, DeletionOrder, DeletionOutcome,
+    DeletionResult, DeletionScope, DeletionStatus, FileTask, MAX_DELETION_DEVICES,
+};
 pub use error::StorageError;
 pub use sanitizer::{
     create_unique_verified_file, publish_staging_to_dir, publish_staging_via_copy_to_dir,

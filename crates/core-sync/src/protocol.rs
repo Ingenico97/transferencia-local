@@ -1,5 +1,5 @@
 use core_storage::{
-    DeviceId, MessageBody, MessageRecord, MAX_CAPTION_BYTES, MAX_CONTROL_FRAME_BYTES,
+    validate_deletion_order, DeletionOrder, DeletionResult, DeviceId, MessageBody, MessageRecord, MAX_CAPTION_BYTES, MAX_CONTROL_FRAME_BYTES,
     MAX_DELTA_BATCH_COUNT, MAX_FILENAME_BYTES, MAX_FILE_SIZE_BYTES, MAX_MIME_TYPE_BYTES,
     MAX_ORIGINAL_NAME_BYTES, MAX_TEXT_MESSAGE_BYTES, MAX_VERSION_VECTOR_ENTRIES, PROTOCOL_VERSION,
 };
@@ -42,7 +42,25 @@ pub enum ControlMessage {
     BlobAvailable {
         blake3: [u8; 32],
     },
+    /// `localchat/3` only, right after `Hello`: summary of every deletion the sender knows.
+    DeletionDigest {
+        digest: [u8; 32],
+    },
+    /// `localchat/3` only: deletion orders and what each device answered. Anyone may relay them.
+    Deletions {
+        orders: Vec<DeletionOrder>,
+        results: Vec<DeletionResult>,
+    },
+    /// `localchat/3` only: the sender got only the deletion mark of these messages, but nobody
+    /// ordered to delete them there. Answered with a `DeltaBatch` of the ones available.
+    OriginalsRequest {
+        msg_ids: Vec<[u8; 16]>,
+    },
 }
+
+/// Most orders, and most results, in one `Deletions` frame.
+pub const MAX_DELETIONS_PER_FRAME: usize = 1_024;
+pub const MAX_ORIGINALS_PER_REQUEST: usize = 1_024;
 
 /// Request sent on a dedicated blob stream in `localchat/1`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -407,7 +425,22 @@ pub fn validate_control_message(msg: &ControlMessage) -> Result<(), (u32, String
             Ok(())
         }
         ControlMessage::NewMessage(rec) => validate_message_record(rec),
-        ControlMessage::BlobAvailable { .. } => Ok(()),
+        ControlMessage::BlobAvailable { .. } | ControlMessage::DeletionDigest { .. } => Ok(()),
+        ControlMessage::Deletions { orders, results } => {
+            if orders.len() > MAX_DELETIONS_PER_FRAME || results.len() > MAX_DELETIONS_PER_FRAME {
+                return Err((ERR_LIMIT_EXCEEDED, "too many deletions in one frame".into()));
+            }
+            for order in orders {
+                validate_deletion_order(order).map_err(|e| (ERR_INVALID_FRAME, e.to_string()))?;
+            }
+            Ok(())
+        }
+        ControlMessage::OriginalsRequest { msg_ids } => {
+            if msg_ids.len() > MAX_ORIGINALS_PER_REQUEST {
+                return Err((ERR_LIMIT_EXCEEDED, "too many originals requested".into()));
+            }
+            Ok(())
+        }
     }
 }
 

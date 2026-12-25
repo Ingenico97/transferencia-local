@@ -171,6 +171,9 @@ object Notifier {
         manager.activeNotifications.filter { it.tag == TAG_MESSAGE }.forEach { manager.cancel(it.tag, it.id) }
     }
 
+    /** What was deleted must not stay readable in a notification. */
+    fun forget(context: Context, msgId: String) = dismiss(context, msgId.hashCode())
+
     fun dismiss(context: Context, id: Int) {
         context.getSystemService(NotificationManager::class.java).cancel(TAG_MESSAGE, id)
     }

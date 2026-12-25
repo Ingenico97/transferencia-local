@@ -41,6 +41,8 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Se instala junto a la app firmada, sin tocar su historial ni sus emparejamientos.
+            applicationIdSuffix = ".prueba"
         }
     }
 

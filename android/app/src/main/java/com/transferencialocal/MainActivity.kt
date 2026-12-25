@@ -133,6 +133,7 @@ class MainActivity : ComponentActivity() {
                             setAppearance = viewModel.appearance::set,
                             sendClipboard = viewModel::sendClipboard,
                             deleteMessage = viewModel::deleteMessage,
+                            forgetDeletion = viewModel::forgetDeletion,
                             cancelTransfer = viewModel::cancelTransfer,
                             resend = viewModel::resend,
                             copyImage = { locator, name -> copyImage(this@MainActivity, locator, name) },

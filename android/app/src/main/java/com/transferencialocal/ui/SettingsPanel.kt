@@ -95,6 +95,7 @@ fun SettingsPanel(
     appearance: Appearance,
     dark: Boolean,
     peersLabel: String,
+    deletionsLabel: String,
     aboutLabel: String,
     deviceName: String,
     keepConnected: Boolean,
@@ -102,6 +103,7 @@ fun SettingsPanel(
     onRename: () -> Unit,
     onChange: (Appearance) -> Unit,
     onOpenDevices: () -> Unit,
+    onOpenDeletions: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -126,6 +128,7 @@ fun SettingsPanel(
         ) {
             Section("General")
             MoreRow("Equipos", peersLabel, onOpenDevices)
+            MoreRow("Borrados pendientes", deletionsLabel, onOpenDeletions)
             MoreRow("Nombre de este equipo", deviceName, onRename)
             ConnectionRows(keepConnected, onKeepConnected)
             MoreRow("Archivos recibidos", "Carpeta Descargas") {

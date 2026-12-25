@@ -124,6 +124,8 @@ pub struct ChatInput<'a> {
     pub peer_names: &'a HashMap<DeviceId, String>,
     pub any_peer_online: bool,
     pub delivery: DeliveryInfo<'a>,
+    /// How the deletions ordered on other devices go, by message.
+    pub deletions: &'a HashMap<MsgId, String>,
     pub local_id: DeviceId,
     pub scale: f32,
     pub needle: &'a [char],
@@ -256,7 +258,7 @@ impl ChatView {
                             }
                         }
                         ui.separator();
-                        item(ui, "Borrar de este PC…", ChatAction::AskDelete(record.msg_id));
+                        item(ui, "Borrar…", ChatAction::AskDelete(record.msg_id));
                     });
                 });
             })
@@ -588,6 +590,9 @@ impl Item<'_, '_> {
                 self.blocks(ui, blocks);
                 if short.is_some() && ui.link("Leer completo").clicked() {
                     self.actions.push(ChatAction::Read(record.msg_id));
+                }
+                if let Some(text) = self.input.deletions.get(&record.msg_id) {
+                    ui.add(Label::new(RichText::new(text).size(12.0).color(c.muted)).selectable(false));
                 }
                 self.footer(ui, record, &delivery, Rect::from_min_size(start, vec2(outer, 0.0)));
             })

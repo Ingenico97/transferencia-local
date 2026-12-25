@@ -5,6 +5,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.core_ffi.ChatMetaDto
+import uniffi.core_ffi.DeletionDto
 import uniffi.core_ffi.MessageDto
 import uniffi.core_ffi.MessageKindDto
 import uniffi.core_ffi.PeerDto
@@ -22,7 +23,7 @@ class DeliveryTest {
 
     @Test
     fun followsAMessageAndAFile() {
-        var meta = ChatMetaDto(emptyMap(), emptyMap(), emptyList(), emptyMap(), 0u)
+        var meta = ChatMetaDto(emptyMap(), emptyMap(), emptyList(), emptyMap(), 0u, emptyList(), emptyMap(), emptyMap())
         var peers = listOf(peer("a", false), peer("b", false))
         var uploads = emptyMap<Pair<String, String>, Pair<ULong, ULong>>()
         var interrupted = emptySet<String>()
@@ -45,6 +46,10 @@ class DeliveryTest {
         assertEquals(Delivery.Interrupted, state(true, 200_000))
         meta = meta.copy(receipts = mapOf(hash to listOf("a", "b")))
         assertEquals(Delivery.Delivered, state(true, 200_000))
+        // One of them was ordered to delete it: only the other one counts.
+        val order = DeletionDto("o", "m", false, listOf("a"), false, 1u, emptyList(), true, true)
+        val ordered = meta.copy(acks = mapOf("b" to 9uL), deletions = listOf(order))
+        assertEquals(Delivery.Delivered, Delivery.of(message(false), ordered, peers, uploads, interrupted, 200_000))
         meta = meta.copy(cancelled = listOf(hash))
         assertEquals(Delivery.Cancelled, state(true, 200_000))
         meta = meta.copy(trackingSinceMs = 150_000u)

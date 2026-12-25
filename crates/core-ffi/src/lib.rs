@@ -8,7 +8,7 @@ use std::thread::JoinHandle as StdJoinHandle;
 
 use core_storage::{
     device_id_from_hex, device_id_to_hex, msg_id_from_uuid_string, msg_id_to_uuid_string,
-    BlobState, ChatMeta, DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError,
+    BlobState, ChatMeta, DeletionOutcome, DeletionScope, DeletionStatus, DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError,
     CHUNK_SIZE_BYTES,
 };
 use core_sync::{
@@ -130,6 +130,93 @@ pub struct ChatMetaDto {
     pub nicknames: HashMap<String, String>,
     /// Deliveries before this moment were not recorded.
     pub tracking_since_ms: u64,
+    /// Deletions ordered on this device that reach others, newest first.
+    pub deletions: Vec<DeletionDto>,
+    /// File (BLAKE3) -> where the app saved it when it received it.
+    pub received: HashMap<String, String>,
+    /// Device -> last `localchat` version it used.
+    pub protocols: HashMap<String, u8>,
+}
+
+/// Which devices delete a message.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum DeletionScopeDto {
+    /// Also the ones paired later.
+    Everywhere,
+    Devices { ids: Vec<String> },
+}
+
+/// How a deletion ended on one device.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeletionOutcomeDto {
+    /// Ready to show after the name of the device.
+    pub label: String,
+    /// The file is still there for a reason the person should know.
+    pub notable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeletionAnswerDto {
+    pub device_id_hex: String,
+    /// `None` while it does not answer.
+    pub outcome: Option<DeletionOutcomeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeletionDto {
+    pub order_id: String,
+    pub msg_id: String,
+    /// The order also included this device.
+    pub includes_here: bool,
+    /// Devices it names; `None` is all of them.
+    pub only: Option<Vec<String>>,
+    pub was_attachment: bool,
+    pub message_at_ms: u64,
+    pub answers: Vec<DeletionAnswerDto>,
+    pub pending: bool,
+    /// It is waiting for a device, or left a file behind and nobody dismissed it.
+    pub needs_attention: bool,
+}
+
+/// What [`PlatformBlobSink::remove_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FileRemovalDto {
+    Deleted,
+    Missing,
+    Failed,
+    /// Not among the received files.
+    Outside,
+}
+
+fn outcome_to_dto(outcome: DeletionOutcome) -> DeletionOutcomeDto {
+    DeletionOutcomeDto {
+        label: outcome.label().into(),
+        notable: outcome.is_notable(),
+    }
+}
+
+fn deletion_to_dto(status: &DeletionStatus) -> DeletionDto {
+    DeletionDto {
+        order_id: msg_id_to_uuid_string(&status.order.order_id),
+        msg_id: msg_id_to_uuid_string(&status.order.msg_id),
+        includes_here: status.order.scope.includes(&status.order.issuer),
+        only: match &status.order.scope {
+            DeletionScope::Everywhere => None,
+            DeletionScope::Devices(ids) => Some(ids.iter().map(device_id_to_hex).collect()),
+        },
+        was_attachment: status.order.was_attachment,
+        message_at_ms: status.order.message_at_ms,
+        answers: status
+            .devices
+            .iter()
+            .map(|(id, outcome)| DeletionAnswerDto {
+                device_id_hex: device_id_to_hex(id),
+                outcome: outcome.map(outcome_to_dto),
+            })
+            .collect(),
+        pending: status.is_pending(),
+        needs_attention: status.needs_attention(),
+    }
 }
 
 fn chat_meta_to_dto(meta: ChatMeta) -> ChatMetaDto {
@@ -151,6 +238,17 @@ fn chat_meta_to_dto(meta: ChatMeta) -> ChatMetaDto {
             .map(|(id, name)| (device_id_to_hex(&id), name))
             .collect(),
         tracking_since_ms: meta.tracking_since_ms,
+        deletions: meta.deletions.iter().map(deletion_to_dto).collect(),
+        received: meta
+            .received
+            .into_iter()
+            .map(|(hash, locator)| (hex::encode(hash), locator))
+            .collect(),
+        protocols: meta
+            .protocols
+            .iter()
+            .map(|(id, version)| (device_id_to_hex(id), *version))
+            .collect(),
     }
 }
 
@@ -278,6 +376,10 @@ pub trait PlatformBlobSink: Send + Sync {
     ) -> Result<Vec<u8>, SinkError>;
 
     fn resolve_source_size(&self, source_locator: String) -> Result<u64, SinkError>;
+
+    /// Delete a file because its message was deleted. Unless `chosen_here` (the person picked it on
+    /// this device), refuse anything the app did not save itself among the received files.
+    fn remove_file(&self, local_locator: String, chosen_here: bool) -> FileRemovalDto;
 }
 
 #[uniffi::export(with_foreign)]
@@ -485,6 +587,15 @@ impl BlobSink for FfiBlobSinkAdapter {
             local_locator: local_locator.to_string(),
             len: expected_size,
         }))
+    }
+
+    fn remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome {
+        match self.inner.remove_file(local_locator.to_string(), chosen_here) {
+            FileRemovalDto::Deleted => DeletionOutcome::FileDeleted,
+            FileRemovalDto::Missing => DeletionOutcome::FileMissing,
+            FileRemovalDto::Failed => DeletionOutcome::FileFailed,
+            FileRemovalDto::Outside => DeletionOutcome::KeptOutside,
+        }
     }
 
     fn resolve_source_meta(&self, source_locator: &str) -> Result<u64, CoreSinkError> {
@@ -935,11 +1046,34 @@ impl LocalChatNode {
             .map_err(FfiError::from)
     }
 
-    /// Deletes a message on this device only. Returns where its file is if nothing else uses it.
-    pub fn delete_message(&self, msg_id: String) -> Result<Option<String>, FfiError> {
+    /// Deletes a message on the devices of `scope`; the ones that are off do it when they return.
+    /// `chosen_file` is the file the person agreed to delete here. Returns what happened here, if
+    /// this device was included.
+    pub fn delete_message(
+        &self,
+        msg_id: String,
+        scope: DeletionScopeDto,
+        delete_files: bool,
+        chosen_file: Option<String>,
+    ) -> Result<Option<DeletionOutcomeDto>, FfiError> {
         let id = parse_msg_id_uuid(&msg_id)?;
+        let scope = match scope {
+            DeletionScopeDto::Everywhere => DeletionScope::Everywhere,
+            DeletionScopeDto::Devices { ids } => DeletionScope::Devices(
+                ids.iter().map(|id| parse_device_id_hex(id)).collect::<Result<_, _>>()?,
+            ),
+        };
         self.runtime
-            .block_on(self.engine.delete_message(id))
+            .block_on(self.engine.delete_message(id, scope, delete_files, chosen_file))
+            .map(|here| here.map(outcome_to_dto))
+            .map_err(FfiError::from)
+    }
+
+    /// Stops listing an answered deletion.
+    pub fn dismiss_deletion(&self, order_id: String) -> Result<(), FfiError> {
+        let id = parse_msg_id_uuid(&order_id)?;
+        self.runtime
+            .block_on(self.engine.dismiss_deletion(id))
             .map_err(FfiError::from)
     }
 
@@ -1251,6 +1385,13 @@ mod tests {
             let start = usize::try_from(offset).unwrap_or(data.len()).min(data.len());
             let end = start.saturating_add(len as usize).min(data.len());
             Ok(data[start..end].to_vec())
+        }
+
+        fn remove_file(&self, local_locator: String, _chosen_here: bool) -> FileRemovalDto {
+            match self.blobs.lock().unwrap().remove(&local_locator) {
+                Some(_) => FileRemovalDto::Deleted,
+                None => FileRemovalDto::Missing,
+            }
         }
 
         fn resolve_source_size(&self, source_locator: String) -> Result<u64, SinkError> {
@@ -1611,6 +1752,23 @@ mod tests {
             node.retry_blob_download("short".into()),
             Err(FfiError::InvalidInput(_))
         ));
+
+        // Deleting here reports what happened; an order for others is listed until they answer.
+        let here = DeletionScopeDto::Devices { ids: vec![node.local_info().device_id_hex] };
+        let done = node
+            .delete_message(msg2.msg_id.clone(), here, true, Some("content://doc/sample".into()))
+            .expect("delete_message")
+            .expect("deleted here");
+        assert_eq!((done.label.as_str(), done.notable), ("borrado", false));
+        assert_eq!(node.list_messages(None, 50).unwrap().len(), 1);
+        assert!(node.chat_meta().unwrap().deletions.is_empty());
+        let other = DeletionScopeDto::Devices { ids: vec!["22".repeat(16)] };
+        let here = node.delete_message(msg1.msg_id.clone(), other, false, None).unwrap();
+        assert!(here.is_none(), "this device keeps it");
+        let listed = node.chat_meta().unwrap().deletions.remove(0);
+        assert_eq!((listed.msg_id == msg1.msg_id, listed.includes_here), (true, false));
+        node.dismiss_deletion(listed.order_id).unwrap();
+        node.send_text("otro".into()).unwrap();
 
         // Stop keeps redb open so list_messages still works, and start() is repeatable.
         node.stop();

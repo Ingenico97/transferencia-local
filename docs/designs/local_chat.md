@@ -35,7 +35,7 @@ La solución propuesta emplea un log cronológico en `redb` (base embebida ACID 
 ## Non-Goals
 
 *   Cuentas de usuario, autenticación por servidor, sincronización por datos móviles, *NAT hole-punching* o *relays* públicos (se excluye `iroh` y sus servicios de retransmisión).
-*   Edición o borrado remoto de mensajes en v1 (el log de mensajes es *append-only*).
+*   Edición de mensajes. El borrado remoto existe desde la v0.5.0 (ver «Borrado sincronizado»).
 *   Cachés ocultos persistentes para seguir sirviendo archivos después de que el usuario los haya movido o borrado de `Descargas` o de `Documentos\Transferencia local`.
 *   Servicio en segundo plano (*Foreground Service*) con notificación fija en Android (la sincronización móvil opera mientras la app está en primer plano, con un breve periodo de gracia para no cortar transferencias al abrir el selector de archivos o rotar la pantalla).
 *   Protocolos de *ratcheting* o *post-compromise security* tipo Double Ratchet (mTLS con certificados fijados sobre QUIC cubre autenticación mutua y confidencialidad de transporte).
@@ -165,7 +165,7 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 
 ### Red, Descubrimiento y Seguridad
 
-*   **Transporte LAN-only (`quinn`):** el endpoint principal (`localchat/2`, compatible con `localchat/1` de la v0.1.0) escucha en el puerto UDP `41720` (con respaldo a puerto efímero si está ocupado), filtrando interfaces LAN privadas al anunciar su dirección. El flujo QUIC acota ventanas de recepción y envío para respetar el límite de memoria activa (`<= 2 MiB` por transferencia) con un máximo de 2 subidas y 2 descargas concurrentes en cupos separados, para que dos equipos que se envían archivos a la vez no se bloqueen. Toda espera tiene límite: 10 s por un cupo de subida (`Busy`), 30 s por la respuesta y 45 s sin recibir datos.
+*   **Transporte LAN-only (`quinn`):** el endpoint principal (`localchat/3`, compatible con `localchat/2` y con `localchat/1` de la v0.1.0) escucha en el puerto UDP `41720` (con respaldo a puerto efímero si está ocupado), filtrando interfaces LAN privadas al anunciar su dirección. El flujo QUIC acota ventanas de recepción y envío para respetar el límite de memoria activa (`<= 2 MiB` por transferencia) con un máximo de 2 subidas y 2 descargas concurrentes en cupos separados, para que dos equipos que se envían archivos a la vez no se bloqueen. Toda espera tiene límite: 10 s por un cupo de subida (`Busy`), 30 s por la respuesta y 45 s sin recibir datos.
 *   **Descubrimiento (`mdns-sd`):** anuncia `_localchat._udp.local.` con el identificador del dispositivo, versión de protocolo, puerto principal y, solo mientras el emparejamiento está activo, el puerto efímero de emparejamiento. Además se guarda la última dirección conocida de cada par en `trusted_peers`, desde el propio emparejamiento, como respaldo si el router filtra multicast; se alterna con la descubierta. Cada 5 s se comprueba la IP local: si cambia, se reinicia mDNS, se cierra la ventana de emparejamiento abierta (su dirección ya no sirve) y se vuelve a conectar sin reiniciar la app.
 *   **Aislamiento total del emparejamiento:** el canal principal mantiene siempre un verificador TLS fijado exclusivamente a `trusted_peers` (sin aceptar certificados desconocidos bajo ninguna condición). Al activar el emparejamiento por 60 segundos se abre un **puerto UDP efímero separado** dedicado exclusivamente a `localchat-pair/2`, que se cierra al terminar, cancelar, expirar o alcanzar el límite de fallos.
 *   **Emparejamiento simplificado (QR y manual):** en modo QR el anfitrión codifica su huella, token de un solo uso y dirección del puerto efímero, permitiendo *pinning* TLS inmediato. En modo manual el usuario solo ingresa dirección (o elige el anfitrión descubierto por mDNS) y un código corto de 8 caracteres. Ambos lados demuestran conocer el secreto (QR o código) con pruebas ligadas a la sesión TLS; el código manual se estira con 60 000 rondas de HMAC, y un compromiso previo del *nonce* impide que un intermediario busque una sesión con los mismos 6 dígitos. La defensa final contra intermediarios activos es la confirmación visual mutua de esos 6 dígitos. La interfaz recomienda el QR, cuyo token tiene 128 bits. `localchat-pair/2` no acepta la versión 1, para que nadie pueda forzar el modo antiguo: **la v0.1.0 no puede emparejarse con la v0.1.1**. Ninguno de los dos modos exige escribir huellas de 64 caracteres ni dependencias adicionales de PAKE.
@@ -451,19 +451,22 @@ BlobState =
     *   Usar `ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))` y `QuicServerConfig::try_from` / `QuicClientConfig::try_from`.
     *   SNI fijo `"localchat.internal"` en `Endpoint::connect`.
     *   Certificados autofirmados creados con `rcgen` (`PKCS_ED25519`). Todos los verificadores personalizados validan firma TLS 1.3 y comparan huellas SHA-256 con `subtle::ConstantTimeEq`, **omitiendo** validación de `notBefore`/`notAfter` para tolerar relojes desfasados.
-    *   **Endpoint principal (puerto UDP `41720` o `0`):** `alpn_protocols = [b"localchat/2", b"localchat/1"]` (los mensajes nuevos solo se envían si se negoció `localchat/2`), `with_client_auth_cert` obligatorio en cliente. Ambos verificadores aceptan exclusivamente huellas presentes en `trusted_peers` y ausentes de `revoked_peers`. Desempate de conexión simultánea: el equipo con `device_id` lexicográficamente menor inicia la conexión saliente, y el mayor lo intenta también si tras 2 ciclos sigue sin conexión; si ocurren colisiones, se conserva la sesión abierta por el `device_id` menor. Antes de rechazar un duplicado, o si un par conectado se anuncia en otra dirección, se comprueba que la sesión existente siga viva: se envía un `DeltaRequest` y, si en 3 s no llega nada, se cierra y se usa la nueva. Así, un equipo que desapareció sin que llegara su aviso de cierre no queda bloqueado hasta `max_idle_timeout`.
+    *   **Endpoint principal (puerto UDP `41720` o `0`):** `alpn_protocols = [b"localchat/3", b"localchat/2", b"localchat/1"]` (cada mensaje solo se envía si se negoció la versión que lo agregó), `with_client_auth_cert` obligatorio en cliente. Ambos verificadores aceptan exclusivamente huellas presentes en `trusted_peers` y ausentes de `revoked_peers`. Desempate de conexión simultánea: el equipo con `device_id` lexicográficamente menor inicia la conexión saliente, y el mayor lo intenta también si tras 2 ciclos sigue sin conexión; si ocurren colisiones, se conserva la sesión abierta por el `device_id` menor. Antes de rechazar un duplicado, o si un par conectado se anuncia en otra dirección, se comprueba que la sesión existente siga viva: se envía un `DeltaRequest` y, si en 3 s no llega nada, se cierra y se usa la nueva. Así, un equipo que desapareció sin que llegara su aviso de cierre no queda bloqueado hasta `max_idle_timeout`.
     *   **Endpoint de emparejamiento (`localchat-pair/2`, puerto UDP efímero `0`):** se instancia solo al activar el modo de emparejamiento (60 s) y se cierra al finalizar. `alpn_protocols = [b"localchat-pair/2"]`, `with_client_auth_cert` obligatorio en cliente. El servidor acepta cualquier certificado Ed25519 válido durante el *handshake* para obtener `peer_fp` de `connection.peer_identity()`.
 *   **Descubrimiento `mdns-sd`:** servicio `_localchat._udp.local.`, instancia `lc-<primeros_12_hex_device_id>`, TXT: `id=<device_id_hex>`, `v=1`, `port=<sync_port>`, y opcional `pair_port=<ephemeral_port>` mientras emparejamiento está abierto. Filtrar self-discovery por `device_id`. Al crear QR, seleccionar IP IPv4 privada RFC1918 (priorizando interfaz Wi-Fi/Ethernet sobre adaptadores virtuales WSL/Hyper-V/VPN; UI permite elegir si hay varias).
 *   **Enums de red (`postcard`, orden fijo de variantes):**
 
 ```text
-// Stream bidireccional de control en localchat/2 (abierto por el cliente)
+// Stream bidireccional de control en localchat/3 (abierto por el cliente)
 enum ControlMessage {
   Hello { device_id: DeviceId, display_name: String, version_vector: Vec<(DeviceId, u64)> }, // máx 32 entradas
   DeltaBatch { messages: Vec<MessageRecord>, has_more: bool }, // <= 64 msgs Y <= MAX_CONTROL_FRAME_BYTES - 1_024
   DeltaRequest { from_vector: Vec<(DeviceId, u64)> },          // disparado si NewMessage detecta gap
   NewMessage(MessageRecord),
   BlobAvailable { blake3: [u8; 32] },                          // v2: terminé de recibir este archivo
+  DeletionDigest { digest: [u8; 32] },                         // v3: justo después de Hello
+  Deletions { orders: Vec<DeletionOrder>, results: Vec<DeletionResult> }, // v3: <= 1_024 de cada uno
+  OriginalsRequest { msg_ids: Vec<[u8; 16]> },                 // v3: <= 1_024; se responde con DeltaBatch
 }
 // Al conectar, ambos lados intercambian Hello y envían lotes DeltaBatch de forma bidireccional
 // en orden ascendente de origin_seq. Mientras el delta inicial está en curso, los NewMessage con
@@ -515,6 +518,7 @@ enum PairingMessage {
     *   `open_blob_reader(&self, local_locator: &str) -> Result<Box<dyn BlobReader>, SinkError>` (`BlobReader`: `read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>` + `len(&self) -> u64`)
     *   `resolve_source_meta(&self, source_locator: &str) -> Result<u64, SinkError>` (devuelve `size_bytes`)
     *   `destination_dir(&self) -> Option<PathBuf>` (carpeta final, para comprobar también su espacio libre)
+    *   `remove_file(&self, local_locator: &str, chosen_here: bool) -> DeletionOutcome` (sin `chosen_here`, solo archivos de la carpeta de recibidos y sin preguntar nada)
     *   Nota: el progreso `on_blob_progress` se emite con *throttling* (máx. cada `100 ms` o `1 MiB`, más un evento final al 100%).
 
 ### API Pública de `core-sync` y Contrato UniFFI (`crates/core-ffi`)
@@ -741,6 +745,21 @@ La v0.3.0 reemplaza dos límites de este documento, sin cambiar los mensajes del
 *   **Confirmaciones.** Tras recibir, un equipo envía un `DeltaRequest` con su vector de versiones. Quien no tiene nada nuevo no responde, y quien lo recibe sabe qué mensajes propios llegaron. Un archivo se da por entregado con `BlobAvailable`; si la conexión se corta justo antes, basta con que QUIC haya confirmado todos sus bytes. La v0.2.0 no confirma al recibir: su entrega se conoce al reconectarse.
 *   **Tablas nuevas**, que se crean al abrir una base anterior y que la v0.2.0 ignora: `peer_acks`, `blob_receipts`, `cancelled_blobs` y `nicknames`.
 
+## Borrado sincronizado
+
+Desde la v0.5.0, un mensaje se puede borrar en este equipo, en todos o en algunos. Reemplaza el límite de «borrado local» de la v0.3.0; la marca `DELETED_MARK` sigue igual.
+
+*   **Orden (`DeletionOrder`).** Dice qué mensaje, en qué equipos (`Everywhere` o una lista de hasta 16) y si incluye el archivo. No contiene nada del mensaje, no caduca y no se puede deshacer. `Everywhere` alcanza también a los equipos que se emparejen después. Borrar solo en este equipo no crea ninguna orden.
+*   **Respuesta (`DeletionResult`).** Cada equipo alcanzado anota cómo terminó: borrado, archivo borrado, archivo que ya no estaba, archivo que no se pudo borrar o archivo conservado y por qué. Nadie puede responder por otro ante el propio equipo.
+*   **Relevo.** Todos los equipos v3 guardan y reenvían órdenes y respuestas, aunque no les toque borrar. Al conectarse comparan un resumen (`DeletionDigest`); si difiere, se envían todo. Las órdenes viajan antes que los mensajes, para que uno borrado no llegue a mostrarse.
+*   **Orden antes que mensaje.** Al llegar el mensaje se guarda ya como marca. Su `origin_seq` se registra igual: ni la sincronización ni el cursor del puente se detienen.
+*   **Marca sin orden.** Quien borró solo en su equipo entrega la marca a los demás. El que la recibe sin una orden que lo alcance anota el mensaje en `missing_originals` y pide el original a los otros equipos v3 (`OriginalsRequest`). Lo borrado a propósito nunca se anota, así que no vuelve. Las marcas anteriores a la v0.5.0 se consideran intencionales.
+*   **Equipos con versiones anteriores.** No reciben órdenes. Si una los alcanza, se les entrega la marca en lugar del contenido que aún no tenían; lo que ya tenían lo borran al actualizarse. La última versión de cada equipo se guarda en `peer_protocol` para avisar en el diálogo.
+*   **Archivos.** Una orden remota solo borra un archivo si: consta en `received_files` (la app lo recibió y lo publicó, desde la v0.5.0), ningún otro mensaje lo usa, su `BLAKE3` no cambió y sigue en la carpeta de recibidos (Windows: ruta con los enlaces resueltos dentro del buzón; Android: fila de `MediaStore.Downloads` creada por la app y dentro de `Download/`). El mensaje se borra siempre. La tarea del archivo se guarda en `deletion_file_tasks` en la misma transacción y se retoma al abrir la app.
+*   **Papelera.** En Windows una orden remota usa `IFileOperation` y cancela si `PreDeleteItem` no trae `TSF_DELETE_RECYCLE_IF_POSSIBLE`: sin Papelera, el archivo se conserva y nunca aparece una pregunta. En Android el borrado es definitivo.
+*   **Revocación.** Las órdenes de un equipo revocado se ignoran en quien lo revocó. Riesgo aceptado: cualquier equipo emparejado puede ordenar borrados en los demás.
+*   **Tablas nuevas**, que la v0.4.0 ignora sin cambiar `DB_SCHEMA_VERSION`: `deletion_orders`, `deletion_order_index`, `deletion_results`, `deletion_dismissed`, `deletion_file_tasks`, `received_files`, `missing_originals` y `peer_protocol`.
+
 ## Puente local (HTTP en 127.0.0.1)
 
 Desde la v0.4.0, permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, `localchat/2` ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
@@ -772,6 +791,12 @@ Cada mensaje trae `msg_id`, `origin_device`, `origin_name`, `origin_seq`, `is_lo
 1.  Con `GET /health`, tomar de `peers` el `device_id` de cada equipo Android. Para leer solo lo que llegue desde ahora, partir de su `last_origin_seq`; para leer todo, partir de `0`.
 2.  Repetir `GET /messages?origin_device=<device_id>&after_origin_seq=<n>`, guardando cada vez `next_after_origin_seq` como el nuevo `<n>`. Si `has_more` es `true`, volver a pedir de inmediato. `next_after_origin_seq` también avanza sobre los mensajes borrados, que no aparecen en la lista.
 3.  Hacerlo por separado para cada equipo.
+
+Desde la v0.5.0 otro equipo puede borrar mensajes, y el puente no lo anuncia:
+
+*   Un programa no se entera de que se borró algo que ya leyó.
+*   Si espera un archivo y la consulta de ese mensaje devuelve una lista vacía, el mensaje se borró: debe dejar de esperar.
+*   Si a este PC llegó primero la marca de un mensaje y después se recuperó el original, el mensaje aparece en el chat, pero un cursor que ya pasó ese número no lo entrega.
 
 `after_id` y `since_ms` sirven para recorrer el historial, no para esperar respuestas: un mensaje escrito sin conexión llega con un `msg_id` y una fecha anteriores a otros ya leídos, y se perdería.
 

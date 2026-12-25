@@ -1037,9 +1037,15 @@ impl TransferManager {
                     let storage = Arc::clone(&self.storage);
                     let part_pub = part_path.clone();
                     let blake3 = meta.blake3;
+                    let cancelled = Arc::clone(&self.cancelled);
 
                     let local_locator =
                         tokio::task::spawn_blocking(move || -> Result<String, SyncError> {
+                            // Its message may have been deleted while verifying it.
+                            if cancelled.read().is_ok_and(|g| g.contains(&blake3)) {
+                                let _ = fs::remove_file(&part_pub);
+                                return Err(SyncError::Network("download cancelled".into()));
+                            }
                             let locator = sink.publish_verified_blob(
                                 &part_pub,
                                 &safe_name,
@@ -1056,7 +1062,7 @@ impl TransferManager {
                                 state: BlobState::Available,
                                 updated_at_ms: now_unix_ms(),
                             };
-                            storage.upsert_blob(&entry)?;
+                            storage.record_received_blob(&entry)?;
                             Ok(locator)
                         })
                         .await

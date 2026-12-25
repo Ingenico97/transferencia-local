@@ -62,15 +62,19 @@ sealed interface Delivery {
                 if (hash in meta.cancelled) return Cancelled
             }
             if (msg.createdAtMs < meta.trackingSinceMs) return Unknown
-            val done = peers.count { peer ->
+            // Whoever was ordered to delete it is not expected to have it.
+            val orders = meta.deletions.filter { it.msgId == msg.msgId }
+            val expected = peers.filter { peer -> orders.none { it.only == null || peer.deviceIdHex in it.only!! } }
+            if (expected.isEmpty()) return Unknown
+            val done = expected.count { peer ->
                 (meta.acks[peer.deviceIdHex] ?: 0u) >= msg.originSeq &&
                     (hash == null || peer.deviceIdHex in meta.receipts[hash].orEmpty())
             }
             return when {
-                done == peers.size -> Delivered
+                done == expected.size -> Delivered
                 hash != null && hash in interrupted -> Interrupted
-                done > 0 -> Partly(done, peers.size)
-                peers.none { it.online } -> Waiting
+                done > 0 -> Partly(done, expected.size)
+                expected.none { it.online } -> Waiting
                 nowMs - msg.createdAtMs.toLong() < SENDING_MS -> Sending
                 else -> Unconfirmed
             }

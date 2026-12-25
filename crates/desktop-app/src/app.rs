@@ -25,8 +25,9 @@ use crate::clipboard::{
 };
 use crate::chat_view::{show_reader, ChatAction, ChatInput, ChatView};
 use crate::icons::{accent_icon_button, dot, icon_button, Icon};
+use crate::deletion::{self, Decision, DeleteAsk};
 use crate::delivery::DeliveryInfo;
-use crate::dialogs::{self, Answer, DeleteAsk, Outgoing, RenameAsk};
+use crate::dialogs::{self, Answer, Outgoing, RenameAsk};
 use crate::images::{self, Images, ViewerAction};
 use crate::links::open_validated_url;
 use crate::pairing_ui::{
@@ -37,7 +38,7 @@ use crate::search::{fold, Filter, Hit, SearchState};
 use crate::settings::SettingsStore;
 use crate::settings_panel::{self, PanelAction, PanelInfo};
 use crate::sink::{
-    open_inbox_folder, open_received_file, plain_reason, recycle_file, resolve_inbox_dir, reveal_received_file,
+    open_inbox_folder, open_received_file, plain_reason, resolve_inbox_dir, reveal_received_file,
     DesktopBlobSink, OpenFileOutcome,
 };
 use crate::theme::{bold, install_fonts, Colors};
@@ -241,6 +242,8 @@ struct RunningApp {
     interrupted: HashSet<[u8; 32]>,
     outgoing: Vec<Outgoing>,
     deleting: Option<DeleteAsk>,
+    /// The list of pending deletions is open.
+    deletions_open: bool,
     renaming: Option<RenameAsk>,
     flash: Option<(String, Instant)>,
     /// Clipboard orders for the message field, delivered on the next frame.
@@ -473,6 +476,7 @@ impl TransferenciaApp {
             interrupted: HashSet::new(),
             outgoing: Vec::new(),
             deleting: None,
+            deletions_open: false,
             renaming: None,
             flash: None,
             field_events: Vec::new(),
@@ -1027,8 +1031,23 @@ impl RunningApp {
                 self.active_transfers = count;
             }
             EngineEvent::MessageRemoved { msg_id } => {
-                self.messages.retain(|m| m.msg_id != msg_id);
+                let removed = self
+                    .messages
+                    .iter()
+                    .position(|m| m.msg_id == msg_id)
+                    .map(|i| self.messages.remove(i));
                 self.messages_version += 1;
+                if let Some(MessageBody::Attachment(meta)) = removed.map(|m| m.body) {
+                    // With its last message, nothing of the file stays on screen or in memory.
+                    if self.find_attachment_size(&meta.blake3).is_none() {
+                        self.images.forget(&meta.blake3);
+                        self.blobs.remove(&meta.blake3);
+                        self.blob_errors.remove(&meta.blake3);
+                    }
+                }
+                if self.deleting.as_ref().is_some_and(|ask| ask.msg_id == msg_id) {
+                    self.deleting = None;
+                }
                 if self.reading == Some(msg_id) {
                     self.reading = None;
                 }
@@ -1186,14 +1205,29 @@ impl RunningApp {
             return true;
         }
         if let Some(ask) = &mut self.deleting {
-            match dialogs::confirm_delete(ctx, ask) {
+            match deletion::confirm(ctx, ask) {
                 Answer::Wait => {}
                 Answer::Cancel => self.deleting = None,
-                Answer::Accept(()) => {
-                    let ask = ask.clone();
+                Answer::Accept(decision) => {
+                    let msg_id = ask.msg_id;
                     self.deleting = None;
-                    self.delete_message(rt, ask);
+                    self.delete_message(rt, msg_id, decision);
                 }
+            }
+            return true;
+        }
+        if self.deletions_open {
+            match deletion::list(ctx, &self.chat_meta, &self.peers, &self.peer_names()) {
+                Some(deletion::ListAction::Close) => self.deletions_open = false,
+                Some(deletion::ListAction::Dismiss(id)) => {
+                    let engine = self.engine.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = engine.dismiss_deletion(id).await {
+                            warn!("could not dismiss a deletion: {e}");
+                        }
+                    });
+                }
+                None => {}
             }
             return true;
         }
@@ -1243,62 +1277,55 @@ impl RunningApp {
         let Some(record) = self.messages.iter().find(|m| m.msg_id == msg_id) else {
             return;
         };
-        let file = match &record.body {
+        let locator = match &record.body {
             MessageBody::Attachment(meta) => match self.blobs.get(&meta.blake3) {
-                Some(BlobUiState::Available { local_locator }) => Some(local_locator.clone()),
+                Some(BlobUiState::Available { local_locator }) => Some(local_locator.as_str()),
                 _ => None,
             },
             MessageBody::Text { .. } => None,
         };
-        // Never the person's own original: only what this app put in its folder.
-        let received = record.origin_device != self.local_info.device_id;
-        let inbox = self.sink.inbox_dir();
-        let file = file.filter(|f| received || Path::new(f).parent() == Some(inbox.as_path()));
-        let delivery = self.delivery_info().of(record);
-        self.deleting = Some(DeleteAsk {
-            msg_id,
-            file,
-            also_file: false,
-            undelivered: !matches!(
-                delivery,
-                crate::delivery::Delivery::Unknown | crate::delivery::Delivery::Delivered
-            ),
-        });
+        self.deleting = Some(DeleteAsk::new(
+            record,
+            self.local_info.device_id,
+            &self.chat_meta,
+            &self.peers,
+            locator,
+            &self.sink.inbox_dir(),
+        ));
     }
 
-    fn delete_message(&self, rt: &Arc<tokio::runtime::Runtime>, ask: DeleteAsk) {
+    fn delete_message(&self, rt: &Arc<tokio::runtime::Runtime>, msg_id: [u8; 16], decision: Decision) {
         let engine = self.engine.clone();
         let tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         rt.spawn(async move {
-            let notice = match engine.delete_message(ask.msg_id).await {
+            let Decision { scope, delete_files, chosen_file } = decision.clone();
+            let notice = match engine.delete_message(msg_id, scope, delete_files, chosen_file).await {
                 Err(e) => UiNotification::Banner(
                     BannerKind::Error,
                     format!("No se pudo borrar el mensaje: {e}"),
                 ),
-                // Without a path, another message still uses the file.
-                Ok(None) if ask.also_file => UiNotification::Banner(
-                    BannerKind::Info,
-                    "Mensaje borrado. El archivo se conserva porque otro mensaje también lo usa.".into(),
-                ),
-                Ok(Some(path)) if ask.also_file => {
-                    let moved = tokio::task::spawn_blocking(move || recycle_file(Path::new(&path)))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| plain_reason(&e)));
-                    match moved {
-                        Ok(()) => UiNotification::Flash("Borrado; el archivo está en la Papelera".into()),
-                        Err(e) => UiNotification::Banner(
-                            BannerKind::Error,
-                            format!("El mensaje se borró, pero no el archivo: {e}"),
-                        ),
-                    }
-                }
-                Ok(_) => UiNotification::Flash("Borrado de este PC".into()),
+                Ok(here) => match deletion::notice(&decision, here) {
+                    (text, true) => UiNotification::Banner(BannerKind::Info, text),
+                    (text, false) => UiNotification::Flash(text),
+                },
             };
             let _ = tx.send(notice);
             ctx.request_repaint();
         });
+    }
+
+    /// Nicknames also cover devices that are no longer paired.
+    fn peer_names(&self) -> HashMap<DeviceId, String> {
+        let mut names: HashMap<DeviceId, String> = self
+            .peers
+            .iter()
+            .map(|p| (p.device_id, p.display_name.clone()))
+            .collect();
+        for (id, name) in &self.chat_meta.nicknames {
+            names.insert(*id, name.clone());
+        }
+        names
     }
 
     fn ask_rename(&mut self, device: Option<DeviceId>) {
@@ -1339,17 +1366,6 @@ impl RunningApp {
             });
             ctx.request_repaint();
         });
-    }
-
-    fn delivery_info(&self) -> DeliveryInfo<'_> {
-        DeliveryInfo {
-            local_id: self.local_info.device_id,
-            meta: &self.chat_meta,
-            peers: &self.peers,
-            uploads: &self.uploads,
-            interrupted: &self.interrupted,
-            now_ms: now_unix_ms(),
-        }
     }
 
     fn choose_inbox(&self, rt: &Arc<tokio::runtime::Runtime>) {
@@ -1655,6 +1671,7 @@ impl RunningApp {
                         1 => "1 emparejado".into(),
                         n => format!("{n} emparejados"),
                     },
+                    deletions: deletion::summary(&self.chat_meta),
                     inbox: self.sink.inbox_dir().display().to_string(),
                     device: self.local_info.display_name.clone(),
                     has_tray,
@@ -1674,6 +1691,7 @@ impl RunningApp {
                 match action {
                     Some(PanelAction::Close) => self.settings_open = false,
                     Some(PanelAction::Devices) => self.pairing_ui.open = true,
+                    Some(PanelAction::Deletions) => self.deletions_open = true,
                     Some(PanelAction::OpenInbox) => self.open_inbox(),
                     Some(PanelAction::ChooseInbox) => self.choose_inbox(rt),
                     Some(PanelAction::DefaultInbox) => self.change_inbox(settings, None),
@@ -1998,6 +2016,11 @@ impl RunningApp {
                 self.fallback_warning = false;
             }
         }
+        if let Some(text) = deletion::waiting(&self.chat_meta, self.local_info.device_id) {
+            if notice(ui, c.muted, &text, "Ver") {
+                self.deletions_open = true;
+            }
+        }
         if let Some(banner) = &self.banner {
             let tone = match banner.kind {
                 BannerKind::Info => c.ok,
@@ -2044,15 +2067,8 @@ impl RunningApp {
             return;
         }
 
-        // Nicknames also cover devices that are no longer paired.
-        let mut peer_names: HashMap<DeviceId, String> = self
-            .peers
-            .iter()
-            .map(|p| (p.device_id, p.display_name.clone()))
-            .collect();
-        for (id, name) in &self.chat_meta.nicknames {
-            peer_names.insert(*id, name.clone());
-        }
+        let peer_names = self.peer_names();
+        let deletions = deletion::captions(&self.chat_meta, self.local_info.device_id, &peer_names);
         let input = ChatInput {
             messages: &self.messages,
             visible: self.search.visible.as_deref(),
@@ -2068,6 +2084,7 @@ impl RunningApp {
                 interrupted: &self.interrupted,
                 now_ms: now_unix_ms(),
             },
+            deletions: &deletions,
             local_id: self.local_info.device_id,
             scale,
             needle: &self.search.needle,

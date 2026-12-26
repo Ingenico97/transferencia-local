@@ -67,6 +67,9 @@ class ApkInstaller(private val app: Application) {
 
     private var job: Job? = null
 
+    /** Held to give the session to Android or to cancel it, so that one never starts cancelled. */
+    private val handover = Any()
+
     /** The only session whose results count. */
     @Volatile
     private var activeSession: Int? = null
@@ -115,10 +118,12 @@ class ApkInstaller(private val app: Application) {
 
     /** Closes the dialog and leaves nothing half done. */
     fun close() {
-        job?.cancel()
-        _step.value = null
-        activeSession?.let(::abandon)
-        activeSession = null
+        synchronized(handover) {
+            job?.cancel()
+            _step.value = null
+            activeSession?.let(::abandon)
+            activeSession = null
+        }
     }
 
     /** Call it before sending the person to the settings: Android may close the app there. */
@@ -242,10 +247,13 @@ class ApkInstaller(private val app: Application) {
         try {
             packageInstaller.openSession(id).use { session ->
                 copy(request, session)
-                currentCoroutineContext().ensureActive()
-                activeSession = id
-                _step.update { if (it?.request == request) InstallStep.Waiting(request, null) else it }
-                session.commit(resultAddress(id))
+                val context = currentCoroutineContext()
+                synchronized(handover) {
+                    context.ensureActive()
+                    activeSession = id
+                    _step.update { if (it?.request == request) InstallStep.Waiting(request, null) else it }
+                    session.commit(resultAddress(id))
+                }
             }
         } catch (t: Throwable) {
             if (activeSession == id) activeSession = null

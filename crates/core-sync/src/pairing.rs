@@ -41,6 +41,8 @@ const REASON_REJECTED: &str = "Uno de los dos equipos rechazó el emparejamiento
 const REASON_LIMIT: &str = "Este equipo ya tiene el máximo de equipos emparejados. Revoca uno que \
                             ya no uses.";
 const REASON_LOST: &str = "Se perdió la conexión con el otro equipo durante el emparejamiento.";
+const REASON_ID_IN_USE: &str = "Ese equipo se presenta como otro que ya está emparejado aquí. Si es \
+                                el mismo, revócalo primero y vuelve a emparejarlo.";
 const CLOSE_PEER_LIMIT: &[u8] = b"trusted peers limit reached";
 
 /// TLS keying material exporter label for `localchat-pair/2`.
@@ -487,6 +489,9 @@ const PAIRING_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-IP cooldown applied after a pre-`PairInit` timeout (does not consume the 5-attempt cap).
 const PRE_PAIR_INIT_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// A connection that ends by itself before `PairInit` within this time has no consequences.
+const FREE_DROP_TIME: Duration = Duration::from_millis(500);
+
 enum HostSessionOutcome {
     Success(PairedPeerInfo),
     /// Malformed message, invalid proof, or walking away after seeing the host's nonce (counts
@@ -756,12 +761,21 @@ async fn handle_host_pairing_connection(
 ) -> HostSessionOutcome {
     // Single combined deadline across TLS handshake + accept_bi + reading PairInit.
     let pre_init_deadline = tokio::time::Instant::now() + PRE_PAIR_INIT_DEADLINE;
+    // Leaving just before the deadline must not be a way to hold the only slot again and again.
+    let started = Instant::now();
+    let dropped = || {
+        if started.elapsed() > FREE_DROP_TIME {
+            HostSessionOutcome::PreInitTimeout { ip: remote_ip }
+        } else {
+            HostSessionOutcome::NonPenalizingDrop
+        }
+    };
 
     // TLS handshake failure does NOT count toward MAX_PAIRING_ATTEMPTS.
     let conn = match tokio::time::timeout_at(pre_init_deadline, incoming).await {
         Ok(Ok(c)) => c,
         Err(_) => return HostSessionOutcome::PreInitTimeout { ip: remote_ip },
-        Ok(Err(_)) => return HostSessionOutcome::NonPenalizingDrop,
+        Ok(Err(_)) => return dropped(),
     };
 
     let (peer_cert_der, peer_fp) = match extract_peer_cert_and_fingerprint(&conn) {
@@ -771,7 +785,7 @@ async fn handle_host_pairing_connection(
                 VarInt::from_u32(ERR_PAIRING_AUTH_FAILED),
                 b"missing client cert",
             );
-            return HostSessionOutcome::NonPenalizingDrop;
+            return dropped();
         }
     };
 
@@ -779,7 +793,7 @@ async fn handle_host_pairing_connection(
         Ok(k) => k,
         Err(_) => {
             conn.close(VarInt::from_u32(ERR_PAIRING_AUTH_FAILED), b"ekm failed");
-            return HostSessionOutcome::NonPenalizingDrop;
+            return dropped();
         }
     };
 
@@ -794,7 +808,7 @@ async fn handle_host_pairing_connection(
         }
         Ok(Err(_)) => {
             conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"no pairing stream");
-            return HostSessionOutcome::NonPenalizingDrop;
+            return dropped();
         }
     };
 
@@ -813,7 +827,7 @@ async fn handle_host_pairing_connection(
         }
         Ok(Err(FrameError::CleanEof)) | Ok(Err(FrameError::Transport(_))) => {
             conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"closed pre-init");
-            return HostSessionOutcome::NonPenalizingDrop;
+            return dropped();
         }
         Ok(Err(FrameError::Protocol { code, message })) => {
             reset_bidi_stream(&mut send, &mut recv, code);
@@ -848,7 +862,7 @@ async fn handle_host_pairing_connection(
 
     if peer_device_id == local_device_id {
         conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"cannot pair with self");
-        return HostSessionOutcome::NonPenalizingDrop;
+        return HostSessionOutcome::PreInitTimeout { ip: remote_ip };
     }
 
     let host_nonce = random_nonce();
@@ -918,6 +932,12 @@ async fn handle_host_pairing_connection(
         };
     };
 
+    if trust_store.is_trusted_with_other_cert(&peer_device_id, &peer_fp) {
+        conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"device id in use");
+        return HostSessionOutcome::UserOrPeerRejected {
+            reason: REASON_ID_IN_USE.into(),
+        };
+    }
     if !trust_store.can_accept_peer(&peer_device_id) {
         conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), CLOSE_PEER_LIMIT);
         return HostSessionOutcome::UserOrPeerRejected {
@@ -1233,6 +1253,10 @@ async fn run_client_pairing(
     if host_device_id == params.local_device_id {
         conn.close(VarInt::from_u32(ERR_INVALID_FRAME), b"cannot pair with self");
         return Err("No puedes emparejar un equipo consigo mismo.".to_string());
+    }
+    if params.trust_store.is_trusted_with_other_cert(&host_device_id, &host_fp) {
+        conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), b"device id in use");
+        return Err(REASON_ID_IN_USE.to_string());
     }
     if !params.trust_store.can_accept_peer(&host_device_id) {
         conn.close(VarInt::from_u32(ERR_PAIRING_CLOSED), CLOSE_PEER_LIMIT);

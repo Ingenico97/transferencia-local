@@ -978,6 +978,11 @@ impl LocalChatNode {
         self.runtime.block_on(self.engine.stop());
     }
 
+    /// Files being sent or received right now, to catch up after `on_events_lost`.
+    pub fn active_transfers(&self) -> u32 {
+        self.engine.active_transfers()
+    }
+
     pub fn send_text(&self, text: String) -> Result<MessageDto, FfiError> {
         let record = self
             .runtime

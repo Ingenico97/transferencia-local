@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use core_storage::{
     available_space, check_free_space_with_reserve, compute_file_tail_blake3, hash_file, now_unix_ms, part_file_name,
-    same_volume, sanitize_filename, sanitize_mime_type, write_chunk_at, AttachmentMeta, BlobState, DeletionOutcome,
+    same_volume, received_mime_type, sanitize_filename, write_chunk_at, AttachmentMeta, BlobState, DeletionOutcome,
     DeviceId, LocalBlobEntry, Storage, CHUNK_SIZE_BYTES, DISK_RESERVE_BYTES, MAX_CONCURRENT_BLOB_STREAMS, MAX_FILE_SIZE_BYTES,
     MAX_RESUME_RESETS,
 };
@@ -855,11 +855,8 @@ impl TransferManager {
                     };
 
                     if offset > expected_size {
-                        let f = OpenOptions::new()
-                            .write(true)
-                            .truncate(true)
-                            .open(&part_path_clone)?;
-                        f.sync_all()?;
+                        // Removed and not emptied: it could be another name of a published file.
+                        fs::remove_file(&part_path_clone)?;
                         offset = 0;
                     }
 
@@ -1040,7 +1037,7 @@ impl TransferManager {
 
                     // Re-sanitize locally (NEVER trust remote sanitized_name / mime_type).
                     let safe_name = sanitize_filename(&meta.original_name, &meta.blake3);
-                    let safe_mime = sanitize_mime_type(Some(&meta.mime_type), &safe_name);
+                    let safe_mime = received_mime_type(&meta.mime_type, &safe_name);
 
                     let sink = Arc::clone(&self.blob_sink);
                     let storage = Arc::clone(&self.storage);
@@ -1113,8 +1110,7 @@ impl TransferManager {
         let staging_name = staging_file_name.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             if part.exists() {
-                let f = OpenOptions::new().write(true).truncate(true).open(&part)?;
-                f.sync_all()?;
+                fs::remove_file(&part)?;
             }
             storage.upsert_blob(&LocalBlobEntry {
                 blake3,

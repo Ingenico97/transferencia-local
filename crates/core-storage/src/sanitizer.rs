@@ -240,6 +240,13 @@ pub fn sanitize_mime_type(raw: Option<&str>, filename: &str) -> String {
     }
 }
 
+/// Tipo de un archivo recibido. Con extensión decide el nombre, que es lo que la persona ve; lo que
+/// declara el otro equipo solo sirve sin ella.
+pub fn received_mime_type(declared: &str, filename: &str) -> String {
+    let has_extension = Path::new(filename).extension().is_some();
+    sanitize_mime_type((!has_extension).then_some(declared), filename)
+}
+
 /// Valida que un nombre sea un único componente normal de archivo sin separadores ni traversal.
 fn validate_single_filename(name: &str) -> Result<(), StorageError> {
     if name.is_empty()
@@ -548,11 +555,39 @@ pub fn publish_staging_via_copy_to_dir(
     )))
 }
 
+/// Publica un archivo validado en `staging_path` dentro de `inbox_dir`: ver [`publish_staging_as`].
+///
+/// Antes lo renombra a un nombre irrepetible. Si Windows no deja quitarlo después de enlazarlo (un
+/// antivirus lo tiene abierto), lo que queda es otro nombre del archivo ya publicado: con el nombre
+/// original, una descarga nueva lo vaciaría y el archivo de la persona con él.
+pub fn publish_staging_to_dir(
+    staging_path: &Path,
+    inbox_dir: &Path,
+    sanitized_name: &str,
+    expected_blake3: &[u8; 32],
+) -> Result<PathBuf, StorageError> {
+    let staging_meta = fs::symlink_metadata(staging_path)?;
+    if staging_meta.file_type().is_symlink() || !staging_meta.is_file() {
+        return Err(StorageError::PathEscape);
+    }
+    // Con esta extensión se limpia solo, como cualquier resto de una descarga.
+    let unique = staging_path.with_file_name(format!("publicado_{}.part", uuid::Uuid::now_v7().simple()));
+    if retry_on_sharing_violation(|| fs::rename(staging_path, &unique)).is_err() {
+        return publish_staging_via_copy_to_dir(staging_path, inbox_dir, sanitized_name, expected_blake3);
+    }
+    let published = publish_staging_as(&unique, inbox_dir, sanitized_name, expected_blake3);
+    if published.is_err() {
+        // Para que se pueda reintentar sin descargarlo otra vez.
+        let _ = retry_on_sharing_violation(|| fs::rename(&unique, staging_path));
+    }
+    published
+}
+
 /// Publica un archivo validado en `staging_path` dentro de `inbox_dir` sin sobrescribir archivos
 /// existentes, verificando contención canónica y symlinks. Si `staging_path` e `inbox_dir` están
 /// en volúmenes distintos (o no admiten hard-link), recurre a copia segura con `.tmp_<8_hex>`,
 /// verificación `BLAKE3` y `sync_all()`.
-pub fn publish_staging_to_dir(
+fn publish_staging_as(
     staging_path: &Path,
     inbox_dir: &Path,
     sanitized_name: &str,

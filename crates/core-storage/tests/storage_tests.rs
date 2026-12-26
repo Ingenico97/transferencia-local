@@ -409,7 +409,7 @@ fn remote_message_gap_duplicate_conflict_limits_and_resanitization() {
     );
     let stored_att = storage.find_attachment_by_blake3(&hash).unwrap().unwrap();
     assert_eq!(stored_att.sanitized_name, "_CON.txt");
-    assert_eq!(stored_att.mime_type, "application/octet-stream");
+    assert_eq!(stored_att.mime_type, "text/plain");
     assert_eq!(stored_att.caption, None);
 
     // Límites de texto, archivo, caption y caracteres de control
@@ -1492,4 +1492,43 @@ fn accents_and_other_alphabets_survive_in_file_names() {
         assert_eq!(sanitize_filename(name, &[0; 32]), name);
     }
     assert_eq!(sanitize_filename("¿qué: tal?*.txt", &[0; 32]), "¿qué tal.txt");
+}
+
+#[test]
+fn a_received_file_has_the_type_of_its_name() {
+    use core_storage::received_mime_type;
+    assert_eq!(received_mime_type("text/html", "foto.png"), "image/png");
+    assert_eq!(received_mime_type("image/png", "raro.desconocida_xyz"), "application/octet-stream");
+    assert_eq!(received_mime_type("Image/PNG", "sin_extension"), "image/png");
+    assert_eq!(received_mime_type("no es un tipo", "sin_extension"), "application/octet-stream");
+}
+
+/// Un antivirus puede tener abierto lo recién descargado y no dejar quitarlo.
+#[cfg(windows)]
+#[test]
+fn what_is_left_of_a_download_never_leads_to_the_published_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (staging, inbox) = (tmp.path().join("staging"), tmp.path().join("inbox"));
+    fs::create_dir_all(&staging).unwrap();
+    let data = b"contenido".to_vec();
+    let hash = *blake3::hash(&data).as_bytes();
+    let part = staging.join(part_file_name(&hash));
+
+    // 1 | 2: deja leer y escribir, pero no borrar ni renombrar.
+    fs::write(&part, &data).unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&part).unwrap();
+    let published = publish_staging_to_dir(&part, &inbox, "nota.txt", &hash).unwrap();
+    assert!(part.exists());
+    fs::write(&part, b"otra descarga").unwrap();
+    assert_eq!(fs::read(&published).unwrap(), data);
+    drop(held);
+    fs::remove_file(&part).unwrap();
+
+    // Si no se puede publicar, la descarga queda como estaba.
+    fs::write(&part, &data).unwrap();
+    assert!(publish_staging_to_dir(&part, &inbox, "../fuera.txt", &hash).is_err());
+    assert_eq!(fs::read(&part).unwrap(), data);
+    publish_staging_to_dir(&part, &inbox, "nota.txt", &hash).unwrap();
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 }

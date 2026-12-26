@@ -22,7 +22,7 @@ pub const ERR_REVOKED: u32 = 7;
 /// Maximum serialized byte budget per `DeltaBatch` frame (`MAX_CONTROL_FRAME_BYTES - 1_024`).
 pub const DELTA_BATCH_MAX_BYTES: usize = MAX_CONTROL_FRAME_BYTES - 1_024;
 
-/// Bidirectional control stream messages on `localchat/1` (fixed postcard variant order).
+/// Bidirectional control stream messages (fixed postcard variant order).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ControlMessage {
     Hello {
@@ -62,7 +62,7 @@ pub enum ControlMessage {
 pub const MAX_DELETIONS_PER_FRAME: usize = 1_024;
 pub const MAX_ORIGINALS_PER_REQUEST: usize = 1_024;
 
-/// Request sent on a dedicated blob stream in `localchat/1`.
+/// Request sent on a dedicated blob stream.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlobRequest {
     pub blake3: [u8; 32],
@@ -71,7 +71,7 @@ pub struct BlobRequest {
     pub tail_blake3: Option<[u8; 32]>,
 }
 
-/// Response sent on a blob stream in `localchat/1` (followed by raw bytes if `Ok`).
+/// Response sent on a blob stream (followed by raw bytes if `Ok`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BlobResponse {
     Ok { total_size: u64, start_offset: u64 },
@@ -88,7 +88,7 @@ pub enum BlobResponse {
     Changed,
 }
 
-/// Pairing mode discriminant for `localchat-pair/1`.
+/// Pairing mode discriminant for `localchat-pair/2`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PairingMode {
     Qr = 0,

@@ -161,8 +161,14 @@ impl DesktopBlobSink {
     }
 
     /// New files go to `dir` from now on; the ones already received stay where they are.
-    pub fn set_inbox_dir(&self, dir: &Path) -> Result<PathBuf, SinkError> {
+    /// `data_dir` cannot be there nor inside: the keys of the app would count as received files.
+    pub fn set_inbox_dir(&self, dir: &Path, data_dir: &Path) -> Result<PathBuf, SinkError> {
         let ready = prepare_inbox(dir)?;
+        if dunce::canonicalize(data_dir)?.starts_with(&ready) {
+            return Err(SinkError::PermissionDenied(
+                "La app guarda ahí sus propios datos. Elige otra".into(),
+            ));
+        }
         // Better to know now than when a file arrives.
         let probe = ready.join(format!(".prueba_{}", uuid::Uuid::now_v7().simple()));
         fs::write(&probe, b"")?;
@@ -898,5 +904,21 @@ mod tests {
         } else {
             eprintln!("no administrative share here: network case not checked");
         }
+    }
+
+    #[test]
+    fn the_inbox_never_holds_the_data_of_the_app() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("app").join("datos");
+        fs::create_dir_all(&data).unwrap();
+        let first = tmp.path().join("inbox");
+        let sink = DesktopBlobSink::with_inbox_dir(first, false).unwrap();
+        let before = sink.inbox_dir();
+        for bad in [data.clone(), tmp.path().join("app"), tmp.path().to_path_buf()] {
+            assert!(sink.set_inbox_dir(&bad, &data).is_err(), "{bad:?}");
+        }
+        assert_eq!(sink.inbox_dir(), before);
+        sink.set_inbox_dir(&data.join("Transferencia local"), &data).unwrap();
+        sink.set_inbox_dir(&tmp.path().join("otra"), &data).unwrap();
     }
 }

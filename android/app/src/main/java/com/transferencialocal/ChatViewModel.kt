@@ -7,6 +7,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -138,6 +139,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TransferenciaLocal:envio")
             ?.apply { setReferenceCounted(false) }
 
+    @Volatile
+    private var awakeSince = 0L
+
     private val shouldRun: Boolean get() = processStarted || serviceRunning
 
     /** Many changes in a row are read once. */
@@ -163,6 +167,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
 
         override fun onBlobProgress(blake3Hex: String, receivedBytes: ULong, totalBytes: ULong) {
+            stayAwakeWhileItAdvances()
             _uiState.update { state ->
                 val updated = state.messages.map { msg ->
                     if (msg.blake3Hex == blake3Hex) {
@@ -263,13 +268,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             refreshPeers()
         }
 
-        override fun onActiveTransferCountChanged(count: UInt) {
-            _uiState.update { it.copy(activeTransferCount = count.toInt()) }
-            // With the screen off the processor would sleep in the middle of a file.
-            runCatching {
-                if (count > 0u) wakeLock?.acquire(TRANSFER_WAKE_MS) else wakeLock?.release()
-            }
-        }
+        override fun onActiveTransferCountChanged(count: UInt) = setTransferCount(count)
 
         override fun onMessagesRemoved(msgIds: List<String>) {
             forgetMessages(msgIds.toSet())
@@ -284,6 +283,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
 
         override fun onUploadProgress(blake3Hex: String, deviceIdHex: String, sentBytes: ULong, totalBytes: ULong) {
+            stayAwakeWhileItAdvances()
             _uiState.update {
                 it.copy(
                     uploads = it.uploads + ((blake3Hex to deviceIdHex) to (sentBytes to totalBytes)),
@@ -304,6 +304,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         override fun onWarning(message: String) {
             _uiState.update { it.copy(bannerWarning = message) }
         }
+    }
+
+    private fun setTransferCount(count: UInt) {
+        _uiState.update { it.copy(activeTransferCount = count.toInt()) }
+        if (count > 0u) stayAwake() else releaseWakeLock()
+    }
+
+    /** With the screen off the processor would sleep in the middle of a file. */
+    private fun stayAwake() {
+        awakeSince = SystemClock.elapsedRealtime()
+        runCatching { wakeLock?.acquire(TRANSFER_WAKE_MS) }
+    }
+
+    /** A large file takes longer than what was asked for at the start. */
+    private fun stayAwakeWhileItAdvances() {
+        if (SystemClock.elapsedRealtime() - awakeSince > TRANSFER_WAKE_MS / 2) stayAwake()
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
     }
 
     private fun announce(msg: MessageDto) {
@@ -361,9 +381,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 state.copy(
                     messages = (older + messages).sortedBy { it.msgId },
                     hasMoreHistory = if (older.isEmpty()) more else state.hasMoreHistory,
-                    uploads = emptyMap()
+                    uploads = emptyMap(),
+                    interrupted = emptySet(),
+                    downloadErrors = emptyMap()
                 )
             }
+            setTransferCount(activeNode.activeTransfers())
         } catch (t: Throwable) {
             _uiState.update { it.copy(errorMessage = formatError("No se pudo actualizar el chat", t)) }
         }
@@ -534,6 +557,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                     val activeNode = node ?: return@withLock
                     runCatching { activeNode.stop() }
                     releaseMulticastLock()
+                    releaseWakeLock()
                     _uiState.update {
                         it.copy(
                             isRunning = false,
@@ -956,6 +980,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                             "revócalo también en tus otros equipos."
                     )
                 }
+                withContext(Dispatchers.Main) { keepServiceInStep() }
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(errorMessage = formatError("No se pudo revocar el dispositivo", t))
@@ -1030,6 +1055,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         graceStopJob?.cancel()
         graceStopJob = null
         releaseMulticastLock()
+        releaseWakeLock()
 
         val activeNode = node
         node = null

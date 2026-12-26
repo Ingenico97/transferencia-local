@@ -11,7 +11,7 @@ sealed interface TextSegment {
 
 object UrlValidation {
     private val CANDIDATE_REGEX = Regex("""(?i)\bhttps?://[^\s<>"]+""")
-    private val TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '\'', '"', ']', '}')
+    private val TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '>', '"', '\'')
 
     /**
      * Strictly validates that [raw] is a safe `http` or `https` URL with a valid host and
@@ -108,26 +108,19 @@ object UrlValidation {
         return segments
     }
 
+    /**
+     * Takes off what closes the sentence and not the address. `)`, `]` and `}` stay if they were
+     * opened inside. `links.rs` follows the same rules; both use `testdata/enlaces.txt`.
+     */
     internal fun trimTrailingProsePunctuation(input: String): String {
-        var end = input.length
-        while (end > 0) {
-            val last = input[end - 1]
-            if (last in TRAILING_PUNCTUATION) {
-                end--
-            } else if (last == ')') {
-                val sub = input.substring(0, end)
-                val opens = sub.count { it == '(' }
-                val closes = sub.count { it == ')' }
-                if (closes > opens) {
-                    end--
-                } else {
-                    break
-                }
-            } else {
-                break
-            }
+        val unpaired = listOf('(' to ')', '[' to ']', '{' to '}').associateTo(HashMap()) { (open, close) ->
+            close to input.count { it == close } - input.count { it == open }
         }
-        return input.substring(0, end)
+        return input.trimEnd { c ->
+            val left = unpaired[c] ?: return@trimEnd c in TRAILING_PUNCTUATION
+            unpaired[c] = left - 1
+            left > 0
+        }
     }
 
     private fun appendPlain(list: MutableList<TextSegment>, text: String) {

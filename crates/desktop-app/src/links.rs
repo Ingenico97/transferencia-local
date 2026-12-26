@@ -23,31 +23,20 @@ fn has_forbidden_url_chars(s: &str) -> bool {
     })
 }
 
-/// Trim trailing prose punctuation (`.`, `,`, `;`, `)`, `]`, `!`, `?`, plus closing wrappers
-/// `>`, `"`, `'`) while preserving balanced parentheses/brackets inside valid URLs.
-pub fn trim_trailing_prose_punctuation(mut s: &str) -> &str {
-    while let Some(last) = s.chars().last() {
-        let should_trim = match last {
-            '.' | ',' | ';' | '!' | '?' | '>' | '"' | '\'' => true,
-            ')' => {
-                let open_count = s.chars().filter(|&c| c == '(').count();
-                let close_count = s.chars().filter(|&c| c == ')').count();
-                close_count > open_count
-            }
-            ']' => {
-                let open_count = s.chars().filter(|&c| c == '[').count();
-                let close_count = s.chars().filter(|&c| c == ']').count();
-                close_count > open_count
-            }
-            _ => false,
-        };
-        if should_trim {
-            s = &s[..s.len() - last.len_utf8()];
-        } else {
-            break;
+/// Take off what closes the sentence and not the address. `)`, `]` and `}` stay if they were opened
+/// inside. `android/.../UrlValidation.kt` follows the same rules; both use `testdata/enlaces.txt`.
+pub fn trim_trailing_prose_punctuation(s: &str) -> &str {
+    let count = |c: char| s.matches(c).count();
+    let mut unpaired = [('(', ')'), ('[', ']'), ('{', '}')]
+        .map(|(open, close)| (close, count(close).saturating_sub(count(open))));
+    s.trim_end_matches(|c: char| match unpaired.iter_mut().find(|(close, _)| *close == c) {
+        Some((_, left)) if *left > 0 => {
+            *left -= 1;
+            true
         }
-    }
-    s
+        Some(_) => false,
+        None => matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '>' | '"' | '\''),
+    })
 }
 
 /// Strictly validate and normalize a URL candidate.
@@ -202,6 +191,20 @@ mod tests {
             validate_http_url("HTTPS://Example.COM/Path"),
             Some("https://example.com/Path".to_string())
         );
+    }
+
+    #[test]
+    fn follows_the_cases_shared_with_android() {
+        let data = include_str!("../../../testdata/enlaces.txt").replace("\r\n", "\n");
+        let mut cases = 0;
+        for line in data.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (text, expected) = line.split_once(" => ").unwrap();
+            assert_eq!(trim_trailing_prose_punctuation(text), expected, "{text}");
+            cases += 1;
+        }
+        assert!(cases > 10);
+        // A long run must not take forever.
+        assert_eq!(trim_trailing_prose_punctuation(&")".repeat(65_536)), "");
     }
 
     #[test]

@@ -201,6 +201,7 @@ enum UiNotification {
         messages: Vec<(MessageRecord, Option<LocalBlobEntry>)>,
         peers: Vec<PeerInfo>,
         has_more_older: bool,
+        active_transfers: u32,
     },
     OlderLoaded {
         messages: Vec<(MessageRecord, Option<LocalBlobEntry>)>,
@@ -228,6 +229,7 @@ struct RunningApp {
     /// `None` only while the app is closing.
     bridge: Option<BridgeController>,
     sink: Arc<DesktopBlobSink>,
+    data_dir: PathBuf,
     staging_dir: PathBuf,
     local_info: LocalInfo,
     peers: Vec<PeerInfo>,
@@ -399,20 +401,31 @@ impl TransferenciaApp {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!("UI event receiver lagged by {skipped} events; refreshing state");
                         let on_screen = fwd_loaded.load(Ordering::Relaxed).max(INITIAL_PAGE_LIMIT);
-                        if let (Ok((messages, has_more_older)), Ok(peers)) = (
-                            load_recent(&fwd_engine, on_screen).await,
-                            fwd_engine.list_peers().await,
-                        ) {
-                            let _ = fwd_tx.send(UiNotification::Reloaded {
-                                messages,
-                                peers,
-                                has_more_older,
-                            });
-                            if let Ok(meta) = fwd_engine.chat_meta().await {
-                                let _ = fwd_tx.send(UiNotification::ChatMeta(meta));
+                        let active_transfers = fwd_engine.active_transfers();
+                        let read = async {
+                            let (messages, has_more_older) = load_recent(&fwd_engine, on_screen).await?;
+                            Ok::<_, SyncError>((messages, has_more_older, fwd_engine.list_peers().await?))
+                        };
+                        match read.await {
+                            Ok((messages, has_more_older, peers)) => {
+                                let _ = fwd_tx.send(UiNotification::Reloaded {
+                                    messages,
+                                    peers,
+                                    has_more_older,
+                                    active_transfers,
+                                });
+                                if let Ok(meta) = fwd_engine.chat_meta().await {
+                                    let _ = fwd_tx.send(UiNotification::ChatMeta(meta));
+                                }
                             }
-                            fwd_ctx.request_repaint();
+                            Err(e) => {
+                                let _ = fwd_tx.send(UiNotification::Banner(
+                                    BannerKind::Error,
+                                    format!("No se pudo actualizar el chat: {e}"),
+                                ));
+                            }
                         }
+                        fwd_ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -465,7 +478,7 @@ impl TransferenciaApp {
             rt.handle(),
             engine.clone(),
             Arc::clone(&sink),
-            data_dir,
+            data_dir.clone(),
             staging_dir.clone(),
             move || bridge_ctx.request_repaint(),
         );
@@ -474,6 +487,7 @@ impl TransferenciaApp {
             engine,
             bridge: Some(bridge),
             sink,
+            data_dir,
             staging_dir,
             local_info,
             peers: Vec::new(),
@@ -832,7 +846,7 @@ impl RunningApp {
                     self.loading_older = false;
                     self.older_failed = false;
                 }
-                UiNotification::Reloaded { messages, peers, has_more_older } => {
+                UiNotification::Reloaded { messages, peers, has_more_older, active_transfers } => {
                     self.messages.clear();
                     self.blobs.clear();
                     for (rec, blob) in messages {
@@ -840,6 +854,9 @@ impl RunningApp {
                     }
                     self.messages_version += 1;
                     self.uploads.clear();
+                    self.interrupted.clear();
+                    self.blob_errors.clear();
+                    self.active_transfers = active_transfers;
                     self.peers = peers;
                     self.has_more_older = has_more_older;
                     if let Some(ask) = &mut self.deleting {
@@ -1596,7 +1613,7 @@ impl RunningApp {
             Some(dir) => Ok(dir.clone()),
             None => resolve_inbox_dir().map(|r| r.path),
         };
-        match target.and_then(|t| self.sink.set_inbox_dir(&t)) {
+        match target.and_then(|t| self.sink.set_inbox_dir(&t, &self.data_dir)) {
             Ok(ready) => {
                 settings.inbox = dir.map(|_| ready);
                 self.fallback_warning = false;

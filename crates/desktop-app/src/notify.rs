@@ -1,7 +1,7 @@
 //! Windows notifications for what arrives while the window is not in front, with buttons that
 //! work without opening it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -124,6 +124,9 @@ impl Burst {
     }
 }
 
+/// Notifications remembered in case one has to be taken back.
+const MAX_SHOWN: usize = 200;
+
 /// Follows the engine for as long as the program lives.
 pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
     let mut events = engine.subscribe();
@@ -131,7 +134,8 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
     let mut burst = Burst::new();
     // Files announced but not downloaded yet: who sent them and their name.
     let mut expected: HashMap<[u8; 32], (String, String, [u8; 16])> = HashMap::new();
-    let mut deliver = move |notice: Notice, msg_id: [u8; 16]| {
+    let mut shown: VecDeque<[u8; 16]> = VecDeque::new();
+    let mut deliver = move |shown: &mut VecDeque<[u8; 16]>, notice: Notice, msg_id: [u8; 16]| {
         let (notice, msg_id) = match burst.next(Instant::now()) {
             Some(true) => (notice, Some(msg_id)),
             Some(false) => (Notice {
@@ -141,6 +145,12 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
             }, None),
             None => return,
         };
+        if let Some(id) = msg_id {
+            if shown.len() >= MAX_SHOWN {
+                shown.pop_front();
+            }
+            shown.push_back(id);
+        }
         if let Err(e) = show(notice, msg_id) {
             warn!("could not show a notification: {e}");
         }
@@ -148,7 +158,18 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // One of the lost events may have been the deletion of something still readable.
+                let (storage, shown) = (engine.storage(), shown.clone());
+                tokio::task::spawn_blocking(move || {
+                    for id in shown {
+                        if !matches!(storage.get_message(&id), Ok(Some(m)) if !m.is_deleted()) {
+                            remove(id);
+                        }
+                    }
+                });
+                continue;
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
         let wanted = || enabled.load(Ordering::Relaxed) && !background::is_in_front();
@@ -157,14 +178,14 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
                 let sender = sender_name(&engine, record.origin_device).await;
                 match record.body {
                     MessageBody::Text { content } if wanted() => {
-                        deliver(text_notice(&sender, &content), record.msg_id);
+                        deliver(&mut shown, text_notice(&sender, &content), record.msg_id);
                     }
                     MessageBody::Text { .. } => {}
                     MessageBody::Attachment(meta) => match blob {
                         Some(b) if b.state == BlobState::Available => {
                             if wanted() {
                                 let path = PathBuf::from(b.local_locator);
-                                deliver(file_notice(&sender, &meta.original_name, path), record.msg_id);
+                                deliver(&mut shown, file_notice(&sender, &meta.original_name, path), record.msg_id);
                             }
                         }
                         _ => {
@@ -180,7 +201,7 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
             } => {
                 if let Some((sender, name, msg_id)) = expected.remove(&blake3) {
                     if wanted() {
-                        deliver(file_notice(&sender, &name, PathBuf::from(path)), msg_id);
+                        deliver(&mut shown, file_notice(&sender, &name, PathBuf::from(path)), msg_id);
                     }
                 }
             }

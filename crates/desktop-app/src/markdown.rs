@@ -229,6 +229,9 @@ fn find_emphasis(text: &str, mark: &str, from: usize) -> Option<(usize, Range<us
             }
             close_from = close + mark.len();
         }
+        // What cannot close this one cannot close a later one either. Trying them all would take
+        // seconds with a long text full of marks.
+        return None;
     }
     None
 }
@@ -278,10 +281,17 @@ fn split_links(source: &str) -> Vec<TextSegment<'_>> {
 
 fn push_italic(block: &mut Block, source: &str, style: Style) {
     let mut from = 0;
+    let mut star = find_emphasis(source, "*", from);
+    let mut low = find_emphasis(source, "_", from);
     loop {
-        let star = find_emphasis(source, "*", from);
-        let low = find_emphasis(source, "_", from);
-        let next = match (star, low) {
+        // Only looked for again once passed.
+        if star.as_ref().is_some_and(|(open, _)| *open < from) {
+            star = find_emphasis(source, "*", from);
+        }
+        if low.as_ref().is_some_and(|(open, _)| *open < from) {
+            low = find_emphasis(source, "_", from);
+        }
+        let next = match (star.clone(), low.clone()) {
             (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
             (a, b) => a.or(b),
         };
@@ -440,5 +450,14 @@ mod tests {
         let wide = "palabra ".repeat(400);
         let cut = preview(&parse(&wide)).expect("wide");
         assert!(cut[0].text.ends_with('…') && cut[0].text.chars().count() <= 901);
+    }
+
+    #[test]
+    fn a_long_text_full_of_marks_does_not_freeze_the_app() {
+        let start = std::time::Instant::now();
+        for part in ["*a ", "**a ", "_a ", "*a* ", "***a ", "*a_ ", "`a ", ")"] {
+            assert!(!parse(&part.repeat(65_536 / part.len())).is_empty());
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     }
 }

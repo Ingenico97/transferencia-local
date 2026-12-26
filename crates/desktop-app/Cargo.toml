@@ -27,6 +27,9 @@ tracing-subscriber.workspace = true
 thiserror.workspace = true
 # Puente local (HTTP solo en 127.0.0.1)
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+# Para limitar las conexiones y el tiempo de espera, que axum no deja configurar
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["server-graceful", "service", "tokio"] }
 serde_json = "1"
 serde.workspace = true
 subtle.workspace = true

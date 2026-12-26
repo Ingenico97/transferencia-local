@@ -271,6 +271,8 @@ const CONTROL_CHANNEL_CAPACITY: usize = 64;
 /// if it is full, and it bounds the copies of the history in memory.
 const MAX_QUEUED_HISTORY: usize = 4;
 const QUEUED_HISTORY_STEP: Duration = Duration::from_millis(5);
+/// Results of deleted files kept for whoever ordered it here.
+const MAX_ENDED_DELETIONS: usize = 4_096;
 /// Messages a peer may be waiting for in answer to its `OriginalsRequest`s.
 const MAX_OWED_ORIGINALS: usize = 65_536;
 
@@ -379,7 +381,8 @@ struct EngineCore {
     pending_confirmations: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// Only one task at a time deletes files from the disk. How each one ended stays here
     /// for whoever asked for it on this device.
-    file_deletions: Mutex<HashMap<[u8; 16], DeletionOutcome>>,
+    file_deletions: std::sync::Mutex<HashMap<[u8; 16], DeletionOutcome>>,
+    deleting_files: Mutex<()>,
     runtime: Mutex<Option<RunningState>>,
 }
 
@@ -458,7 +461,8 @@ impl LocalChatEngine {
             downloads: Mutex::new(HashMap::new()),
             advertised_ip: RwLock::new(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             pending_confirmations: Mutex::new(HashMap::new()),
-            file_deletions: Mutex::new(HashMap::new()),
+            file_deletions: std::sync::Mutex::new(HashMap::new()),
+            deleting_files: Mutex::new(()),
             runtime: Mutex::new(None),
         });
 
@@ -491,7 +495,7 @@ impl LocalChatEngine {
         }
     }
 
-    /// Start the main `localchat/1` QUIC endpoint, mDNS discovery (if enabled), and
+    /// Start the main QUIC endpoint, mDNS discovery (if enabled), and
     /// background sync/reconnect loops. Idempotent and repeatable across `stop()`/`start()`.
     pub async fn start(&self) -> Result<(), SyncError> {
         let mut runtime_guard = self.core.runtime.lock().await;
@@ -592,7 +596,7 @@ impl LocalChatEngine {
             }));
         }
 
-        // Main QUIC accept loop for `localchat/1`.
+        // Main QUIC accept loop.
         {
             let core_accept = Arc::clone(&self.core);
             let ep_accept = endpoint.clone();
@@ -616,7 +620,7 @@ impl LocalChatEngine {
                                         core_conn.handle_established_connection(conn, false, None, conn_shutdown).await;
                                     }
                                     Err(e) => {
-                                        debug!("rejected incoming localchat/1 handshake: {e}");
+                                        debug!("rejected incoming sync handshake: {e}");
                                     }
                                 }
                             });
@@ -926,6 +930,11 @@ impl LocalChatEngine {
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))?
     }
 
+    /// Files being sent or received right now.
+    pub fn active_transfers(&self) -> u32 {
+        self.core.transfer.active_transfer_count()
+    }
+
     /// List all trusted peers with live online status.
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, SyncError> {
         let storage = Arc::clone(&self.core.storage);
@@ -1021,7 +1030,7 @@ impl LocalChatEngine {
         if applied.iter().any(|a| a.outcome.is_none()) {
             core.run_file_deletions().await;
         }
-        let mut ended = core.file_deletions.lock().await;
+        let mut ended = core.file_deletions.lock().unwrap_or_else(|e| e.into_inner());
         let here = applied
             .iter()
             .map(|a| {
@@ -1142,7 +1151,7 @@ impl LocalChatEngine {
             .map_err(SyncError::from)
     }
 
-    /// Open a separate ephemeral UDP port `0` (`localchat-pair/1`) for pairing (`60 s` TTL)
+    /// Open a separate ephemeral UDP port `0` (`localchat-pair/2`) for pairing (`60 s` TTL)
     /// and advertise `pair_port` via mDNS while open.
     pub async fn start_pairing(&self) -> Result<PairingPayload, SyncError> {
         let mut runtime_guard = self.core.runtime.lock().await;
@@ -1230,6 +1239,11 @@ impl LocalChatEngine {
     /// Initiate QR pairing using a `localchat-pair://v1?...` URI (strictly pinned to `host_fp`).
     pub async fn pair_with_qr(&self, qr_uri: &str) -> Result<String, SyncError> {
         let parsed = parse_qr_uri(qr_uri)?;
+        if !self.core.is_reachable_here(parsed.addr.ip()) {
+            return Err(SyncError::InvalidInput(
+                "Ese código QR lleva a una dirección que no es de tu red local.".into(),
+            ));
+        }
         let mut runtime_guard = self.core.runtime.lock().await;
         let state = runtime_guard.as_mut().ok_or(SyncError::NotRunning)?;
 
@@ -1550,12 +1564,17 @@ impl EngineCore {
 
     /// Delete the files whose message is already gone, and note how each one ended.
     async fn run_file_deletions(&self) {
-        let mut ended = self.file_deletions.lock().await;
+        // One at a time. What only deletes text does not wait here.
+        let _working = self.deleting_files.lock().await;
         let storage = Arc::clone(&self.storage);
         let sink = Arc::clone(&self.blob_sink);
         let done = tokio::task::spawn_blocking(move || {
             let mut done = Vec::new();
-            for task in storage.file_tasks().unwrap_or_default() {
+            let tasks = storage.file_tasks().unwrap_or_else(|e| {
+                warn!("could not read the files left to delete: {e}");
+                Vec::new()
+            });
+            for task in tasks {
                 let outcome = if task.chosen_here {
                     sink.remove_file(&task.locator, true)
                 } else {
@@ -1583,8 +1602,14 @@ impl EngineCore {
         if done.is_empty() {
             return;
         }
-        ended.extend(done);
-        drop(ended);
+        {
+            let mut ended = self.file_deletions.lock().unwrap_or_else(|e| e.into_inner());
+            // Nobody asks for those of other devices, nor for the ones left from another day.
+            if ended.len() > MAX_ENDED_DELETIONS {
+                ended.clear();
+            }
+            ended.extend(done);
+        }
         let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
         self.wake_deletions().await;
     }
@@ -1782,7 +1807,7 @@ impl EngineCore {
                 }
 
                 // 2. Scan message pages for attachment records still missing. `UnavailableAtSource`
-                //    is asked again: the source may have the file back, or be reachable now.
+                // is asked again: the source may have the file back, or be reachable now.
                 let mut cursor: Option<[u8; 16]> = None;
                 loop {
                     let page = storage.list_messages(cursor, 200)?;
@@ -1833,6 +1858,12 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Addresses of the local network, or of this same device while testing.
+    fn is_reachable_here(&self, ip: IpAddr) -> bool {
+        let testing = self.config.bind_ip.is_some_and(|own| own.is_loopback());
+        (testing && ip.is_loopback()) || matches!(ip, IpAddr::V4(v4) if is_allowed_lan_ipv4(v4))
+    }
+
     async fn handle_discovery_event(self: &Arc<Self>, evt: DiscoveryEvent) {
         match evt {
             DiscoveryEvent::PeerDiscovered(peer) => {
@@ -1841,16 +1872,7 @@ impl EngineCore {
                 }
 
                 // Never dial or store public internet addresses from unauthenticated discovery.
-                let allow_loopback = self
-                    .config
-                    .bind_ip
-                    .map(|ip| ip.is_loopback())
-                    .unwrap_or(false);
-                let sync_ip_allowed = match peer.sync_addr.ip() {
-                    IpAddr::V4(v4) => is_allowed_lan_ipv4(v4) || (allow_loopback && v4.is_loopback()),
-                    IpAddr::V6(v6) => allow_loopback && v6.is_loopback(),
-                };
-                if !sync_ip_allowed {
+                if !self.is_reachable_here(peer.sync_addr.ip()) {
                     debug!(
                         "ignoring non-LAN discovery address {} for peer {}",
                         peer.sync_addr,
@@ -2247,6 +2269,11 @@ impl EngineCore {
         let deletions = Arc::new(Notify::new());
         loop {
             let mut peers = self.active_peers.lock().await;
+            // Revoking closes the connection it finds here: this one may have started before.
+            if self.trust_store.is_revoked(&peer_id) {
+                conn.close(VarInt::from_u32(ERR_REVOKED), b"peer revoked");
+                return;
+            }
             if let Some(existing) = peers.get(&peer_id) {
                 if existing.conn.close_reason().is_none() {
                     if existing.is_canonical && !is_canonical {
@@ -2709,13 +2736,18 @@ impl EngineCore {
         validate_message_record(rec)?;
 
         let storage = Arc::clone(&self.storage);
+        let sink = Arc::clone(&self.blob_sink);
         let rec_clone = rec.clone();
         let db_res = tokio::task::spawn_blocking(move || {
             let outcome = storage.insert_remote_message(&rec_clone)?;
             let stored = if matches!(outcome, InsertOutcome::Inserted | InsertOutcome::Recovered) {
                 let normalized = storage.get_message(&rec_clone.msg_id)?;
                 let blob = match normalized.as_ref().map(|r| &r.body) {
-                    Some(MessageBody::Attachment(meta)) => storage.get_blob(&meta.blake3)?,
+                    Some(MessageBody::Attachment(meta)) => storage.get_blob(&meta.blake3)?.map(|b| {
+                        let here = b.state == BlobState::Available
+                            && sink.blob_exists_with_size(&b.local_locator, meta.size_bytes);
+                        (b, here)
+                    }),
                     _ => None,
                 };
                 Some((normalized.unwrap_or(rec_clone), blob))
@@ -2735,7 +2767,7 @@ impl EngineCore {
                 if !stored_rec.is_deleted() {
                     let _ = self.events_tx.send(EngineEvent::MessageAdded {
                         record: stored_rec.clone(),
-                        blob: existing_blob.clone(),
+                        blob: existing_blob.as_ref().map(|(b, _)| b.clone()),
                     });
                 }
 
@@ -2756,17 +2788,7 @@ impl EngineCore {
                     {
                         let _ = self.events_tx.send(EngineEvent::ChatMetaChanged);
                     }
-                    let already_available = existing_blob
-                        .as_ref()
-                        .map(|b| {
-                            b.state == BlobState::Available
-                                && self
-                                    .blob_sink
-                                    .blob_exists_with_size(&b.local_locator, meta.size_bytes)
-                        })
-                        .unwrap_or(false);
-
-                    if already_available {
+                    if existing_blob.is_some_and(|(_, here)| here) {
                         self.announce_blob_available(meta.blake3).await;
                     } else {
                         {

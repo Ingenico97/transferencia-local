@@ -177,9 +177,12 @@ pub fn redact_log_text(input: &str) -> String {
         "proof=",
         "content=",
         "bridge_token=",
-        // The scheme and the token are separate words: each one needs its own entry.
-        "Authorization:",
-        "Bearer ",
+        // As `{:?}` writes them.
+        "tok: ",
+        "manual_code: ",
+        "bridge_token: ",
+        "content: ",
+        "authorization:",
         "bearer ",
     ] {
         out = redact_key_value_token(&out, key);
@@ -191,12 +194,17 @@ fn redact_key_value_token(input: &str, key: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
 
-    while let Some(pos) = rest.find(key) {
-        result.push_str(&rest[..pos]);
-        result.push_str(key);
+    while let Some(pos) = rest.to_ascii_lowercase().find(key) {
+        let written = pos + key.len();
+        result.push_str(&rest[..written]);
         result.push_str("<redacted>");
 
-        let after_key = &rest[pos + key.len()..];
+        let after_key = rest[written..].trim_start_matches([' ', '\t']);
+        // The scheme and the token are separate words.
+        if key == "authorization:" {
+            rest = &after_key[after_key.find(['\r', '\n']).unwrap_or(after_key.len())..];
+            continue;
+        }
         let end = if after_key.starts_with('"') {
             // Skip quoted string value
             let mut chars = after_key.char_indices().skip(1);
@@ -339,7 +347,7 @@ fn main() -> eframe::Result<()> {
     let settings = settings::SettingsStore::load(&app_data_dir);
     // An unplugged drive must not keep the app from opening: the default folder is used meanwhile.
     let inbox_problem = settings.current.inbox.as_ref().and_then(|dir| {
-        sink.set_inbox_dir(dir).err().map(|e| {
+        sink.set_inbox_dir(dir, &app_data_dir).err().map(|e| {
             warn!("chosen inbox folder not available: {e}");
             format!(
                 "No se puede usar la carpeta {}. Por ahora lo recibido se guarda en {}.",
@@ -403,6 +411,22 @@ mod tests {
         assert!(redacted.contains("content=<redacted>"));
         assert!(redacted.contains("identity_key_pkcs8=<redacted>"));
         assert!(redacted.contains("addr=192.168.1.5:50000"));
+    }
+
+    #[test]
+    fn log_redaction_survives_other_spellings() {
+        for line in [
+            "Authorization: BEARER  0123abcd",
+            "authorization:Basic x 0123abcd",
+            "header BEARER 0123abcd fin",
+            "Bearer   0123abcd",
+            "ParsedQrUri { tok: \"0123abcd\" }",
+            "Text { content: \"0123 abcd\" }",
+        ] {
+            let redacted = redact_log_text(line);
+            assert!(!redacted.contains("0123") && !redacted.contains("abcd"), "{redacted}");
+        }
+        assert_eq!(redact_log_text("authorization: x\nsigue"), "authorization:<redacted>\nsigue");
     }
 
     #[test]

@@ -29,9 +29,10 @@ class ImageLoader(private val resolver: ContentResolver) {
 
     fun hasFailed(hash: String): Boolean = hash in failed
 
-    /** Try again, for example after the file was downloaded again. */
+    /** Its file was downloaded again or deleted. */
     fun forget(hash: String) {
         failed -= hash
+        thumbs.remove(hash)
     }
 
     /** `null` if it cannot be shown: the normal file card is used. */
@@ -63,6 +64,8 @@ class ImageLoader(private val resolver: ContentResolver) {
                             (h * k).toInt().coerceAtLeast(1)
                         )
                     }
+                    // Some photos would take twice the memory for colors that are not noticed here.
+                    decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 }.also(Bitmap::prepareToDraw).asImageBitmap()
             } catch (e: CancellationException) {

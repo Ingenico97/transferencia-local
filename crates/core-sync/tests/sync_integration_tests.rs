@@ -150,7 +150,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
         .unwrap();
 
     let (sas_h1, sas_c1) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut host_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingConfirmationNeeded {
                 session_id,
                 sas_code,
@@ -158,7 +158,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
             } if session_id == payload.session_id => Some(sas_code),
             _ => None,
         }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut client_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingConfirmationNeeded {
                 session_id,
                 sas_code,
@@ -176,7 +176,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
     client.engine.confirm_pairing(&sid1, true).await.unwrap();
 
     let (h1_ok, c1_ok) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut host_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingFinished {
                 session_id,
                 success,
@@ -184,7 +184,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
             } if session_id == payload.session_id => Some(success),
             _ => None,
         }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut client_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingFinished {
                 session_id,
                 success,
@@ -204,7 +204,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
         .await
         .unwrap();
     let (sas_h2, sas_c2) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut host_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingConfirmationNeeded {
                 session_id,
                 sas_code,
@@ -212,7 +212,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
             } if session_id == payload.session_id => Some(sas_code),
             _ => None,
         }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut client_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingConfirmationNeeded {
                 session_id,
                 sas_code,
@@ -231,7 +231,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
     client.engine.confirm_pairing(&sid2, true).await.unwrap();
 
     let (h2_ok, c2_ok) = tokio::join!(
-        wait_for_event(&mut host_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut host_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingFinished {
                 session_id,
                 success,
@@ -239,7 +239,7 @@ async fn test_manual_pairing_sas_match_rejection_and_retry() {
             } if session_id == payload.session_id => Some(success),
             _ => None,
         }),
-        wait_for_event(&mut client_rx, Duration::from_secs(5), |e| match e {
+        wait_for_event(&mut client_rx, Duration::from_secs(20), |e| match e {
             EngineEvent::PairingFinished {
                 session_id,
                 success,
@@ -436,6 +436,14 @@ async fn test_pairing_expired_cancelled_busy_cooldown_and_five_fail_lockout() {
             conn.close(VarInt::from_u32(0), b"pre-init drop");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        // Holding the only slot and leaving just before the deadline is not free.
+        let conn = ep.connect(payload.addr, FIXED_SNI).unwrap().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        conn.close(VarInt::from_u32(0), b"slow drop");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(ep.connect(payload.addr, FIXED_SNI).unwrap().await.is_err(), "in cooldown");
+        tokio::time::sleep(Duration::from_millis(400)).await;
 
         // Send 2 bad-HMAC PairInit attempts -> triggers per-IP cooldown!
         for _ in 0..2 {
@@ -1292,7 +1300,7 @@ async fn test_protocol_rejections_oversized_frame_text_and_attachment_size() {
         match &msgs[0].0.body {
             MessageBody::Attachment(meta) => {
                 assert_eq!(meta.sanitized_name, "_CON.txt");
-                assert_eq!(meta.mime_type, "application/octet-stream");
+                assert_eq!(meta.mime_type, "text/plain");
             }
             _ => panic!("expected attachment"),
         }

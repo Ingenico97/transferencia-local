@@ -29,7 +29,7 @@ Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`*
 
 Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
 
-> **¿Tenías la v0.1.0 en Android?** Desinstálala antes de instalar la v0.1.1. Es solo esta vez: desde ahora la app lleva una firma permanente y las próximas versiones se instalan encima. Al desinstalar se borran el historial y los emparejamientos de ese dispositivo (los archivos en `Descargas` se quedan). Vuelve a emparejarlo y recibirá el historial que tengan tus otros equipos; en ellos, revoca la entrada antigua de ese dispositivo.
+> **¿Tenías la v0.1.0 en Android?** Desinstálala antes de instalar esta. Es solo esta vez: desde ahora la app lleva una firma permanente y las próximas versiones se instalan encima. Al desinstalar se borran el historial y los emparejamientos de ese dispositivo (los archivos en `Descargas` se quedan). Vuelve a emparejarlo y recibirá el historial que tengan tus otros equipos; en ellos, revoca la entrada antigua de ese dispositivo.
 
 ### 3. Emparejar tus dispositivos (una sola vez)
 
@@ -90,7 +90,7 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes** y lo ven todos.
 
 ### 8. Conectar otros programas del PC (puente local)
-Otros programas de tu PC, como TradingRough, pueden enviar mensajes y archivos al chat y leer lo que respondes desde Android. Viene apagado.
+Otros programas de tu PC pueden enviar mensajes y archivos al chat y leer lo que respondes desde Android. Viene apagado.
 
 1. En Windows abre **Ajustes → Puente local** y activa **Permitir que otros programas usen el chat**. Si el puerto `41721` está ocupado, escribe otro.
 2. Pulsa **Copiar token** (la contraseña del puente) y pégalo en el programa. También está en `%LOCALAPPDATA%\TransferenciaLocal\bridge_token`.

@@ -79,7 +79,9 @@ impl DeliveryInfo<'_> {
                 .iter()
                 .filter(|((h, _), _)| *h == hash)
                 .map(|(_, progress)| *progress)
-                .min_by(|a, b| (a.0 * b.1.max(1)).cmp(&(b.0 * a.1.max(1))));
+                .min_by_key(|(sent, total)| {
+                    u128::from(*sent) * u128::from(u64::MAX) / u128::from((*total).max(1))
+                });
             if let Some((sent, total)) = slowest {
                 return Delivery::Uploading { sent, total };
             }

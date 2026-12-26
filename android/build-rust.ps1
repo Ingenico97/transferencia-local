@@ -24,7 +24,7 @@ try {
             $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
             $ndkParent = Join-Path $sdkRoot "ndk"
             if (Test-Path $ndkParent) {
-                $latestNdk = Get-ChildItem $ndkParent -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                $latestNdk = Get-ChildItem $ndkParent -Directory | Sort-Object { [version]($_.Name -replace "[^0-9.].*$", "") } -Descending | Select-Object -First 1
                 if ($latestNdk) {
                     $env:ANDROID_NDK_HOME = $latestNdk.FullName
                     Write-Host "ANDROID_NDK_HOME detectado automaticamente: $env:ANDROID_NDK_HOME"
@@ -43,13 +43,14 @@ Instala Android NDK (r27+ o r28+) desde Android Studio SDK Manager (SDK Tools ->
 
         Write-Host "==> Compilando libcore_ffi.so para arm64-v8a, armeabi-v7a y x86_64 (alineacion ELF 16 KB)..."
         $env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
-        & cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p core-ffi
+        & cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p core-ffi
+        # Solo para Android: la biblioteca de abajo necesita sus simbolos
         Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
 
-        # Eliminar librerias .so auxiliares no referenciadas por libcore_ffi.so (ej. libredb.so de redb)
+        # Quitar cualquier otra .so que deje cargo-ndk
         $jniLibsDir = Join-Path $RepoRoot "android\app\src\main\jniLibs"
         if (Test-Path $jniLibsDir) {
             Get-ChildItem -Path $jniLibsDir -Recurse -Filter "*.so" | Where-Object { $_.Name -ne "libcore_ffi.so" } | ForEach-Object {
@@ -59,7 +60,7 @@ Instala Android NDK (r27+ o r28+) desde Android Studio SDK Manager (SDK Tools ->
     }
 
     Write-Host "==> Compilando core_ffi.dll en host Windows para extraccion de metadatos UniFFI..."
-    & cargo build -p core-ffi --release
+    & cargo build -p core-ffi --release --locked
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
@@ -71,7 +72,7 @@ Instala Android NDK (r27+ o r28+) desde Android Studio SDK Manager (SDK Tools ->
     }
 
     Write-Host "==> Generando bindings Kotlin con uniffi-bindgen..."
-    & cargo run -p core-ffi --features bindgen --bin uniffi-bindgen -- generate `
+    & cargo run -p core-ffi --features bindgen --bin uniffi-bindgen --locked -- generate `
         --library target/release/core_ffi.dll `
         --language kotlin `
         --out-dir android/app/src/main/java
@@ -82,5 +83,6 @@ Instala Android NDK (r27+ o r28+) desde Android Studio SDK Manager (SDK Tools ->
     Write-Host "==> Listo: bindings Kotlin generados en android/app/src/main/java/uniffi/core_ffi/core_ffi.kt"
 }
 finally {
+    Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP -ErrorAction SilentlyContinue
     Pop-Location
 }

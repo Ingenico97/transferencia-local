@@ -1,5 +1,5 @@
 //! Search inside the chat, ignoring case and accents (but not `ñ`).
-//! `android/.../Search.kt` follows the same rules; both are tested with `testdata/busqueda.txt`.
+//! `android/.../ChatSearch.kt` follows the same rules; both are tested with `testdata/busqueda.txt`.
 
 use std::ops::Range;
 

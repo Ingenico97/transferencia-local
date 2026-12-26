@@ -1,0 +1,19 @@
+# Qué se quita al final de una dirección escrita en una frase (Windows y Android).
+# texto => dirección
+https://a.test/x => https://a.test/x
+https://a.test/x. => https://a.test/x
+https://a.test/x,;!? => https://a.test/x
+https://a.test/x: => https://a.test/x
+https://a.test/x> => https://a.test/x
+https://a.test/x"' => https://a.test/x
+https://a.test/x) => https://a.test/x
+https://a.test/x_(y) => https://a.test/x_(y)
+https://a.test/x_(y)). => https://a.test/x_(y)
+https://a.test/x] => https://a.test/x
+https://a.test/x?a[0] => https://a.test/x?a[0]
+https://a.test/x?a[0]], => https://a.test/x?a[0]
+https://a.test/x} => https://a.test/x
+https://a.test/{id} => https://a.test/{id}
+https://a.test/{id}}) => https://a.test/{id}
+https://a.test/x.) => https://a.test/x
+https://a.test/x/ => https://a.test/x/

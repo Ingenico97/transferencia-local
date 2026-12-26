@@ -27,6 +27,10 @@ use core_storage::{
     MessageRecord, StorageError, MAX_CAPTION_BYTES, MAX_FILE_SIZE_BYTES, MAX_LIST_MESSAGES_LIMIT,
 };
 use core_sync::{BlobSink, LocalChatEngine, SinkError, SyncError};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::de::DeserializeOwned;
@@ -46,6 +50,10 @@ const TOKEN_BYTES: usize = 32;
 const MAX_MESSAGE_BODY: usize = 128 * 1024;
 const MAX_FILE_BODY: usize = 16 * 1024;
 const MAX_CONCURRENT: usize = 8;
+/// Open connections, with a request or not. More than these wait their turn.
+const MAX_CONNECTIONS: usize = 64;
+/// To send the headers of a request, also the next one of a connection left open.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const DEFAULT_LIMIT: usize = 50;
 /// To receive a request and to answer a query. Work that sends something has no limit: cutting it
 /// halfway could send it anyway, and a retry would send it twice.
@@ -265,12 +273,36 @@ impl Server {
         let (shutdown, mut stop) = watch::channel(false);
         let app = router(Arc::clone(&bridge));
         let task = tokio::spawn(async move {
-            let served = axum::serve(listener, app).with_graceful_shutdown(async move {
-                let _ = stop.wait_for(|stop| *stop).await;
-            });
-            if let Err(e) = served.await {
-                warn!("local bridge stopped: {e}");
+            let connections = GracefulShutdown::new();
+            let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+            loop {
+                let accept = async {
+                    let permit = Arc::clone(&room).acquire_owned().await;
+                    (permit, listener.accept().await)
+                };
+                let (permit, accepted) = tokio::select! {
+                    _ = stop.wait_for(|stop| *stop) => break,
+                    next = accept => next,
+                };
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        warn!("local bridge could not accept a connection: {e}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
+                let mut http = http1::Builder::new();
+                http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT);
+                let service = TowerToHyperService::new(app.clone());
+                let serving = connections.watch(http.serve_connection(TokioIo::new(stream), service));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = serving.await;
+                });
             }
+            drop(listener);
+            connections.shutdown().await;
         });
         Ok(Self {
             asked_port,
@@ -1728,6 +1760,18 @@ mod tests {
             // Windows only lets administrators and developer mode create them.
             Err(e) => eprintln!("SYMLINK NOT TESTED: {e}"),
         }
+        s.bridge.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn silent_connections_do_not_block_the_rest() {
+        let s = Setup::new().await;
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            silent.push(tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap());
+        }
+        // It waits for its turn, and gets it when they are cut off.
+        assert_eq!(s.get("/health").await.0, 200);
         s.bridge.close().await;
     }
 

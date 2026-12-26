@@ -129,6 +129,25 @@ class SharedCasesTest {
     }
 
     @Test
+    fun linksEndWhereTheAddressDoes() {
+        val cases = data("enlaces.txt").lines().filter { it.isNotEmpty() && !it.startsWith("#") }
+        assertTrue(cases.size > 10)
+        for (line in cases) {
+            val (text, expected) = line.split(" => ")
+            assertEquals(text, expected, UrlValidation.trimTrailingProsePunctuation(text))
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun aLongTextFullOfMarksDoesNotFreezeTheApp() {
+        for (part in listOf("*a ", "**a ", "_a ", "*a* ", "***a ", "*a_ ", "`a ", ")")) {
+            val text = part.repeat(65_536 / part.length)
+            assertTrue(Markdown.parse(text).isNotEmpty())
+        }
+        assertTrue(Markdown.parse("_b_ " + "*a* ".repeat(16_000) + "_c_").single().text.endsWith(" c"))
+    }
+
+    @Test
     fun sharesOnlyAcceptWhatTheOtherAppCanGive() {
         val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
         val both = listOf("a", "b")

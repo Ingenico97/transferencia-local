@@ -10,7 +10,9 @@ use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::deletions;
 use crate::error::StorageError;
-use crate::sanitizer::{sanitize_display_name, sanitize_filename, sanitize_mime_type, truncate_utf8};
+use crate::sanitizer::{
+    received_mime_type, sanitize_display_name, sanitize_filename, sanitize_mime_type, truncate_utf8,
+};
 use crate::types::{
     decode_postcard_exact, encode_postcard, now_unix_ms, uuidv7_timestamp_ms, AttachmentMeta,
     BlobState, ChatMeta, DeviceId, InsertOutcome, LocalBlobEntry, LocalIdentity, MessageBody, MessageRecord,
@@ -1171,7 +1173,7 @@ fn validate_and_normalize_remote_body(body: &MessageBody) -> Result<MessageBody,
             let caption = normalize_caption(meta.caption.clone())?;
             // El receptor SIEMPRE re-sanea `original_name` localmente y nunca confía en `sanitized_name` remoto.
             let sanitized_name = sanitize_filename(&meta.original_name, &meta.blake3);
-            let mime_type = sanitize_mime_type(Some(&meta.mime_type), &sanitized_name);
+            let mime_type = received_mime_type(&meta.mime_type, &sanitized_name);
 
             Ok(MessageBody::Attachment(AttachmentMeta {
                 original_name: meta.original_name.clone(),

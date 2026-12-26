@@ -153,6 +153,9 @@ object Markdown {
                 }
                 closeFrom = close + mark.length
             }
+            // What cannot close this one cannot close a later one either. Trying them all would
+            // freeze the app with a long text full of marks.
+            return null
         }
     }
 
@@ -178,9 +181,12 @@ object Markdown {
 
     private fun pushItalic(out: Builder, source: String, look: TextLook) {
         var from = 0
+        var star = findEmphasis(source, "*", from)
+        var low = findEmphasis(source, "_", from)
         while (true) {
-            val star = findEmphasis(source, "*", from)
-            val low = findEmphasis(source, "_", from)
+            // Only looked for again once passed.
+            if (star != null && star.open < from) star = findEmphasis(source, "*", from)
+            if (low != null && low.open < from) low = findEmphasis(source, "_", from)
             val found = when {
                 star == null -> low ?: break
                 low == null || star.open <= low.open -> star

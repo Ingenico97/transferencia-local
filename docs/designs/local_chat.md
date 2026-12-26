@@ -2,7 +2,7 @@
 
 *   **Author:** Ingenico97
 *   **Status:** Approved
-*   **Date:** 2026-12-22 (última actualización: 2026-12-23, v0.2.0)
+*   **Date:** 2026-12-22 (última actualización: 2026-12-26, v0.6.2). Las secciones finales, desde «Cambios de la v0.3.0», describen lo que cambió después y mandan sobre el resto.
 
 --------------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ La solución propuesta emplea un log cronológico en `redb` (base embebida ACID 
 *   Cuentas de usuario, autenticación por servidor, sincronización por datos móviles, *NAT hole-punching* o *relays* públicos (se excluye `iroh` y sus servicios de retransmisión).
 *   Edición de mensajes. El borrado remoto existe desde la v0.5.0 (ver «Borrado sincronizado»).
 *   Cachés ocultos persistentes para seguir sirviendo archivos después de que el usuario los haya movido o borrado de `Descargas` o de `Documentos\Transferencia local`.
-*   Servicio en segundo plano (*Foreground Service*) con notificación fija en Android (la sincronización móvil opera mientras la app está en primer plano, con un breve periodo de gracia para no cortar transferencias al abrir el selector de archivos o rotar la pantalla).
+*   ~~Servicio en segundo plano en Android~~: existe desde la v0.3.0 y se puede apagar en Ajustes (ver «Cambios de la v0.3.0»).
 *   Protocolos de *ratcheting* o *post-compromise security* tipo Double Ratchet (mTLS con certificados fijados sobre QUIC cubre autenticación mutua y confidencialidad de transporte).
 *   Distribución pública, tiendas de aplicaciones o soporte para macOS, Linux o iOS en v1.
 
@@ -175,7 +175,7 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 
 ### Interfaces de Plataforma
 
-*   **Interfaz (v0.2.0):** la barra superior tiene solo estado de los equipos, buscar y ajustes; los ajustes se abren junto al chat, que sirve de vista previa. Tres reglas se implementan igual en Rust y Kotlin y se prueban contra los mismos archivos de `testdata/`: los colores derivados de cada paleta (contraste mínimo 4,5:1), la búsqueda sin tildes y el Markdown básico. El Markdown solo cambia lo que se muestra, nunca lo que se guarda, envía o copia, y un enlace siempre deja ver su dirección real. La búsqueda recorre el historial con `list_messages`. Las miniaturas aceptan solo PNG y JPEG reconocidos por su contenido, con límites de tamaño y memoria. Lo que otra app comparte en Android se acepta solo como `content://` ajeno, se confirma antes de enviar y se copia a `Descargas`, porque el permiso de lectura prestado termina al cerrar la app.
+*   **Interfaz (v0.2.0):** la barra superior tiene solo estado de los equipos, buscar y ajustes; los ajustes se abren junto al chat, que sirve de vista previa. Tres reglas se implementan igual en Rust y Kotlin y se prueban contra los mismos archivos de `testdata/`: los colores derivados de cada paleta (contraste mínimo 4,5:1), la búsqueda sin tildes y el Markdown básico. El Markdown solo cambia lo que se muestra, nunca lo que se guarda, envía o copia, y un enlace siempre deja ver su dirección real. La búsqueda recorre el historial con `list_messages`. Las miniaturas aceptan PNG, JPEG, WebP, GIF, BMP y HEIC reconocidos por su contenido, con límites de tamaño y memoria. Lo que otra app comparte en Android se acepta solo como `content://` ajeno, se envía directo (desde la v0.3.0) y se copia a `Descargas`, porque el permiso de lectura prestado termina al cerrar la app.
 *   **Cliente de escritorio (`desktop-app`, `egui`/`eframe`):** hilo cronológico con enlaces clicables validados (`http`/`https`), envío de texto, arrastrar y soltar archivos (uno o varios; directorios rechazados con aviso), pegado de texto e imágenes del portapapeles (con límite de tamaño antes de codificar a PNG temporal), botón para abrir cada archivo recibido (directo solo para una lista de tipos seguros; el resto se muestra seleccionado en su carpeta), marca `Zone.Identifier` en lo recibido, una sola ventana por sesión de Windows, hora local, botón para abrir `Transferencia local`, botón "Reintentar descarga" para adjuntos no disponibles, panel de emparejamiento (QR + dirección/código manual + confirmación visual de 6 dígitos) y lista de pares con acción "Revocar dispositivo".
 *   **Cliente Android (Jetpack Compose + UniFFI):** hilo cronológico con enlaces validados, envío de texto, selector `OpenDocument`, botón "Reintentar descarga", pantalla de emparejamiento (escáner QR CameraX + ZXing local con permiso `CAMERA` solicitado en tiempo de ejecución, vista QR propio, ingreso manual corto y confirmación de 6 dígitos), lista de pares con "Revocar dispositivo", ciclo de vida en primer plano atado a `ProcessLifecycleOwner` (con gracia de 20 s en `ON_STOP`), `WifiManager.MulticastLock` adquirido en primer plano y `FLAG_KEEP_SCREEN_ON` activo únicamente cuando hay transferencias en curso.
 
@@ -216,7 +216,7 @@ El diseño agrupa la lógica de dominio y red en crates Rust compartidos, delega
 
 *   **Pros:** mantiene sincronización y descargas activas al salir de la app o apagar la pantalla.
 *   **Cons:** exige un proceso residente y una notificación fija permanente en el sistema, con permisos adicionales en Android 13+/14+ y mantenimiento de conexión fuera del uso en primer plano.
-*   **Reason for Rejection:** la sincronización móvil se limita al primer plano (con gracia de 20 s en `ProcessLifecycleOwner`), compensando cortes con `.part` reanudable en O(1) y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
+*   **Reason for Rejection:** la sincronización móvil se limita al primer plano (con gracia de 20 s en `ProcessLifecycleOwner`), compensando cortes con `.part` reanudable en O(1) y `FLAG_KEEP_SCREEN_ON` durante transferencias activas. **Adoptada en la v0.3.0**, con interruptor en Ajustes.
 
 ### Alternative E: Caché oculto de archivos para el tercer dispositivo apagado
 
@@ -764,7 +764,7 @@ Desde la v0.5.0, un mensaje se puede borrar en este equipo, en todos o en alguno
 
 ## Puente local (HTTP en 127.0.0.1)
 
-Desde la v0.4.0, permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, `localchat/2` ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
+Desde la v0.4.0, permite que otros programas del mismo PC lean el chat y envíen mensajes y archivos. Vive solo en `crates/desktop-app/src/bridge.rs` (`axum`); no cambia Android, `core-ffi`, el protocolo ni `DB_SCHEMA_VERSION`. Lo que envía pasa por `send_text` y `send_attachment`, igual que la ventana: se guarda, se muestra y se sincroniza de la misma forma.
 
 ### Seguridad
 
@@ -809,3 +809,14 @@ Un mensaje con archivo llega antes que el archivo. Mientras `file.state` no sea 
 *   Con `copy_to_inbox` en `true` se envía una copia guardada en la carpeta de recibidos, así que el original se puede borrar o cambiar enseguida. Con `false` se comparte el original, que debe seguir en su lugar hasta que los demás equipos lo descarguen.
 *   Se rechazan con 400 las rutas relativas, de red (también las unidades asignadas, como `Z:`), de dispositivo, con flujos alternativos (`archivo:otro`) y las carpetas; con 403 los enlaces simbólicos, lo que en realidad está fuera de los discos del PC y los archivos internos de la app. Si el archivo no existe responde 404, si supera 4 GiB 413 y si falta espacio 507.
 *   Si otro programa tiene el archivo bloqueado responde **423**: basta con cerrarlo y reintentar.
+
+## Cambios de la v0.6.1 y la v0.6.2
+
+Resultado de una auditoría. No cambian los mensajes del protocolo ni `DB_SCHEMA_VERSION`.
+
+*   **Historiales largos.** Cada conexión tiene una tarea que envía borrados, historial y originales; el lector solo anota lo que pidió el otro equipo. Antes, dos equipos con mucho pendiente dejaban de leer para enviar y se esperaban para siempre. El historial ocupa como máximo 4 lugares de los 64 del canal, para no dejar fuera los mensajes nuevos.
+*   **Emparejamiento.** Un `device_id` ya emparejado no puede volver con otro certificado sin revocarlo antes. Ocupar la ventana más de 500 ms sin presentarse cuesta 5 s de espera a esa IP. Un QR solo puede llevar a una dirección de la red local.
+*   **Archivos recibidos.** El tipo MIME sale de la extensión; el declarado por el otro equipo solo cuenta si no la tiene. Lo descargado se renombra antes de publicarlo, para que un resto que Windows no deje borrar nunca se reutilice.
+*   **Instalar `.apk` en Android (desde la v0.5.1).** `ApkInstaller` usa `PackageInstaller.Session` y el permiso `REQUEST_INSTALL_PACKAGES`; Android siempre pide confirmar. Desde la v0.6.1 comprueba el `BLAKE3` de los mismos bytes que entrega a Android.
+*   **Compartir hacia la app.** Solo se aceptan las direcciones que vienen en el `ClipData` del `Intent` con permiso de lectura: son las que Android comprobó que la otra app podía dar.
+*   **Puente local.** Hasta 64 conexiones abiertas y 30 s para enviar las cabeceras. La carpeta de recibidos no puede contener los datos de la app.

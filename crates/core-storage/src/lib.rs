@@ -21,7 +21,7 @@ pub use deletions::{
 pub use error::StorageError;
 pub use sanitizer::{
     create_unique_verified_file, publish_staging_to_dir, publish_staging_via_copy_to_dir,
-    sanitize_display_name, sanitize_filename, sanitize_mime_type, truncate_utf8,
+    received_mime_type, sanitize_display_name, sanitize_filename, sanitize_mime_type, truncate_utf8,
     verify_contained_target,
 };
 pub use types::{

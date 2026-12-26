@@ -243,7 +243,7 @@ class MediaStoreBlobSink(context: Context) : PlatformBlobSink {
             if (!chosenHere) {
                 // Android itself remembers which app created each file.
                 if (owner != packageName) return FileRemovalDto.FAILED
-                if (!folder.startsWith(Environment.DIRECTORY_DOWNLOADS + "/")) return FileRemovalDto.OUTSIDE
+                if (!"$folder/".startsWith(Environment.DIRECTORY_DOWNLOADS + "/")) return FileRemovalDto.OUTSIDE
             }
             if (contentResolver.delete(uri, null, null) > 0) FileRemovalDto.DELETED else FileRemovalDto.FAILED
         } catch (_: Exception) {

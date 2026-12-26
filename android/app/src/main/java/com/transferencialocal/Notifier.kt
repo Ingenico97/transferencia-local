@@ -125,7 +125,7 @@ object Notifier {
             )
         }
         val url = notice.link?.let(UrlValidation::validateHttpUrl)
-        addAction(0, "Abrir", if (url == null) openApp(context) else view(context, id, Intent(Intent.ACTION_VIEW, Uri.parse(url))))
+        addAction(0, "Abrir", if (url == null) openApp(context) else view(context, id, Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)))
     }
 
     fun showFile(context: Context, msgId: String, sender: String, name: String, locator: String, mime: String?) =

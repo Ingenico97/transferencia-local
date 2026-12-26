@@ -16,3 +16,14 @@ android/local.properties
 # Datos locales y temporales
 *.redb*
 *.part
+*.log
+*.log.1
+bridge_token
+apariencia.txt
+
+# Salidas y editores
+dist/
+*.apk
+*.aab
+.idea/
+.vscode/

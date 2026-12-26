@@ -63,7 +63,7 @@ struct TrustSnapshot {
     revoked_fps: Vec<[u8; 32]>,
 }
 
-/// Thread-safe, dynamically updatable trust & revocation store read by `localchat/1` TLS verifiers.
+/// Thread-safe, dynamically updatable trust & revocation store read by the TLS verifiers.
 #[derive(Debug, Default)]
 pub struct TrustStore {
     inner: RwLock<TrustSnapshot>,
@@ -154,6 +154,16 @@ impl TrustStore {
             .read()
             .map(|g| g.revoked_devices.contains(device_id))
             .unwrap_or(true)
+    }
+
+    /// Device ids are public and chosen by each device: one already trusted must not take the place
+    /// of its certificate by pairing again with another.
+    pub fn is_trusted_with_other_cert(&self, device_id: &DeviceId, cert_sha256: &[u8; 32]) -> bool {
+        self.inner.read().is_ok_and(|g| {
+            g.trusted
+                .iter()
+                .any(|e| &e.device_id == device_id && !fingerprint_eq(&e.cert_sha256, cert_sha256))
+        })
     }
 
     /// Returns `true` if `device_id` can be paired without exceeding `MAX_TRUSTED_PEERS`.
@@ -287,7 +297,7 @@ fn verify_ed25519_tls13_sig(
     verify_tls13_signature(message, cert, dss, &provider.signature_verification_algorithms)
 }
 
-/// Strict `localchat/1` server certificate verifier: accepts ONLY certificates whose
+/// Strict sync server certificate verifier: accepts ONLY certificates whose
 /// SHA-256 fingerprint is in `TrustStore` and not revoked (clock-skew tolerant).
 #[derive(Debug)]
 struct SyncServerCertVerifier {
@@ -335,7 +345,7 @@ impl ServerCertVerifier for SyncServerCertVerifier {
     }
 }
 
-/// Strict `localchat/1` client certificate verifier: mandatory mTLS accepting ONLY
+/// Strict sync client certificate verifier: mandatory mTLS accepting ONLY
 /// fingerprints in `TrustStore` and not revoked (clock-skew tolerant).
 #[derive(Debug)]
 struct SyncClientCertVerifier {
@@ -393,7 +403,7 @@ impl ClientCertVerifier for SyncClientCertVerifier {
     }
 }
 
-/// `localchat-pair/1` host client verifier: requires a valid self-signed Ed25519 client
+/// `localchat-pair/2` host client verifier: requires a valid self-signed Ed25519 client
 /// certificate during the ephemeral pairing window so the host can bind `peer_fp` via
 /// TLS exporter HMAC and 6-digit SAS.
 #[derive(Debug)]
@@ -449,7 +459,7 @@ impl ClientCertVerifier for PairingHostClientVerifier {
     }
 }
 
-/// `localchat-pair/1` QR client server verifier: strictly pins the host's SHA-256 fingerprint
+/// `localchat-pair/2` QR client server verifier: strictly pins the host's SHA-256 fingerprint
 /// extracted from the QR URI using constant-time comparison (ignoring calendar validity).
 #[derive(Debug)]
 struct PairingQrServerVerifier {
@@ -502,7 +512,7 @@ impl ServerCertVerifier for PairingQrServerVerifier {
     }
 }
 
-/// `localchat-pair/1` manual client server verifier: accepts a valid self-signed Ed25519
+/// `localchat-pair/2` manual client server verifier: accepts a valid self-signed Ed25519
 /// certificate during handshake; trust is established exclusively after exporter-bound
 /// HMAC + mutual visual 6-digit SAS confirmation.
 #[derive(Debug)]
@@ -548,7 +558,7 @@ impl ServerCertVerifier for PairingManualServerVerifier {
     }
 }
 
-/// Construct the bounded `quinn::TransportConfig` for the main `localchat/1` sync endpoint.
+/// Construct the bounded `quinn::TransportConfig` for the main sync endpoint.
 pub fn build_sync_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW));
@@ -563,7 +573,7 @@ pub fn build_sync_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-/// Construct a tightly bounded `quinn::TransportConfig` for the ephemeral `localchat-pair/1` endpoint.
+/// Construct a tightly bounded `quinn::TransportConfig` for the ephemeral `localchat-pair/2` endpoint.
 pub fn build_pairing_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.stream_receive_window(quinn::VarInt::from_u32(262_144));
@@ -579,7 +589,7 @@ pub fn build_pairing_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-/// Build the `quinn::ServerConfig` for the main `localchat/1` endpoint (strict pinned mTLS).
+/// Build the `quinn::ServerConfig` for the main endpoint (strict pinned mTLS).
 pub fn build_sync_server_config(
     cert_der: &[u8],
     key_pkcs8_der: &[u8],
@@ -623,7 +633,7 @@ pub fn build_sync_server_config_up_to(
     Ok(server_cfg)
 }
 
-/// Build the `quinn::ClientConfig` for the main `localchat/1` endpoint (strict pinned mTLS).
+/// Build the `quinn::ClientConfig` for the main endpoint (strict pinned mTLS).
 pub fn build_sync_client_config(
     cert_der: &[u8],
     key_pkcs8_der: &[u8],
@@ -665,7 +675,7 @@ pub fn build_sync_client_config_up_to(
     Ok(client_cfg)
 }
 
-/// Build the `quinn::ServerConfig` for the ephemeral `localchat-pair/1` host endpoint.
+/// Build the `quinn::ServerConfig` for the ephemeral `localchat-pair/2` host endpoint.
 pub fn build_pairing_server_config(
     cert_der: &[u8],
     key_pkcs8_der: &[u8],
@@ -697,7 +707,7 @@ pub fn build_pairing_server_config(
     Ok(server_cfg)
 }
 
-/// Build the `quinn::ClientConfig` for `localchat-pair/1` QR pairing (pinned host fingerprint).
+/// Build the `quinn::ClientConfig` for `localchat-pair/2` QR pairing (pinned host fingerprint).
 pub fn build_pairing_qr_client_config(
     cert_der: &[u8],
     key_pkcs8_der: &[u8],
@@ -729,7 +739,7 @@ pub fn build_pairing_qr_client_config(
     Ok(client_cfg)
 }
 
-/// Build the `quinn::ClientConfig` for `localchat-pair/1` manual pairing (exporter + SAS bound).
+/// Build the `quinn::ClientConfig` for `localchat-pair/2` manual pairing (exporter + SAS bound).
 pub fn build_pairing_manual_client_config(
     cert_der: &[u8],
     key_pkcs8_der: &[u8],
@@ -757,4 +767,20 @@ pub fn build_pairing_manual_client_config(
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(build_pairing_transport_config());
     Ok(client_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trusted_device_id_keeps_its_certificate() {
+        let store = TrustStore::new();
+        store.trust_paired([1; 16], [1; 32]);
+        assert!(store.is_trusted_with_other_cert(&[1; 16], &[2; 32]));
+        assert!(!store.is_trusted_with_other_cert(&[1; 16], &[1; 32]), "pairing again is fine");
+        assert!(!store.is_trusted_with_other_cert(&[2; 16], &[2; 32]));
+        store.revoke([1; 16], None);
+        assert!(!store.is_trusted_with_other_cert(&[1; 16], &[2; 32]), "revoked first");
+    }
 }

@@ -34,7 +34,7 @@ class DeletionTest {
         blobState = if (locator == null) BlobStateDto.Pending else BlobStateDto.Available
     )
 
-    private fun ask(msg: MessageDto, meta: ChatMetaDto = empty) = DeleteAsk.of(msg, "yo", meta, peers)
+    private fun ask(msg: MessageDto, meta: ChatMetaDto = empty) = DeleteAsk.of(listOf(msg), false, "yo", meta, peers)
 
     @Test
     fun anOriginalIsNeverOffered() {
@@ -76,6 +76,41 @@ class DeletionTest {
         assertTrue(some.copy(chosen = setOf("pc", "yo")).warning!!.contains("Tablet"))
         val missing = ask(file("pc", null), meta).copy(place = DeletePlace.CHOSEN, chosen = setOf("pc"))
         assertTrue(missing.warning!!.contains("Este equipo"))
+    }
+
+    @Test
+    fun severalMessagesFollowTheStrictRules() {
+        val text = file("yo", null).copy(msgId = "t", kind = MessageKindDto.TEXT, text = "hola", blake3Hex = null, blobState = null)
+        val all = listOf(file("pc", row), file("yo", row).copy(msgId = "n"), text)
+        fun batch(meta: ChatMetaDto) = DeleteAsk.of(all, true, "yo", meta, peers)
+        assertEquals("¿Borrar 3 mensajes (2 con archivo)?", batch(empty).title)
+        assertFalse("nada prueba que se recibiera", batch(empty).offersFile)
+        val meta = empty.copy(
+            received = mapOf(hash to row), acks = mapOf("pc" to 5uL), receipts = mapOf(hash to listOf("pc"))
+        )
+        val a = batch(meta).copy(alsoFile = true)
+        assertEquals(DeleteDecision(DeletionScopeDto.Devices(listOf("yo")), true, null), a.decision)
+        assertTrue(a.warning!!.contains("Tablet") && !a.warning!!.contains("PC"))
+        // Only one is left: the rules stay the same.
+        val one = DeleteAsk.of(all.take(1), true, "yo", meta, peers).copy(alsoFile = true)
+        assertEquals("¿Borrar 1 mensaje (1 con archivo)?", one.title)
+        assertNull(one.decision?.chosenFile)
+    }
+
+    @Test
+    fun aBatchEndsWithASingleNotice() {
+        val done = DeletionOutcomeDto("borrado", false)
+        val edited = DeletionOutcomeDto("borrado; conserva el archivo porque se editó después de recibirlo", true)
+        val here = DeleteDecision(DeletionScopeDto.Devices(listOf("yo")), true, null)
+        val all = DeleteDecision(DeletionScopeDto.Everywhere, true, null)
+        assertEquals("Se borraron 2 mensajes de este equipo" to false, Deletion.batchNotice(here, 2, listOf(done, done)))
+        assertEquals(
+            "Se borraron 3 mensajes. En este equipo: en 2, conserva el archivo porque se editó después de recibirlo." to true,
+            Deletion.batchNotice(all, 3, listOf(edited, done, edited))
+        )
+        assertTrue(Deletion.batchNotice(all, 2, listOf(done, done)).first.contains("Los demás"))
+        assertEquals("Orden de borrado enviada para 2 mensajes", Deletion.batchNotice(all, 2, emptyList()).first)
+        assertTrue(Deletion.batchNotice(here, 0, emptyList()).first.contains("ya estaban"))
     }
 
     @Test

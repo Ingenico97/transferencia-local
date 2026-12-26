@@ -21,6 +21,7 @@ use crate::images::{looks_like_image, Images, ThumbView};
 use crate::local_time::{format_day, format_time, local_time};
 use crate::markdown::{self, Block, BlockKind, Span};
 use crate::search::{find, Hit};
+use crate::selection::Selection;
 use crate::theme::{bold, Colors};
 
 type MsgId = [u8; 16];
@@ -103,6 +104,10 @@ pub enum ChatAction {
     /// Try again to get a message of ours to the others.
     Resend(Option<Hash>),
     AskDelete(MsgId),
+    /// Add it to the selection, or take it off.
+    Select(MsgId),
+    /// Select everything from the last one touched to this one.
+    SelectTo(MsgId),
     Rename(DeviceId),
 }
 
@@ -126,6 +131,7 @@ pub struct ChatInput<'a> {
     pub delivery: DeliveryInfo<'a>,
     /// How the deletions ordered on other devices go, by message.
     pub deletions: &'a HashMap<MsgId, String>,
+    pub selection: &'a Selection,
     pub local_id: DeviceId,
     pub scale: f32,
     pub needle: &'a [char],
@@ -258,6 +264,7 @@ impl ChatView {
                             }
                         }
                         ui.separator();
+                        item(ui, "Seleccionar", ChatAction::Select(record.msg_id));
                         item(ui, "Borrar…", ChatAction::AskDelete(record.msg_id));
                     });
                 });
@@ -422,6 +429,9 @@ impl ChatView {
                         });
                     }
                     let parsed = self.parsed(record);
+                    let selecting = input.selection.is_active();
+                    let ctrl = ui.input(|i| i.modifiers.command);
+                    let mut from_inside = Vec::new();
                     let mut item = Item {
                         input,
                         images,
@@ -431,11 +441,20 @@ impl ChatView {
                         hit_y: None,
                         hovered_link: None,
                         menu: &mut opened,
-                        actions: &mut actions,
+                        actions: &mut from_inside,
                     };
-                    item.bubble(&mut child, record, &parsed);
+                    let bubble = item.bubble(&mut child, record, &parsed);
                     if let Some(hit) = item.hit_y {
                         self.hit_y = Some((record.msg_id, hit - rect.top()));
+                    }
+                    if selecting || ctrl {
+                        // Over the whole row and on top of it, so nothing inside gets the click.
+                        let row = Rect::from_x_y_ranges(rect.x_range(), bubble.y_range());
+                        actions.extend(select_row(&child, row, bubble, record.msg_id, input.selection));
+                    }
+                    // Not from the keyboard either.
+                    if !selecting {
+                        actions.append(&mut from_inside);
                     }
                     let h = child.min_rect().height();
                     if (h - heights[n]).abs() > 0.5 {
@@ -492,12 +511,42 @@ impl ChatView {
                 self.go_to_bottom();
             }
         }
-        if opened.is_some() {
+        if opened.is_some() && !input.selection.is_active() {
             self.menu = opened;
         }
         self.show_menu(ui.ctx(), input, &mut actions);
         actions
     }
+}
+
+/// The row of a message while choosing several.
+fn select_row(ui: &Ui, row: Rect, bubble: Rect, id: MsgId, selection: &Selection) -> Option<ChatAction> {
+    let c = Colors::get(ui.ctx());
+    let on = selection.contains(&id);
+    // Dragging too: the text below would otherwise be selected with the mouse.
+    let r = ui.interact(row, Id::new(("select", id)), Sense::click_and_drag());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, "Seleccionar mensaje"));
+    if selection.is_active() {
+        if on || r.has_focus() {
+            ui.painter().rect_filled(row.expand2(vec2(6.0, 3.0)), 8.0, c.accent.gamma_multiply(0.18));
+        }
+        // On the side that the bubble leaves free.
+        let x = if bubble.left() - row.left() > 24.0 { row.left() + 12.0 } else { row.right() - 12.0 };
+        let center = pos2(x, row.center().y);
+        if on {
+            ui.painter().circle_filled(center, 10.0, c.accent);
+            let tick = [vec2(-4.5, 0.0), vec2(-1.0, 3.5), vec2(5.0, -3.5)].map(|v| center + v);
+            ui.painter().add(egui::Shape::line(tick.to_vec(), Stroke::new(2.0_f32, c.on_accent)));
+        } else {
+            ui.painter().circle_stroke(center, 9.5, Stroke::new(1.5_f32, c.muted));
+        }
+    }
+    let shift = ui.input(|i| i.modifiers.shift);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then_some(if shift {
+        ChatAction::SelectTo(id)
+    } else {
+        ChatAction::Select(id)
+    })
 }
 
 struct Item<'a, 'b> {
@@ -514,7 +563,8 @@ struct Item<'a, 'b> {
 }
 
 impl Item<'_, '_> {
-    fn bubble(&mut self, ui: &mut Ui, record: &MessageRecord, parsed: &Parsed) {
+    /// Returns the place it took.
+    fn bubble(&mut self, ui: &mut Ui, record: &MessageRecord, parsed: &Parsed) -> Rect {
         const PAD_X: f32 = 12.0;
         let c = self.c;
         let scale = self.input.scale;
@@ -615,6 +665,7 @@ impl Item<'_, '_> {
         }
 
         ui.allocate_rect(response.rect, Sense::hover());
+        response.rect
     }
 
     fn footer(&mut self, ui: &mut Ui, record: &MessageRecord, delivery: &Delivery, bubble: Rect) {
@@ -650,7 +701,7 @@ impl Item<'_, '_> {
                         bubble.min,
                         pos2(bubble.max.x, ui.min_rect().bottom() + 10.0),
                     );
-                    let hovered = ui.rect_contains_pointer(area);
+                    let hovered = ui.rect_contains_pointer(area) && !self.input.selection.is_active();
                     let id = ui.next_auto_id();
                     let focused = ui.memory(|m| m.has_focus(id));
                     let color = if hovered || focused { c.link } else { Color32::TRANSPARENT };
@@ -1182,6 +1233,99 @@ mod tests {
         let more = [500.0, 100.0, 200.0, 300.0, 400.0];
         let offset = offset_for(&anchor, &more_ids, &tops(&more), &more, 200.0).unwrap();
         assert!((offset - 850.0).abs() < 1e-2);
+    }
+
+    /// Clicks all along a message with a link and gathers what the chat asked for.
+    fn click_everywhere(selection: &Selection, modifiers: egui::Modifiers) -> Vec<ChatAction> {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let messages = [MessageRecord {
+            msg_id: [1; 16],
+            origin_device: [2; 16],
+            origin_seq: 1,
+            created_at_ms: 1,
+            body: MessageBody::Text { content: "https://ejemplo.cl/una/pagina".into() },
+        }];
+        let (blobs, errors, names, captions) =
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let (meta, uploads, interrupted) = Default::default();
+        let mut chat = ChatView::default();
+        let mut images = Images::default();
+        let mut actions = Vec::new();
+        let mut frame = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input = ChatInput {
+                        messages: &messages,
+                        visible: None,
+                        blobs: &blobs,
+                        blob_errors: &errors,
+                        peer_names: &names,
+                        any_peer_online: false,
+                        delivery: DeliveryInfo {
+                            local_id: [1; 16],
+                            meta: &meta,
+                            peers: &[],
+                            uploads: &uploads,
+                            interrupted: &interrupted,
+                            now_ms: 1,
+                        },
+                        deletions: &captions,
+                        selection,
+                        local_id: [1; 16],
+                        scale: 1.0,
+                        needle: &[],
+                        current_hit: None,
+                        has_more_older: false,
+                        loading_older: false,
+                        older_failed: false,
+                        rt: &rt,
+                    };
+                    actions.extend(chat.show(ui, &input, &mut images));
+                });
+            });
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for y in (4..296).step_by(6) {
+            let pos = pos2(60.0, y as f32);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+        }
+        actions
+    }
+
+    #[test]
+    fn while_selecting_a_click_only_selects() {
+        let opens = |a: &ChatAction| matches!(a, ChatAction::OpenUrl(_));
+        let selects = |a: &ChatAction| matches!(a, ChatAction::Select(_));
+        let mut selection = Selection::default();
+        let normal = click_everywhere(&selection, egui::Modifiers::NONE);
+        assert!(normal.iter().any(opens) && !normal.iter().any(selects));
+        let ctrl = click_everywhere(&selection, egui::Modifiers::COMMAND);
+        assert!(!ctrl.is_empty() && ctrl.iter().all(selects), "Ctrl+Click starts it");
+        let shift = click_everywhere(&selection, egui::Modifiers::SHIFT);
+        assert!(!shift.iter().any(|a| matches!(a, ChatAction::SelectTo(_))), "text as always");
+
+        selection.toggle([1; 16]);
+        let chosen = click_everywhere(&selection, egui::Modifiers::NONE);
+        assert!(!chosen.is_empty() && chosen.iter().all(selects));
+        let range = click_everywhere(&selection, egui::Modifiers::SHIFT);
+        assert!(!range.is_empty() && range.iter().all(|a| matches!(a, ChatAction::SelectTo(_))));
     }
 
     #[test]

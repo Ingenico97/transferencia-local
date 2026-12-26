@@ -56,7 +56,7 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
   - Si uno está apagado, lo borra cuando vuelve a conectarse, aunque el equipo que dio la orden ya no esté: los demás se la pasan. Una vez enviada, no se puede deshacer.
   - Lo borrado *en todos* tampoco llega a los equipos que emparejes después.
   - El borrado llega a los equipos con la v0.5.0 o posterior. Si uno tiene una versión anterior, la app te avisa y lo borra cuando lo actualices.
-  - En **Ajustes → Borrados pendientes** ves qué equipos faltan.
+  - En **Ajustes → Borrados pendientes** ves qué equipos faltan. **Quitar todos** limpia los avisos ya respondidos.
 - **Borrar también el archivo** es opcional. En los otros equipos solo se borran archivos que la app recibió desde la v0.5.0, que siguen en la carpeta de recibidos y que nadie editó. En un PC van a la Papelera; en Android se borran para siempre. Los originales de quien los envió no se tocan. Si un archivo se conserva, la app te dice por qué.
 - **Cualquier equipo emparejado puede borrar en los demás.** Empareja solo equipos tuyos o de total confianza.
 - **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
@@ -80,7 +80,11 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Imágenes:** las PNG, JPEG, WebP, GIF, BMP y HEIC se ven en el chat (en Windows, las HEIC necesitan el lector de Microsoft). Tócalas para acercarte a un detalle o copiarlas.
 - **Texto con formato:** se muestran títulos (`# `), listas (`- `), citas (`> `), `**negrita**`, `*cursiva*` y código entre acentos graves. Al copiar obtienes siempre el texto original.
 - **Compartir desde Android:** en la galería, el navegador u otra app toca **Compartir → Transferencia Local**. Acepta texto, enlaces y varios archivos a la vez, y los envía directo al chat. De los archivos guarda una copia en `Descargas`.
-- **Copiar, abrir enlaces y borrar:** mantén presionado un mensaje en Android, o haz clic derecho en Windows.
+- **Elegir varios mensajes:** en Android mantén presionado uno y toca los demás. En Windows usa clic derecho → **Seleccionar** o `Ctrl` clic, y `Shift` clic para marcar hasta otro mensaje. Arriba aparece lo que puedes hacer con todos:
+  - **Copiar** los une en el orden del chat, sin hora ni remitente (`Ctrl` `C` en Windows).
+  - **Borrar…** ofrece las mismas opciones que con uno solo (`Supr` en Windows). Al borrar varios, los archivos originales, los editados y los recibidos antes de la v0.5.0 se conservan siempre.
+  - **Compartir** (solo en Android) los pasa a otra app, si son puros textos o puros archivos ya descargados, sin apps `.apk`.
+- **Con un solo mensaje:** en Android, el menú `⋮` tiene *Abrir enlace*, *Instalar*, *Copiar imagen*, *Seleccionar texto* y lo demás. En Windows está en el clic derecho.
 - **Enviar lo copiado:** el botón del portapapeles, junto a la caja de mensajes, envía de un toque el texto o enlace que tengas copiado.
 - **En Windows:** pega con `Ctrl` `V` capturas y archivos copiados del Explorador, o arrástralos a la ventana; verás una vista previa antes de enviarlos. `Enter` envía, `Shift` `Enter` baja de línea y `Esc` cierra lo que esté abierto.
 - **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes** y lo ven todos.

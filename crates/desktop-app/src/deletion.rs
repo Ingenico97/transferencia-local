@@ -1,13 +1,13 @@
 //! Deleting on this PC, on every device or on some of them, and following how it goes.
 //! `android/.../Deletion.kt` follows the same rules.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use core_storage::{
     ChatMeta, DeletionOutcome, DeletionScope, DeletionStatus, DeviceId, MessageBody, MessageRecord,
 };
-use core_sync::PeerInfo;
+use core_sync::{BatchDeletion, PeerInfo};
 use egui::{Context, RichText, Ui};
 
 use crate::dialogs::{buttons, keys, window, Answer};
@@ -52,16 +52,25 @@ impl Target {
     }
 }
 
+/// One of the messages to delete.
 #[derive(Debug, Clone)]
-pub struct DeleteAsk {
-    pub msg_id: MsgId,
-    me: DeviceId,
+struct Piece {
+    msg_id: MsgId,
     mine: bool,
     is_file: bool,
     /// This PC holds the whole message, file included.
     complete_here: bool,
     /// File on this PC that can go to the Recycle Bin.
     file: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteAsk {
+    pieces: Vec<Piece>,
+    me: DeviceId,
+    /// Asked for several messages: only what surely was received and not edited is deleted. It
+    /// stays even if another device deletes some of them meanwhile.
+    strict: bool,
     targets: Vec<Target>,
     place: Where,
     chosen: BTreeSet<DeviceId>,
@@ -118,23 +127,35 @@ fn lacking(record: &MessageRecord, me: DeviceId, meta: &ChatMeta, peers: &[PeerI
 }
 
 impl DeleteAsk {
+    /// Each message comes with where its file is, if this PC has it.
     pub fn new(
-        record: &MessageRecord,
+        records: &[(&MessageRecord, Option<&str>)],
         me: DeviceId,
         meta: &ChatMeta,
         peers: &[PeerInfo],
-        locator: Option<&str>,
         inbox: &Path,
     ) -> Self {
-        let lacking = lacking(record, me, meta, peers);
-        let is_file = matches!(record.body, MessageBody::Attachment(_));
+        let strict = records.len() > 1;
+        let mut missing_in = BTreeSet::new();
+        let mut pieces = Vec::new();
+        for (record, locator) in records {
+            missing_in.extend(lacking(record, me, meta, peers));
+            let is_file = matches!(record.body, MessageBody::Attachment(_));
+            pieces.push(Piece {
+                msg_id: record.msg_id,
+                mine: record.origin_device == me,
+                is_file,
+                complete_here: !is_file || locator.is_some(),
+                file: match &record.body {
+                    MessageBody::Attachment(file) if strict => meta.received.get(&file.blake3).cloned(),
+                    _ => file_here(record, meta, *locator, inbox),
+                },
+            });
+        }
         Self {
-            msg_id: record.msg_id,
+            pieces,
             me,
-            mine: record.origin_device == me,
-            is_file,
-            complete_here: !is_file || locator.is_some(),
-            file: file_here(record, meta, locator, inbox),
+            strict,
             targets: peers
                 .iter()
                 .map(|p| Target {
@@ -142,12 +163,40 @@ impl DeleteAsk {
                     name: p.display_name.clone(),
                     online: p.online,
                     version: meta.protocols.get(&p.device_id).copied(),
-                    lacks_it: lacking.contains(&p.device_id),
+                    lacks_it: missing_in.contains(&p.device_id),
                 })
                 .collect(),
             place: Where::Here,
             chosen: BTreeSet::new(),
             also_file: false,
+        }
+    }
+
+    pub fn ids(&self) -> Vec<MsgId> {
+        self.pieces.iter().map(|p| p.msg_id).collect()
+    }
+
+    pub fn is_batch(&self) -> bool {
+        self.strict
+    }
+
+    /// Another device deleted some of them. `false` when none is left to ask about.
+    pub fn forget(&mut self, gone: &[MsgId]) -> bool {
+        self.pieces.retain(|p| !gone.contains(&p.msg_id));
+        !self.pieces.is_empty()
+    }
+
+    pub fn title(&self) -> String {
+        if !self.strict {
+            return "¿Borrar este mensaje?".into();
+        }
+        let messages = match self.pieces.len() {
+            1 => "1 mensaje".to_owned(),
+            n => format!("{n} mensajes"),
+        };
+        match self.pieces.iter().filter(|p| p.is_file).count() {
+            0 => format!("¿Borrar {messages}?"),
+            n => format!("¿Borrar {messages} ({n} con archivo)?"),
         }
     }
 
@@ -162,13 +211,17 @@ impl DeleteAsk {
     /// Whether there may be a file to delete with the current choice.
     fn offers_file(&self) -> bool {
         match self.place {
-            Where::Here => self.file.is_some(),
+            Where::Here => self.has_file_here(),
             _ => {
-                self.is_file
+                self.pieces.iter().any(|p| p.is_file)
                     && (self.targets.iter().any(|t| self.includes(&t.id))
-                        || (self.includes(&self.me) && self.file.is_some()))
+                        || (self.includes(&self.me) && self.has_file_here()))
             }
         }
+    }
+
+    fn has_file_here(&self) -> bool {
+        self.pieces.iter().any(|p| p.file.is_some())
     }
 
     /// Someone keeps the message but could be left without it.
@@ -177,8 +230,14 @@ impl DeleteAsk {
             return None;
         }
         if !self.includes(&self.me) {
-            return (!self.complete_here)
-                .then(|| "Este PC todavía no tiene el archivo. Si lo borras ahora, puede que ya no lo reciba.".into());
+            return match self.pieces.iter().filter(|p| !p.complete_here).count() {
+                0 => None,
+                1 if !self.strict => {
+                    Some("Este PC todavía no tiene el archivo. Si lo borras ahora, puede que ya no lo reciba.".into())
+                }
+                1 => Some("A este PC todavía le falta 1 de los archivos. Si lo borras ahora, puede que ya no lo reciba.".into()),
+                n => Some(format!("A este PC todavía le faltan {n} de los archivos. Si los borras ahora, puede que ya no los reciba.")),
+            };
         }
         let names: Vec<&str> = self
             .targets
@@ -188,6 +247,13 @@ impl DeleteAsk {
             .collect();
         match names.len() {
             0 => None,
+            _ if self.strict => {
+                let verb = if names.len() == 1 { "reciba" } else { "reciban" };
+                Some(format!(
+                    "Algunos aún no llegan a {}. Si los borras ahora, puede que ya no los {verb}.",
+                    join(&names)
+                ))
+            }
             1 => Some(format!("Aún no llega a {}. Si lo borras ahora, puede que ya no lo reciba.", names[0])),
             _ => Some(format!("Aún no llega a {}. Si lo borras ahora, puede que ya no lo reciban.", join(&names))),
         }
@@ -202,11 +268,12 @@ impl DeleteAsk {
         };
         let delete_files = self.also_file && self.offers_file();
         // With other devices only received files are deleted, so what was sent from here stays.
-        let here = self.includes(&self.me) && (self.place == Where::Here || !self.mine);
+        let only = self.pieces.first().filter(|_| !self.strict);
+        let here = self.includes(&self.me) && only.is_some_and(|p| self.place == Where::Here || !p.mine);
         Some(Decision {
             scope,
             delete_files,
-            chosen_file: self.file.clone().filter(|_| delete_files && here),
+            chosen_file: only.and_then(|p| p.file.clone()).filter(|_| delete_files && here),
         })
     }
 }
@@ -229,6 +296,39 @@ pub fn notice(decision: &Decision, here: Option<DeletionOutcome>) -> (String, bo
         Some(DeletionOutcome::FileDeleted) => ("Borrado; el archivo está en la Papelera".into(), false),
         Some(_) => ("Borrado de este PC".into(), false),
         None => ("Orden de borrado enviada".into(), false),
+    }
+}
+
+/// Like [`notice`], once for all the messages deleted together.
+pub fn batch_notice(decision: &Decision, me: DeviceId, done: &BatchDeletion) -> (String, bool) {
+    let what = match done.count {
+        0 => return ("Esos mensajes ya estaban borrados".into(), false),
+        1 => "1 mensaje".to_owned(),
+        n => format!("{n} mensajes"),
+    };
+    if done.here.is_empty() {
+        return (format!("Orden de borrado enviada para {what}"), false);
+    }
+    let mut kept: BTreeMap<u8, usize> = BTreeMap::new();
+    for outcome in done.here.iter().filter(|o| o.is_notable()) {
+        *kept.entry(outcome.code()).or_default() += 1;
+    }
+    let verb = if done.count == 1 { "Se borró" } else { "Se borraron" };
+    if !kept.is_empty() {
+        let reasons: Vec<String> = kept
+            .iter()
+            .map(|(code, n)| {
+                let label = DeletionOutcome::from_code(*code).label();
+                let why = label.trim_start_matches("borrado; ").trim_start_matches("borrado, pero ");
+                format!("en {n}, {why}")
+            })
+            .collect();
+        return (format!("{verb} {what}. En este PC: {}.", reasons.join("; ")), true);
+    }
+    if decision.scope == DeletionScope::Devices(vec![me]) {
+        (format!("{verb} {what} de este PC"), false)
+    } else {
+        (format!("{verb} {what} aquí. Los demás lo irán confirmando."), false)
     }
 }
 
@@ -313,7 +413,7 @@ pub fn summary(meta: &ChatMeta) -> String {
 pub fn confirm(ctx: &Context, ask: &mut DeleteAsk) -> Answer<Decision> {
     let keys = keys(ctx);
     let mut answer = Answer::Wait;
-    window(ctx, "¿Borrar este mensaje?", |ui| {
+    window(ctx, &ask.title(), |ui| {
         let c = Colors::get(ui.ctx());
         if ask.targets.is_empty() {
             ui.label("Se borra de este PC.");
@@ -329,9 +429,20 @@ pub fn confirm(ctx: &Context, ask: &mut DeleteAsk) -> Answer<Decision> {
         }
         if ask.offers_file() {
             ui.add_space(6.0);
-            if ask.place == Where::Here {
+            if ask.strict {
+                let label = if ask.place == Where::Here {
+                    "Enviar también los archivos recibidos a la Papelera"
+                } else {
+                    "Borrar también los archivos recibidos"
+                };
+                ui.checkbox(&mut ask.also_file, label);
+                if ask.place != Where::Here {
+                    note(ui, "En un PC van a la Papelera; en un celular se borran para siempre.");
+                }
+                note(ui, "Se conservan los originales, los editados y los recibidos antes de la versión 0.5.0.");
+            } else if ask.place == Where::Here {
                 ui.checkbox(&mut ask.also_file, "Enviar también el archivo a la Papelera");
-                let name = ask.file.as_deref().and_then(|f| Path::new(f).file_name());
+                let name = ask.pieces[0].file.as_deref().and_then(|f| Path::new(f).file_name());
                 let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 ui.add(egui::Label::new(RichText::new(name).size(12.5)).truncate());
             } else {
@@ -399,6 +510,7 @@ fn situation(ui: &mut Ui, target: &Target, c: Colors, with_name: bool) {
 pub enum ListAction {
     Close,
     Dismiss(MsgId),
+    DismissAll,
 }
 
 /// Every deletion that is waiting for a device, or that left a file behind.
@@ -411,6 +523,7 @@ pub fn list(
     let (enter, escape) = keys(ctx);
     let mut action = (enter || escape).then_some(ListAction::Close);
     let statuses: Vec<&DeletionStatus> = meta.deletions.iter().filter(|s| s.needs_attention()).collect();
+    let answered = statuses.iter().filter(|s| !s.is_pending()).count();
     window(ctx, "Borrados pendientes", |ui| {
         let c = Colors::get(ui.ctx());
         if statuses.is_empty() {
@@ -445,9 +558,19 @@ pub fn list(
             }
         });
         ui.add_space(8.0);
-        if ui.button("Cerrar").clicked() {
-            action = Some(ListAction::Close);
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Cerrar").clicked() {
+                action = Some(ListAction::Close);
+            }
+            if answered > 1
+                && ui
+                    .button("Quitar todos")
+                    .on_hover_text("Los que esperan a un equipo siguen en la lista")
+                    .clicked()
+            {
+                action = Some(ListAction::DismissAll);
+            }
+        });
     });
     action
 }
@@ -506,7 +629,7 @@ mod tests {
     }
 
     fn ask(record: &MessageRecord, meta: &ChatMeta, locator: Option<&str>) -> DeleteAsk {
-        DeleteAsk::new(record, ME, meta, &peers(), locator, Path::new("C:/D/Transferencia local"))
+        DeleteAsk::new(&[(record, locator)], ME, meta, &peers(), Path::new("C:/D/Transferencia local"))
     }
 
     #[test]
@@ -514,10 +637,10 @@ mod tests {
         let mut meta = ChatMeta::default();
         let received = file(PHONE);
         // The same file had been sent from the desktop: that is what the chat opens.
-        assert_eq!(ask(&received, &meta, Some("C:/Escritorio/a.png")).file, None);
+        assert_eq!(ask(&received, &meta, Some("C:/Escritorio/a.png")).pieces[0].file, None);
         // Received by an older version, in the folder of the app.
         let old = "C:/D/Transferencia local/a.png";
-        assert_eq!(ask(&received, &meta, Some(old)).file.as_deref(), Some(old));
+        assert_eq!(ask(&received, &meta, Some(old)).pieces[0].file.as_deref(), Some(old));
         // With another folder nothing proves it.
         let desktop = Path::new("C:/Escritorio");
         assert_eq!(file_here(&received, &meta, Some("C:/Escritorio/a.png"), desktop), None);
@@ -619,6 +742,64 @@ mod tests {
         meta.deletions = vec![status(DeletionScope::Everywhere, vec![(PHONE, None)])];
         assert!(captions(&meta, ME, &names).is_empty());
         assert_eq!(waiting(&meta, ME).unwrap(), "1 borrado pendiente en otro equipo");
+    }
+
+    #[test]
+    fn several_messages_follow_the_strict_rules() {
+        let mut meta = ChatMeta::default();
+        let old = "C:/D/Transferencia local/a.png";
+        let text = MessageRecord {
+            msg_id: [8; 16],
+            body: MessageBody::Text { content: "hola".into() },
+            ..file(ME)
+        };
+        let (received, own) = (file(PHONE), MessageRecord { msg_id: [7; 16], ..file(ME) });
+        let all = [(&received, Some(old)), (&own, Some(old)), (&text, None)];
+        let inbox = Path::new("C:/D/Transferencia local");
+        let new = |meta: &ChatMeta| DeleteAsk::new(&all, ME, meta, &peers(), inbox);
+        let mut a = new(&meta);
+        assert_eq!(a.title(), "¿Borrar 3 mensajes (2 con archivo)?");
+        assert!(!a.offers_file(), "nothing proves that it was received");
+        meta.received.insert(HASH, old.into());
+        meta.acks.insert(PHONE, 5);
+        meta.receipts.insert(HASH, BTreeSet::from([PHONE]));
+        a = new(&meta);
+        a.also_file = true;
+        let here = a.decision().unwrap();
+        assert!(here.delete_files && here.chosen_file.is_none());
+        let warning = a.warning().unwrap();
+        assert!(warning.contains("Tablet") && !warning.contains("Celular"), "{warning}");
+
+        // Another device deletes some meanwhile: the rules stay the same.
+        assert!(a.forget(&[[8; 16], [7; 16]]));
+        assert_eq!(a.title(), "¿Borrar 1 mensaje (1 con archivo)?");
+        assert!(a.decision().unwrap().chosen_file.is_none());
+        assert!(!a.forget(&[received.msg_id]));
+    }
+
+    #[test]
+    fn a_batch_ends_with_a_single_notice() {
+        use DeletionOutcome::*;
+        let here = Decision {
+            scope: DeletionScope::Devices(vec![ME]),
+            delete_files: true,
+            chosen_file: None,
+        };
+        let done = |here: &[DeletionOutcome]| BatchDeletion { count: here.len(), here: here.to_vec() };
+        let say = |d: &Decision, done| batch_notice(d, ME, &done);
+        assert_eq!(say(&here, done(&[Deleted, FileDeleted])), ("Se borraron 2 mensajes de este PC".into(), false));
+        let (text, stays) = say(&here, done(&[KeptEdited, Deleted, FileFailed, KeptEdited]));
+        assert!(stays);
+        assert_eq!(
+            text,
+            "Se borraron 4 mensajes. En este PC: en 1, no se pudo borrar el archivo: está abierto o falta \
+             permiso; en 2, conserva el archivo porque se editó después de recibirlo."
+        );
+        let all = Decision { scope: DeletionScope::Everywhere, ..here.clone() };
+        assert!(say(&all, done(&[Deleted, KeptOwn])).0.contains("Los demás"));
+        let others = BatchDeletion { count: 2, here: Vec::new() };
+        assert_eq!(say(&all, others).0, "Orden de borrado enviada para 2 mensajes");
+        assert!(say(&here, BatchDeletion::default()).0.contains("ya estaban"));
     }
 
     #[test]

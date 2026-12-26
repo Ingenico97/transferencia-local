@@ -37,19 +37,28 @@ data class DeleteTarget(
 /** What the person decided. */
 data class DeleteDecision(val scope: DeletionScopeDto, val deleteFiles: Boolean, val chosenFile: String?)
 
-/** The choice being made in the dialog, for one message. */
+/** The choice being made in the dialog, for one message or for several. */
 data class DeleteAsk(
-    val msg: MessageDto,
+    val messages: List<MessageDto>,
+    /** Asked for several: only what surely was received and not edited is deleted. */
+    val batch: Boolean,
     val me: String,
     val targets: List<DeleteTarget>,
-    /** File on this device that can be deleted. */
+    /** File on this device that can be deleted, with a single message. */
     val file: String?,
+    private val hasFileHere: Boolean,
     val place: DeletePlace = DeletePlace.HERE,
     val chosen: Set<String> = emptySet(),
     val alsoFile: Boolean = false
 ) {
-    private val isFile get() = msg.kind == MessageKindDto.ATTACHMENT
-    private val completeHere get() = !isFile || msg.blobState is BlobStateDto.Available
+    private val files get() = messages.filter { it.kind == MessageKindDto.ATTACHMENT }
+
+    val title: String
+        get() {
+            if (!batch) return "¿Borrar este mensaje?"
+            val what = if (messages.size == 1) "1 mensaje" else "${messages.size} mensajes"
+            return if (files.isEmpty()) "¿Borrar $what?" else "¿Borrar $what (${files.size} con archivo)?"
+        }
 
     private fun includes(id: String) = when (place) {
         DeletePlace.HERE -> id == me
@@ -60,9 +69,9 @@ data class DeleteAsk(
     /** Whether there may be a file to delete with the current choice. */
     val offersFile: Boolean
         get() = if (place == DeletePlace.HERE) {
-            file != null
+            hasFileHere
         } else {
-            isFile && (targets.any { includes(it.id) } || (includes(me) && file != null))
+            files.isNotEmpty() && (targets.any { includes(it.id) } || (includes(me) && hasFileHere))
         }
 
     /** Someone keeps the message but could be left without it. */
@@ -70,13 +79,19 @@ data class DeleteAsk(
         get() {
             if (place == DeletePlace.CHOSEN && chosen.isEmpty()) return null
             if (!includes(me)) {
-                return if (completeHere) {
-                    null
-                } else {
-                    "Este equipo todavía no tiene el archivo. Si lo borras ahora, puede que ya no lo reciba."
+                val missing = files.count { it.blobState !is BlobStateDto.Available }
+                return when {
+                    missing == 0 -> null
+                    !batch -> "Este equipo todavía no tiene el archivo. Si lo borras ahora, puede que ya no lo reciba."
+                    missing == 1 -> "A este equipo todavía le falta 1 de los archivos. Si lo borras ahora, puede que ya no lo reciba."
+                    else -> "A este equipo todavía le faltan $missing de los archivos. Si los borras ahora, puede que ya no los reciba."
                 }
             }
             val names = targets.filter { it.lacksIt && !includes(it.id) }.map { it.name }
+            if (batch && names.isNotEmpty()) {
+                val verb = if (names.size == 1) "reciba" else "reciban"
+                return "Algunos aún no llegan a ${Deletion.join(names)}. Si los borras ahora, puede que ya no los $verb."
+            }
             return when (names.size) {
                 0 -> null
                 1 -> "Aún no llega a ${names[0]}. Si lo borras ahora, puede que ya no lo reciba."
@@ -91,15 +106,22 @@ data class DeleteAsk(
                 DeletePlace.EVERYWHERE -> DeletionScopeDto.Everywhere
                 DeletePlace.CHOSEN -> if (chosen.isEmpty()) return null else DeletionScopeDto.Devices(chosen.sorted())
             }
-            val files = alsoFile && offersFile
+            val deleteFiles = alsoFile && offersFile
             // With other devices only received files are deleted, so what was sent from here stays.
-            val here = includes(me) && (place == DeletePlace.HERE || !msg.isLocal)
-            return DeleteDecision(scope, files, file.takeIf { files && here })
+            val here = includes(me) && (place == DeletePlace.HERE || !messages.first().isLocal)
+            return DeleteDecision(scope, deleteFiles, file.takeIf { deleteFiles && here && !batch })
         }
 
     companion object {
-        fun of(msg: MessageDto, me: String, meta: ChatMetaDto?, peers: List<PeerDto>) = DeleteAsk(
-            msg = msg,
+        fun of(
+            messages: List<MessageDto>,
+            batch: Boolean,
+            me: String,
+            meta: ChatMetaDto?,
+            peers: List<PeerDto>
+        ) = DeleteAsk(
+            messages = messages,
+            batch = batch,
             me = me,
             targets = peers.map {
                 DeleteTarget(
@@ -107,10 +129,15 @@ data class DeleteAsk(
                     name = it.displayName,
                     online = it.online,
                     version = meta?.protocols?.get(it.deviceIdHex)?.toInt(),
-                    lacksIt = meta != null && Deletion.lacks(msg, it.deviceIdHex, meta)
+                    lacksIt = meta != null && messages.any { msg -> Deletion.lacks(msg, it.deviceIdHex, meta) }
                 )
             },
-            file = Deletion.fileHere(msg, meta)
+            file = if (batch) null else Deletion.fileHere(messages.first(), meta),
+            hasFileHere = if (batch) {
+                messages.any { it.blake3Hex != null && it.blake3Hex in meta?.received.orEmpty() }
+            } else {
+                Deletion.fileHere(messages.first(), meta) != null
+            }
         )
     }
 }
@@ -149,6 +176,26 @@ object Deletion {
             here.notable -> "En este equipo: ${here.label}." to true
             scope is DeletionScopeDto.Devices && scope.ids.size == 1 -> "Borrado de este equipo" to false
             else -> "Borrado aquí. Los demás lo irán confirmando." to false
+        }
+    }
+
+    /** Like [notice], once for all the messages deleted together. */
+    fun batchNotice(decision: DeleteDecision, count: Int, here: List<DeletionOutcomeDto>): Pair<String, Boolean> {
+        if (count == 0) return "Esos mensajes ya estaban borrados" to false
+        val what = if (count == 1) "1 mensaje" else "$count mensajes"
+        if (here.isEmpty()) return "Orden de borrado enviada para $what" to false
+        val verb = if (count == 1) "Se borró" else "Se borraron"
+        val kept = here.filter { it.notable }.groupingBy { it.label }.eachCount()
+        val scope = decision.scope
+        return when {
+            kept.isNotEmpty() -> {
+                val reasons = kept.entries.joinToString("; ") { (label, n) ->
+                    "en $n, ${label.removePrefix("borrado; ").removePrefix("borrado, pero ")}"
+                }
+                "$verb $what. En este equipo: $reasons." to true
+            }
+            scope is DeletionScopeDto.Devices && scope.ids.size == 1 -> "$verb $what de este equipo" to false
+            else -> "$verb $what aquí. Los demás lo irán confirmando." to false
         }
     }
 

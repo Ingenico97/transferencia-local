@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use core_storage::{
     hash_file, now_unix_ms, sanitize_filename, BlobState, ChatMeta,
     DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError, DB_SCHEMA_VERSION,
-    MAX_TEXT_MESSAGE_BYTES,
+    MAX_DELETIONS_AT_ONCE, MAX_TEXT_MESSAGE_BYTES,
 };
 use core_sync::{
     BlobSink, EngineConfig, EngineEvent, LocalChatEngine, LocalInfo, PairingPayload, PeerInfo,
@@ -35,6 +35,7 @@ use crate::pairing_ui::{
     PendingSasConfirmation,
 };
 use crate::search::{fold, Filter, Hit, SearchState};
+use crate::selection::{copy_text, Selection};
 use crate::settings::SettingsStore;
 use crate::settings_panel::{self, PanelAction, PanelInfo};
 use crate::sink::{
@@ -46,6 +47,24 @@ use crate::theme::{bold, install_fonts, Colors};
 const INITIAL_PAGE_LIMIT: usize = 100;
 /// The largest page the storage gives; used while a search goes through the whole history.
 const SEARCH_PAGE_LIMIT: usize = 200;
+
+/// The newest messages, at least `count` if there are that many, and whether there are more.
+async fn load_recent(
+    engine: &LocalChatEngine,
+    count: usize,
+) -> Result<(Vec<(MessageRecord, Option<LocalBlobEntry>)>, bool), SyncError> {
+    let mut all = Vec::new();
+    let mut before = None;
+    loop {
+        let page = engine.list_messages(before, SEARCH_PAGE_LIMIT).await?;
+        let more = page.len() >= SEARCH_PAGE_LIMIT;
+        before = page.first().map(|(m, _)| m.msg_id);
+        all.extend(page);
+        if !more || all.len() >= count {
+            return Ok((all, more));
+        }
+    }
+}
 
 /// User-facing startup failure classification (never panics on schema mismatch or corruption).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +196,12 @@ enum UiNotification {
         peers: Vec<PeerInfo>,
         has_more_older: bool,
     },
+    /// Everything on screen, read again because some events were lost.
+    Reloaded {
+        messages: Vec<(MessageRecord, Option<LocalBlobEntry>)>,
+        peers: Vec<PeerInfo>,
+        has_more_older: bool,
+    },
     OlderLoaded {
         messages: Vec<(MessageRecord, Option<LocalBlobEntry>)>,
         has_more_older: bool,
@@ -207,6 +232,9 @@ struct RunningApp {
     local_info: LocalInfo,
     peers: Vec<PeerInfo>,
     messages: Vec<MessageRecord>,
+    /// How many of them there are, for whoever has to read them again.
+    loaded: Arc<AtomicUsize>,
+    selection: Selection,
     blobs: HashMap<[u8; 32], BlobUiState>,
     /// Why the last download attempt failed, until it moves forward again.
     blob_errors: HashMap<[u8; 32], String>,
@@ -357,6 +385,8 @@ impl TransferenciaApp {
         let fwd_tx = ui_tx.clone();
         let fwd_ctx = egui_ctx.clone();
         let fwd_engine = engine.clone();
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let fwd_loaded = Arc::clone(&loaded);
         rt.spawn(async move {
             loop {
                 match events_rx.recv().await {
@@ -368,12 +398,12 @@ impl TransferenciaApp {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!("UI event receiver lagged by {skipped} events; refreshing state");
-                        if let (Ok(messages), Ok(peers)) = (
-                            fwd_engine.list_messages(None, INITIAL_PAGE_LIMIT).await,
+                        let on_screen = fwd_loaded.load(Ordering::Relaxed).max(INITIAL_PAGE_LIMIT);
+                        if let (Ok((messages, has_more_older)), Ok(peers)) = (
+                            load_recent(&fwd_engine, on_screen).await,
                             fwd_engine.list_peers().await,
                         ) {
-                            let has_more_older = messages.len() >= INITIAL_PAGE_LIMIT;
-                            let _ = fwd_tx.send(UiNotification::InitialLoaded {
+                            let _ = fwd_tx.send(UiNotification::Reloaded {
                                 messages,
                                 peers,
                                 has_more_older,
@@ -448,6 +478,8 @@ impl TransferenciaApp {
             local_info,
             peers: Vec::new(),
             messages: Vec::new(),
+            loaded,
+            selection: Selection::default(),
             blobs: HashMap::new(),
             blob_errors: HashMap::new(),
             paste_shortcut: PasteShortcut::default(),
@@ -800,6 +832,27 @@ impl RunningApp {
                     self.loading_older = false;
                     self.older_failed = false;
                 }
+                UiNotification::Reloaded { messages, peers, has_more_older } => {
+                    self.messages.clear();
+                    self.blobs.clear();
+                    for (rec, blob) in messages {
+                        self.register_message_and_blob(rec, blob);
+                    }
+                    self.messages_version += 1;
+                    self.uploads.clear();
+                    self.peers = peers;
+                    self.has_more_older = has_more_older;
+                    if let Some(ask) = &mut self.deleting {
+                        let gone: Vec<_> = ask
+                            .ids()
+                            .into_iter()
+                            .filter(|id| self.messages.binary_search_by_key(id, |m| m.msg_id).is_err())
+                            .collect();
+                        if !ask.forget(&gone) {
+                            self.deleting = None;
+                        }
+                    }
+                }
                 UiNotification::OlderLoaded {
                     messages,
                     has_more_older,
@@ -882,6 +935,7 @@ impl RunningApp {
             }
         }
 
+        self.loaded.store(self.messages.len(), Ordering::Relaxed);
         if need_peer_refresh {
             self.spawn_refresh_peers(rt);
         }
@@ -1030,25 +1084,13 @@ impl RunningApp {
             EngineEvent::ActiveTransferCountChanged { count } => {
                 self.active_transfers = count;
             }
-            EngineEvent::MessageRemoved { msg_id } => {
-                let removed = self
-                    .messages
-                    .iter()
-                    .position(|m| m.msg_id == msg_id)
-                    .map(|i| self.messages.remove(i));
-                self.messages_version += 1;
-                if let Some(MessageBody::Attachment(meta)) = removed.map(|m| m.body) {
-                    // With its last message, nothing of the file stays on screen or in memory.
-                    if self.find_attachment_size(&meta.blake3).is_none() {
-                        self.images.forget(&meta.blake3);
-                        self.blobs.remove(&meta.blake3);
-                        self.blob_errors.remove(&meta.blake3);
-                    }
-                }
-                if self.deleting.as_ref().is_some_and(|ask| ask.msg_id == msg_id) {
+            EngineEvent::MessagesRemoved { msg_ids } => {
+                let gone: HashSet<[u8; 16]> = msg_ids.iter().copied().collect();
+                self.drop_messages(&gone);
+                if self.deleting.as_mut().is_some_and(|ask| !ask.forget(&msg_ids)) {
                     self.deleting = None;
                 }
-                if self.reading == Some(msg_id) {
+                if self.reading.is_some_and(|id| gone.contains(&id)) {
                     self.reading = None;
                 }
             }
@@ -1108,6 +1150,26 @@ impl RunningApp {
             }
             Err(insert_idx) => {
                 self.messages.insert(insert_idx, record);
+            }
+        }
+    }
+
+    /// Forgets the messages, and what no other message uses of their files.
+    fn drop_messages(&mut self, gone: &HashSet<[u8; 16]>) {
+        let mut files = HashSet::new();
+        self.messages.retain(|m| {
+            let stays = !gone.contains(&m.msg_id);
+            if let (false, MessageBody::Attachment(meta)) = (stays, &m.body) {
+                files.insert(meta.blake3);
+            }
+            stays
+        });
+        self.messages_version += 1;
+        for hash in files {
+            if self.find_attachment_size(&hash).is_none() {
+                self.images.forget(&hash);
+                self.blobs.remove(&hash);
+                self.blob_errors.remove(&hash);
             }
         }
     }
@@ -1209,9 +1271,14 @@ impl RunningApp {
                 Answer::Wait => {}
                 Answer::Cancel => self.deleting = None,
                 Answer::Accept(decision) => {
-                    let msg_id = ask.msg_id;
+                    let (ids, batch) = (ask.ids(), ask.is_batch());
                     self.deleting = None;
-                    self.delete_message(rt, msg_id, decision);
+                    self.selection.clear();
+                    if batch {
+                        self.delete_messages(rt, ids, decision);
+                    } else if let Some(id) = ids.first() {
+                        self.delete_message(rt, *id, decision);
+                    }
                 }
             }
             return true;
@@ -1224,6 +1291,14 @@ impl RunningApp {
                     rt.spawn(async move {
                         if let Err(e) = engine.dismiss_deletion(id).await {
                             warn!("could not dismiss a deletion: {e}");
+                        }
+                    });
+                }
+                Some(deletion::ListAction::DismissAll) => {
+                    let engine = self.engine.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = engine.dismiss_answered_deletions().await {
+                            warn!("could not dismiss the deletions: {e}");
                         }
                     });
                 }
@@ -1273,23 +1348,30 @@ impl RunningApp {
         });
     }
 
-    fn ask_delete(&mut self, msg_id: [u8; 16]) {
-        let Some(record) = self.messages.iter().find(|m| m.msg_id == msg_id) else {
+    fn ask_delete(&mut self, ids: &[[u8; 16]]) {
+        let records: Vec<(&MessageRecord, Option<&str>)> = ids
+            .iter()
+            .filter_map(|id| self.messages.iter().find(|m| m.msg_id == *id))
+            .map(|record| {
+                let blob = match &record.body {
+                    MessageBody::Attachment(meta) => self.blobs.get(&meta.blake3),
+                    MessageBody::Text { .. } => None,
+                };
+                let locator = match blob {
+                    Some(BlobUiState::Available { local_locator }) => Some(local_locator.as_str()),
+                    _ => None,
+                };
+                (record, locator)
+            })
+            .collect();
+        if records.is_empty() {
             return;
-        };
-        let locator = match &record.body {
-            MessageBody::Attachment(meta) => match self.blobs.get(&meta.blake3) {
-                Some(BlobUiState::Available { local_locator }) => Some(local_locator.as_str()),
-                _ => None,
-            },
-            MessageBody::Text { .. } => None,
-        };
+        }
         self.deleting = Some(DeleteAsk::new(
-            record,
+            &records,
             self.local_info.device_id,
             &self.chat_meta,
             &self.peers,
-            locator,
             &self.sink.inbox_dir(),
         ));
     }
@@ -1312,6 +1394,130 @@ impl RunningApp {
             };
             let _ = tx.send(notice);
             ctx.request_repaint();
+        });
+    }
+
+    fn delete_messages(&self, rt: &Arc<tokio::runtime::Runtime>, ids: Vec<[u8; 16]>, decision: Decision) {
+        let engine = self.engine.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let me = self.local_info.device_id;
+        rt.spawn(async move {
+            let done = engine.delete_messages(ids, decision.scope.clone(), decision.delete_files).await;
+            let notice = match done.map(|done| deletion::batch_notice(&decision, me, &done)) {
+                Err(e) => UiNotification::Banner(
+                    BannerKind::Error,
+                    format!("No se pudieron borrar los mensajes: {e}"),
+                ),
+                Ok((text, true)) => UiNotification::Banner(BannerKind::Info, text),
+                Ok((text, false)) => UiNotification::Flash(text),
+            };
+            let _ = tx.send(notice);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Messages on screen, in their order.
+    fn shown_ids(&self) -> Vec<[u8; 16]> {
+        match &self.search.visible {
+            Some(list) => list.iter().filter_map(|i| self.messages.get(*i)).map(|m| m.msg_id).collect(),
+            None => self.messages.iter().map(|m| m.msg_id).collect(),
+        }
+    }
+
+    fn select(&mut self, ctx: &Context, id: [u8; 16], range: bool) {
+        if !self.selection.is_active() {
+            // The keys are for the selection from now on, until the person clicks on a field.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        if range {
+            let shown = self.shown_ids();
+            self.selection.extend_to(id, &shown);
+        } else {
+            self.selection.toggle(id);
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &Context) {
+        // `messages` is in the order of the chat.
+        let chosen: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| self.selection.contains(&m.msg_id))
+            .map(|m| (m, self.chat.parsed(m)))
+            .collect();
+        let text = copy_text(chosen.iter().map(|(m, parsed)| (*m, parsed.file_name.as_deref())));
+        let flash = match chosen.len() {
+            1 => "Copiado".to_owned(),
+            n => format!("{n} mensajes copiados"),
+        };
+        ctx.copy_text(text);
+        self.selection.clear();
+        self.show_flash(flash);
+    }
+
+    fn ask_delete_selection(&mut self) {
+        if self.selection.len() > MAX_DELETIONS_AT_ONCE {
+            self.show_error(format!("Se pueden borrar hasta {MAX_DELETIONS_AT_ONCE} mensajes a la vez."));
+            return;
+        }
+        let ids: Vec<_> =
+            self.messages.iter().map(|m| m.msg_id).filter(|id| self.selection.contains(id)).collect();
+        self.ask_delete(&ids);
+    }
+
+    /// Ctrl+C and Delete, unless the person is writing somewhere.
+    fn handle_selection_keys(&mut self, ctx: &Context) {
+        if !self.selection.is_active()
+            || self.reading.is_some()
+            || self.images.is_viewing()
+            || self.pairing_ui.open
+            || self.pairing_ui.pending_sas.is_some()
+        {
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let writing = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if writing {
+            return;
+        }
+        let (copy, delete) = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            (i.events.len() < before, i.consume_key(Modifiers::NONE, Key::Delete))
+        });
+        if copy {
+            self.copy_selection(ctx);
+        } else if delete {
+            self.ask_delete_selection();
+        }
+    }
+
+    fn render_selection_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            // As tall as the bar it replaces, so the chat does not move.
+            ui.set_min_height(39.0);
+            if icon_button(ui, Icon::Close, "Salir de la selección (Esc)").clicked() {
+                self.selection.clear();
+                return;
+            }
+            let text = match self.selection.len() {
+                1 => "1 seleccionado".to_owned(),
+                n => format!("{n} seleccionados"),
+            };
+            ui.add(egui::Label::new(RichText::new(text).font(bold(15.5))).selectable(false));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Trash, "Borrar… (Supr)").clicked() {
+                    self.ask_delete_selection();
+                }
+                if icon_button(ui, Icon::Copy, "Copiar (Ctrl C)").clicked() {
+                    self.copy_selection(&ui.ctx().clone());
+                }
+            });
         });
     }
 
@@ -1512,6 +1718,9 @@ impl RunningApp {
         } else if self.pairing_ui.open {
             self.pairing_ui.open = false;
             true
+        } else if self.selection.is_active() {
+            self.selection.clear();
+            true
         } else if self.search.open {
             false
         } else if self.settings_open {
@@ -1619,6 +1828,7 @@ impl RunningApp {
         // First, so that Enter and Esc belong to the dialog.
         if !self.render_dialogs(ctx, rt) {
             self.handle_escape(ctx);
+            self.handle_selection_keys(ctx);
         }
         // Delivery labels change with time too.
         if !self.peers.is_empty() {
@@ -1657,10 +1867,14 @@ impl RunningApp {
             egui::TopBottomPanel::top("top_bar")
                 .frame(bar)
                 .show(ctx, |ui| {
+                    if self.selection.is_active() {
+                        self.render_selection_bar(ui);
+                    } else if !self.search.open {
+                        self.render_top_bar(ui);
+                    }
+                    // It stays while selecting: the filter still says what is on the list.
                     if self.search.open {
                         self.render_search_bar(ui);
-                    } else {
-                        self.render_top_bar(ui);
                     }
                 });
 
@@ -2035,6 +2249,10 @@ impl RunningApp {
 
     fn render_chat(&mut self, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>, scale: f32) {
         self.update_search();
+        if self.selection.is_active() {
+            let shown = self.shown_ids();
+            self.selection.keep_only(&shown);
+        }
 
         if self.messages.is_empty() && !self.has_more_older {
             let c = Colors::get(ui.ctx());
@@ -2085,6 +2303,7 @@ impl RunningApp {
                 now_ms: now_unix_ms(),
             },
             deletions: &deletions,
+            selection: &self.selection,
             local_id: self.local_info.device_id,
             scale,
             needle: &self.search.needle,
@@ -2146,7 +2365,9 @@ impl RunningApp {
                 }
                 ChatAction::Cancel(hash) => self.cancel_transfer(rt, hash),
                 ChatAction::Resend(file) => self.resend(rt, file),
-                ChatAction::AskDelete(id) => self.ask_delete(id),
+                ChatAction::AskDelete(id) => self.ask_delete(&[id]),
+                ChatAction::Select(id) => self.select(ui.ctx(), id, false),
+                ChatAction::SelectTo(id) => self.select(ui.ctx(), id, true),
                 ChatAction::Rename(id) => self.ask_rename(Some(id)),
             }
         }

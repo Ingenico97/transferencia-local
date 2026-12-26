@@ -19,6 +19,7 @@ mod markdown;
 mod notify;
 mod pairing_ui;
 mod search;
+mod selection;
 mod settings;
 mod settings_panel;
 mod single_instance;

@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,8 +79,18 @@ data class ChatUiState(
     val uploads: Map<Pair<String, String>, Pair<ULong, ULong>> = emptyMap(),
     /** Files whose last upload stopped halfway. */
     val interrupted: Set<String> = emptySet(),
-    val keepConnected: Boolean = true
+    val keepConnected: Boolean = true,
+    val selection: ChatSelection = ChatSelection(),
+    /** The dialog open to delete, if any. */
+    val deleting: DeleteForm? = null
 ) {
+    /** The same state once those messages are gone, also from what was chosen. */
+    fun without(gone: Set<String>) = copy(
+        messages = messages.filterNot { it.msgId in gone },
+        selection = selection.without(gone),
+        deleting = deleting?.without(gone)
+    )
+
     fun nameOf(deviceIdHex: String): String =
         meta?.nicknames?.get(deviceIdHex)
             ?: peers.firstOrNull { it.deviceIdHex == deviceIdHex }?.displayName
@@ -128,6 +139,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             ?.apply { setReferenceCounted(false) }
 
     private val shouldRun: Boolean get() = processStarted || serviceRunning
+
+    /** Many changes in a row are read once. */
+    private val metaRequests = Channel<Unit>(Channel.CONFLATED)
 
     private val engineMutex = Mutex()
     private var graceStopJob: Job? = null
@@ -257,17 +271,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             }
         }
 
-        override fun onMessageRemoved(msgId: String) {
-            Notifier.forget(appContext, msgId)
-            expectedFiles.values.removeIf { it.msgId == msgId }
-            parsedMessages.remove(msgId)
-            val hash = _uiState.value.messages.firstOrNull { it.msgId == msgId }?.blake3Hex
-            _uiState.update { state -> state.copy(messages = state.messages.filterNot { it.msgId == msgId }) }
-            if (hash != null && _uiState.value.messages.none { it.blake3Hex == hash }) images.forget(hash)
+        override fun onMessagesRemoved(msgIds: List<String>) {
+            forgetMessages(msgIds.toSet())
+        }
+
+        override fun onEventsLost() {
+            reload()
         }
 
         override fun onChatMetaChanged() {
-            refreshMeta()
+            metaRequests.trySend(Unit)
         }
 
         override fun onUploadProgress(blake3Hex: String, deviceIdHex: String, sentBytes: ULong, totalBytes: ULong) {
@@ -310,6 +323,54 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         Notifier.showFile(appContext, msg.msgId, _uiState.value.nameOf(msg.originDeviceHex), name, locator, msg.mimeType)
     }
 
+    private fun forgetMessages(gone: Set<String>) {
+        expectedFiles.values.removeIf { it.msgId in gone }
+        val hashes = _uiState.value.messages.filter { it.msgId in gone }.mapNotNullTo(HashSet()) { it.blake3Hex }
+        _uiState.update { it.without(gone) }
+        hashes -= _uiState.value.messages.mapNotNullTo(HashSet()) { it.blake3Hex }
+        hashes.forEach(images::forget)
+        for (id in gone) {
+            parsedMessages.remove(id)
+            Notifier.forget(appContext, id)
+        }
+    }
+
+    /**
+     * Reads again everything on screen. It runs in the thread of the events, so the ones that come
+     * later are applied over what was just read.
+     */
+    private fun reload() {
+        val activeNode = node ?: return
+        try {
+            val wanted = _uiState.value.messages.size
+            var messages = emptyList<MessageDto>()
+            var more: Boolean
+            do {
+                val page = activeNode.listMessages(messages.firstOrNull()?.msgId, SEARCH_PAGE_SIZE)
+                more = page.size >= SEARCH_PAGE_SIZE.toInt()
+                messages = page + messages
+            } while (more && messages.size < wanted)
+            val present = messages.mapTo(HashSet()) { it.msgId }
+            val oldest = messages.firstOrNull()?.msgId
+            // Anything older than what was read could not be checked, so it is not gone.
+            val gone = _uiState.value.messages.map { it.msgId }
+                .filterTo(HashSet()) { it !in present && (!more || oldest == null || it >= oldest) }
+            forgetMessages(gone)
+            _uiState.update { state ->
+                val older = state.messages.filter { it.msgId !in present }
+                state.copy(
+                    messages = (older + messages).sortedBy { it.msgId },
+                    hasMoreHistory = if (older.isEmpty()) more else state.hasMoreHistory,
+                    uploads = emptyMap()
+                )
+            }
+        } catch (t: Throwable) {
+            _uiState.update { it.copy(errorMessage = formatError("No se pudo actualizar el chat", t)) }
+        }
+        refreshPeers()
+        metaRequests.trySend(Unit)
+    }
+
     private fun refreshMeta() {
         val meta = runCatching { node?.chatMeta() }.getOrNull() ?: return
         val renamed = meta.nicknames != _uiState.value.meta?.nicknames
@@ -323,6 +384,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         processStarted = processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         processLifecycle.addObserver(this)
         lifecycleRegistered = true
+        viewModelScope.launch(Dispatchers.IO) { for (request in metaRequests) refreshMeta() }
         initializeNode()
     }
 
@@ -690,15 +752,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         }
     }
 
-    fun deleteMessage(msgId: String, decision: DeleteDecision) = onNode("No se pudo borrar el mensaje") { activeNode ->
+    private fun deleteMessage(msgId: String, decision: DeleteDecision) = onNode("No se pudo borrar el mensaje") { activeNode ->
         val here = activeNode.deleteMessage(msgId, decision.scope, decision.deleteFiles, decision.chosenFile)
-        val (text, stays) = Deletion.notice(decision, here)
+        report(Deletion.notice(decision, here))
+    }
+
+    private fun deleteMessages(ids: List<String>, decision: DeleteDecision) = onNode("No se pudieron borrar los mensajes") { activeNode ->
+        val done = activeNode.deleteMessages(ids, decision.scope, decision.deleteFiles)
+        report(Deletion.batchNotice(decision, done.count.toInt(), done.here))
+    }
+
+    private fun report(notice: Pair<String, Boolean>) {
+        val (text, stays) = notice
         if (stays) {
             reportWarning(text)
         } else {
             viewModelScope.launch(Dispatchers.Main) { Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show() }
         }
     }
+
+    fun updateSelection(change: (ChatSelection) -> ChatSelection) =
+        _uiState.update { it.copy(selection = change(it.selection)) }
+
+    fun askDelete(form: DeleteForm?) = _uiState.update { state ->
+        // One of them may have been deleted from another device just now.
+        val present = state.messages.mapTo(HashSet()) { it.msgId }
+        state.copy(deleting = form?.without(form.ids - present))
+    }
+
+    /** Answers the open dialog. */
+    fun confirmDelete(decision: DeleteDecision) {
+        val form = _uiState.getAndUpdate { it.copy(deleting = null, selection = ChatSelection()) }.deleting ?: return
+        if (form.batch) deleteMessages(form.ids.toList(), decision) else deleteMessage(form.ids.first(), decision)
+    }
+
+    /** Takes every answered deletion off the list. */
+    fun forgetDeletions() = onNode("No se pudo quitar de la lista") { it.dismissAnsweredDeletions() }
 
     /** Takes an answered deletion off the list. */
     fun forgetDeletion(orderId: String) = onNode("No se pudo quitar de la lista") { it.dismissDeletion(orderId) }

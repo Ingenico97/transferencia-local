@@ -155,6 +155,15 @@ pub struct DeletionOutcomeDto {
     pub notable: bool,
 }
 
+/// How deleting several messages at once ended.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BatchDeletionDto {
+    /// Messages ordered deleted; the ones already gone do not count.
+    pub count: u32,
+    /// What happened on this device with each one, if it was included.
+    pub here: Vec<DeletionOutcomeDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeletionAnswerDto {
     pub device_id_hex: String,
@@ -193,6 +202,15 @@ fn outcome_to_dto(outcome: DeletionOutcome) -> DeletionOutcomeDto {
         label: outcome.label().into(),
         notable: outcome.is_notable(),
     }
+}
+
+fn scope_from_dto(scope: DeletionScopeDto) -> Result<DeletionScope, FfiError> {
+    Ok(match scope {
+        DeletionScopeDto::Everywhere => DeletionScope::Everywhere,
+        DeletionScopeDto::Devices { ids } => DeletionScope::Devices(
+            ids.iter().map(|id| parse_device_id_hex(id)).collect::<Result<_, _>>()?,
+        ),
+    })
 }
 
 fn deletion_to_dto(status: &DeletionStatus) -> DeletionDto {
@@ -412,7 +430,10 @@ pub trait UiEventListener: Send + Sync {
     );
     fn on_active_transfer_count_changed(&self, count: u32);
     fn on_warning(&self, message: String);
-    fn on_message_removed(&self, msg_id: String);
+    /// Deleted at once, by the person or by orders from another device.
+    fn on_messages_removed(&self, msg_ids: Vec<String>);
+    /// Some events did not arrive: read again whatever is on screen.
+    fn on_events_lost(&self);
     /// Read [`LocalChatNode::chat_meta`] again.
     fn on_chat_meta_changed(&self);
     fn on_upload_progress(
@@ -806,7 +827,8 @@ enum CallbackAction {
     },
     ActiveTransferCountChanged(u32),
     Warning(String),
-    MessageRemoved(String),
+    MessagesRemoved(Vec<String>),
+    EventsLost,
     ChatMetaChanged,
     UploadProgress {
         blake3_hex: String,
@@ -863,7 +885,8 @@ fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
             listener.on_active_transfer_count_changed(count)
         }
         CallbackAction::Warning(message) => listener.on_warning(message),
-        CallbackAction::MessageRemoved(msg_id) => listener.on_message_removed(msg_id),
+        CallbackAction::MessagesRemoved(msg_ids) => listener.on_messages_removed(msg_ids),
+        CallbackAction::EventsLost => listener.on_events_lost(),
         CallbackAction::ChatMetaChanged => listener.on_chat_meta_changed(),
         CallbackAction::UploadProgress {
             blake3_hex,
@@ -1057,15 +1080,35 @@ impl LocalChatNode {
         chosen_file: Option<String>,
     ) -> Result<Option<DeletionOutcomeDto>, FfiError> {
         let id = parse_msg_id_uuid(&msg_id)?;
-        let scope = match scope {
-            DeletionScopeDto::Everywhere => DeletionScope::Everywhere,
-            DeletionScopeDto::Devices { ids } => DeletionScope::Devices(
-                ids.iter().map(|id| parse_device_id_hex(id)).collect::<Result<_, _>>()?,
-            ),
-        };
+        let scope = scope_from_dto(scope)?;
         self.runtime
             .block_on(self.engine.delete_message(id, scope, delete_files, chosen_file))
             .map(|here| here.map(outcome_to_dto))
+            .map_err(FfiError::from)
+    }
+
+    /// Deletes several messages at once, with the strict rules about files.
+    pub fn delete_messages(
+        &self,
+        msg_ids: Vec<String>,
+        scope: DeletionScopeDto,
+        delete_files: bool,
+    ) -> Result<BatchDeletionDto, FfiError> {
+        let ids = msg_ids.iter().map(|id| parse_msg_id_uuid(id)).collect::<Result<_, _>>()?;
+        let scope = scope_from_dto(scope)?;
+        self.runtime
+            .block_on(self.engine.delete_messages(ids, scope, delete_files))
+            .map(|done| BatchDeletionDto {
+                count: done.count as u32,
+                here: done.here.into_iter().map(outcome_to_dto).collect(),
+            })
+            .map_err(FfiError::from)
+    }
+
+    /// Stops listing every answered deletion; the ones waiting for a device stay.
+    pub fn dismiss_answered_deletions(&self) -> Result<(), FfiError> {
+        self.runtime
+            .block_on(self.engine.dismiss_answered_deletions())
             .map_err(FfiError::from)
     }
 
@@ -1233,8 +1276,10 @@ impl LocalChatNode {
                                     EngineEvent::Warning { message } => {
                                         CallbackAction::Warning(message)
                                     }
-                                    EngineEvent::MessageRemoved { msg_id } => {
-                                        CallbackAction::MessageRemoved(msg_id_to_uuid_string(&msg_id))
+                                    EngineEvent::MessagesRemoved { msg_ids } => {
+                                        CallbackAction::MessagesRemoved(
+                                            msg_ids.iter().map(msg_id_to_uuid_string).collect(),
+                                        )
                                     }
                                     EngineEvent::ChatMetaChanged => CallbackAction::ChatMetaChanged,
                                     EngineEvent::UploadProgress {
@@ -1264,9 +1309,7 @@ impl LocalChatNode {
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 warn!("core-ffi UI event listener lagged by {skipped} events");
-                                let _ = cb_tx.send(CallbackAction::Warning(format!(
-                                    "Se omitieron {skipped} notificaciones en segundo plano; actualiza la vista si falta un mensaje."
-                                )));
+                                let _ = cb_tx.send(CallbackAction::EventsLost);
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
@@ -1408,6 +1451,7 @@ mod tests {
     struct RecordingListener {
         messages: Mutex<Vec<MessageDto>>,
         warnings: Mutex<Vec<String>>,
+        removed: Mutex<Vec<Vec<String>>>,
     }
 
     impl UiEventListener for RecordingListener {
@@ -1444,7 +1488,10 @@ mod tests {
         fn on_warning(&self, message: String) {
             self.warnings.lock().unwrap().push(message);
         }
-        fn on_message_removed(&self, _msg_id: String) {}
+        fn on_messages_removed(&self, msg_ids: Vec<String>) {
+            self.removed.lock().unwrap().push(msg_ids);
+        }
+        fn on_events_lost(&self) {}
         fn on_chat_meta_changed(&self) {}
         fn on_upload_progress(&self, _hash: String, _device: String, _sent: u64, _total: u64) {}
         fn on_upload_ended(&self, _hash: String, _device: String, _completed: bool) {}
@@ -1769,6 +1816,23 @@ mod tests {
         assert_eq!((listed.msg_id == msg1.msg_id, listed.includes_here), (true, false));
         node.dismiss_deletion(listed.order_id).unwrap();
         node.send_text("otro".into()).unwrap();
+
+        // Several at once arrive as a single notice.
+        let ids: Vec<String> =
+            (0..3).map(|n| node.send_text(format!("lote {n}")).unwrap().msg_id).collect();
+        let here = DeletionScopeDto::Devices { ids: vec![node.local_info().device_id_hex] };
+        let done = node.delete_messages(ids.clone(), here.clone(), true).unwrap();
+        assert_eq!((done.count, done.here.len()), (3, 3));
+        assert_eq!(node.delete_messages(ids.clone(), here, true).unwrap().count, 0);
+        node.dismiss_answered_deletions().unwrap();
+        let told = || listener.removed.lock().unwrap().contains(&ids);
+        for _ in 0..100 {
+            if told() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(told());
 
         // Stop keeps redb open so list_messages still works, and start() is repeatable.
         node.stop();

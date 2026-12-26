@@ -213,6 +213,15 @@ impl TransferManager {
         Ok(changed)
     }
 
+    /// [`Self::set_cancelled`] for every file of a deletion.
+    pub fn cancel_all(&self, hashes: &[[u8; 32]]) -> Result<(), SyncError> {
+        self.storage.cancel_blobs(hashes)?;
+        if let Ok(mut guard) = self.cancelled.write() {
+            guard.extend(hashes);
+        }
+        Ok(())
+    }
+
     /// Returns `true` if asking `peer_id` for `blake3` again in this session is pointless.
     pub fn is_peer_unavailable(&self, blake3: &[u8; 32], peer_id: &DeviceId) -> bool {
         matches!(

@@ -6,6 +6,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.graphics.toArgb
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -46,7 +48,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.transferencialocal.ui.ChatActions
 import com.transferencialocal.ui.ChatScreen
 import com.transferencialocal.ui.InstallDialog
@@ -143,8 +149,13 @@ class MainActivity : ComponentActivity() {
                             dismissError = viewModel::dismissError,
                             setAppearance = viewModel.appearance::set,
                             sendClipboard = viewModel::sendClipboard,
-                            deleteMessage = viewModel::deleteMessage,
+                            select = viewModel::updateSelection,
+                            askDelete = viewModel::askDelete,
+                            confirmDelete = viewModel::confirmDelete,
+                            share = ::share,
+                            warn = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
                             forgetDeletion = viewModel::forgetDeletion,
+                            forgetDeletions = viewModel::forgetDeletions,
                             cancelTransfer = viewModel::cancelTransfer,
                             resend = viewModel::resend,
                             copyImage = { locator, name -> copyImage(this@MainActivity, locator, name) },
@@ -331,6 +342,50 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             Toast.makeText(this, "No se pudo abrir el enlace.", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** Offers other apps the chosen texts or files. */
+    private fun share(plan: SharePlan) {
+        lifecycleScope.launch {
+            val intent = when (plan) {
+                is SharePlan.Text -> Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, plan.text)
+                is SharePlan.Files -> {
+                    val uris = plan.locators.map(Uri::parse)
+                    val readable = withContext(Dispatchers.IO) {
+                        uris.all { uri ->
+                            runCatching { contentResolver.openFileDescriptor(uri, "r")?.close() != null }.getOrDefault(false)
+                        }
+                    }
+                    if (!readable) {
+                        val text = "No se puede compartir: algún archivo se movió, se borró o ya no hay permiso para leerlo."
+                        Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    shareFiles(uris, plan.mimeType)
+                }
+            }
+            val chooser = Intent.createChooser(intent, null)
+                // Not back to this same chat.
+                .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this@MainActivity, MainActivity::class.java)))
+            try {
+                startActivity(chooser)
+            } catch (_: Exception) {
+                Toast.makeText(this@MainActivity, "No se pudo compartir.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun shareFiles(uris: List<Uri>, mimeType: String): Intent {
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris.first())
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        }
+        // The permission to read covers what goes in the clip.
+        intent.clipData = ClipData.newRawUri(null, uris.first()).apply {
+            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+        }
+        return intent.setType(mimeType).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
     private fun openReceivedFile(localLocator: String, fileName: String, mimeType: String?) {

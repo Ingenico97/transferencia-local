@@ -340,3 +340,78 @@ fn unknown_outcomes_from_newer_versions_count_as_deleted() {
         assert_eq!(DeletionOutcome::from_code(code).code(), code);
     }
 }
+
+#[test]
+fn messages_with_the_same_file_deleted_together_leave_no_false_notice() {
+    let (pc, phone) = (Device::new(), Device::new());
+    pc.trust(&phone);
+    let ids: Vec<_> = (0..2).map(|_| pc.file().msg_id).collect();
+    pc.sync_to(&phone);
+    phone.has_blob("C:/recibidos/foto.png", true);
+
+    let issued = pc.storage.issue_deletions(&ids, DeletionScope::Everywhere, true, None).unwrap();
+    assert_eq!(issued.len(), 2);
+    assert!(issued.iter().all(|(_, a)| a.as_ref().unwrap().outcome == Some(DeletionOutcome::Deleted)));
+
+    let log = pc.storage.deletion_log().unwrap();
+    let (applied, _) = phone.storage.receive_deletions(&log).unwrap();
+    let outcomes: Vec<_> = applied.iter().map(|a| a.outcome).collect();
+    assert_eq!(outcomes, [Some(DeletionOutcome::Deleted), None]);
+    assert_eq!(applied[1].unused_blob, Some(HASH));
+    let tasks = phone.storage.file_tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "the file is deleted once");
+    assert!(!tasks[0].chosen_here, "with the strict rules");
+}
+
+#[test]
+fn a_file_still_used_by_a_message_that_stays_is_kept() {
+    let (pc, phone) = (Device::new(), Device::new());
+    pc.trust(&phone);
+    let ids: Vec<_> = (0..3).map(|_| pc.file().msg_id).collect();
+    pc.sync_to(&phone);
+    phone.has_blob("C:/recibidos/foto.png", true);
+    let me = DeletionScope::Devices(vec![phone.id]);
+    let issued = phone.storage.issue_deletions(&ids[..2], me.clone(), true, None).unwrap();
+    for (_, applied) in &issued {
+        let applied = applied.as_ref().unwrap();
+        assert_eq!((applied.outcome, applied.unused_blob), (Some(DeletionOutcome::KeptShared), None));
+    }
+    assert!(phone.storage.file_tasks().unwrap().is_empty());
+    // Repetidos y ya borrados no cuentan.
+    let again = [ids[0], ids[2], ids[2]];
+    assert_eq!(phone.storage.issue_deletions(&again, me, true, None).unwrap().len(), 1);
+    assert_eq!(phone.storage.file_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn a_batch_has_limits() {
+    let pc = Device::new();
+    let ids: Vec<_> = (0..2).map(|n| pc.text(&n.to_string()).msg_id).collect();
+    let chosen = Some("C:/recibidos/foto.png".to_string());
+    assert!(pc.storage.issue_deletions(&ids, DeletionScope::Everywhere, true, chosen).is_err());
+    let many = vec![[1; 16]; core_storage::MAX_DELETIONS_AT_ONCE + 1];
+    assert!(pc.storage.issue_deletions(&many, DeletionScope::Everywhere, false, None).is_err());
+    assert_eq!(pc.messages().len(), 2);
+}
+
+#[test]
+fn dismissing_all_keeps_the_ones_that_wait() {
+    let (pc, phone) = (Device::new(), Device::new());
+    pc.trust(&phone);
+    let ids: Vec<_> = (0..3).map(|_| pc.file().msg_id).collect();
+    pc.sync_to(&phone);
+    phone.has_blob("C:/recibidos/foto.png", true);
+    // El tercero sigue usando el archivo, así que los dos primeros dejan aviso.
+    pc.storage.issue_deletions(&ids[..2], DeletionScope::Everywhere, true, None).unwrap();
+    pc.sync_to(&phone);
+    phone.sync_to(&pc);
+    let waiting = pc.text("pendiente");
+    pc.delete(&waiting, DeletionScope::Everywhere, false);
+    let listed = || {
+        let all = pc.storage.deletion_statuses().unwrap();
+        all.iter().filter(|s| s.needs_attention()).count()
+    };
+    assert_eq!(listed(), 3);
+    assert_eq!(pc.storage.dismiss_answered_deletions().unwrap(), 2);
+    assert_eq!(listed(), 1);
+}

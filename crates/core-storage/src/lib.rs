@@ -15,7 +15,8 @@ pub use blob::{
 pub use db::Storage;
 pub use deletions::{
     validate_deletion_order, AppliedDeletion, DeletionLog, DeletionOrder, DeletionOutcome,
-    DeletionResult, DeletionScope, DeletionStatus, FileTask, MAX_DELETION_DEVICES,
+    DeletionResult, DeletionScope, DeletionStatus, FileTask, MAX_DELETIONS_AT_ONCE,
+    MAX_DELETION_DEVICES,
 };
 pub use error::StorageError;
 pub use sanitizer::{

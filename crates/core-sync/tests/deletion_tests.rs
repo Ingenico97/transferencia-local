@@ -341,3 +341,71 @@ async fn deleting_here_says_how_it_ended() {
     assert_eq!(delete(&phone, &second, here, true).await, Some(DeletionOutcome::FileDeleted));
     assert_eq!((count(&phone).await, count(&pc).await), (0, 2));
 }
+
+/// Everything `rx` has seen so far, failing if the channel overflowed.
+fn removals(rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Vec<usize> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut sizes = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(EngineEvent::MessagesRemoved { msg_ids }) => sizes.push(msg_ids.len()),
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(n)) => panic!("{n} events lost"),
+            Err(_) => return sizes,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_more_messages_than_events_fit_loses_none() {
+    let [pc, phone] = paired(["PC", "Celular"]).await;
+    let mut ids = Vec::new();
+    for n in 0..400 {
+        ids.push(pc.engine.send_text(format!("mensaje {n}")).await.unwrap().msg_id);
+    }
+    connect_paired_nodes(&pc, &phone).await;
+    let last = *ids.last().unwrap();
+    eventually("history received", async || {
+        phone.engine.storage().get_message(&last).unwrap().is_some()
+    })
+    .await;
+
+    let (mut pc_rx, mut phone_rx) = (pc.engine.subscribe(), phone.engine.subscribe());
+    let done = pc.engine.delete_messages(ids, DeletionScope::Everywhere, true).await.unwrap();
+    assert_eq!((done.count, done.here.len()), (400, 400));
+    gone(&phone).await;
+    eventually("every answer back", async || {
+        let meta = pc.engine.chat_meta().await.unwrap();
+        meta.deletions.len() == 400 && meta.deletions.iter().all(|d| !d.is_pending())
+    })
+    .await;
+    assert_eq!(count(&pc).await, 0);
+    assert_eq!(removals(&mut pc_rx), [400]);
+    assert_eq!(removals(&mut phone_rx), [400]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_deletes_received_files_and_keeps_edited_ones() {
+    let [pc, phone] = paired(["PC", "Celular"]).await;
+    connect_paired_nodes(&pc, &phone).await;
+    let (good, _) = share_file(&pc, &[&phone], 21).await;
+    // The same file sent twice.
+    let (twin, _) = share_file(&pc, &[&phone], 21).await;
+    let (edited, hash) = share_file(&pc, &[&phone], 22).await;
+    let path = phone.engine.get_blob(hash).await.unwrap().unwrap().local_locator;
+    let mut data = std::fs::read(&path).unwrap();
+    data[7] ^= 1;
+    std::fs::write(&path, data).unwrap();
+    eventually("all three there", async || count(&phone).await == 3).await;
+
+    let ids = vec![edited.msg_id, twin.msg_id, good.msg_id];
+    let done = phone.engine.delete_messages(ids, only(&[&phone]), true).await.unwrap();
+    let mut here = done.here;
+    here.sort_by_key(|o| o.code());
+    assert_eq!(
+        here,
+        [DeletionOutcome::Deleted, DeletionOutcome::FileDeleted, DeletionOutcome::KeptEdited]
+    );
+    assert_eq!((files_in(&phone), std::path::Path::new(&path).exists()), (1, true));
+    assert_eq!(count(&pc).await, 3);
+}

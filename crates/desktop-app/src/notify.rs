@@ -1,7 +1,7 @@
 //! Windows notifications for what arrives while the window is not in front, with buttons that
 //! work without opening it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -185,9 +185,11 @@ pub async fn watch(engine: LocalChatEngine, enabled: Arc<AtomicBool>) {
                 }
             }
             // What was deleted must not stay readable in a notification.
-            EngineEvent::MessageRemoved { msg_id } => {
-                expected.retain(|_, (_, _, id)| *id != msg_id);
-                remove(msg_id);
+            EngineEvent::MessagesRemoved { msg_ids } => {
+                let gone: HashSet<[u8; 16]> = msg_ids.into_iter().collect();
+                expected.retain(|_, (_, _, id)| !gone.contains(id));
+                // One call to Windows for each: not here, where events would pile up.
+                tokio::task::spawn_blocking(move || gone.into_iter().for_each(remove));
             }
             _ => {}
         }

@@ -86,6 +86,17 @@ val PasteIcon: ImageVector by lazy {
     ).build()
 }
 
+/** Material's "content copy", which is not in the basic set either. */
+val CopyIcon: ImageVector by lazy {
+    ImageVector.Builder("Copiar", 24.dp, 24.dp, 24f, 24f).addPath(
+        pathData = PathParser().parsePathString(
+            "M16,1L4,1c-1.1,0 -2,0.9 -2,2v14h2L4,3h12L16,1zM19,5L8,5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h11" +
+                "c1.1,0 2,-0.9 2,-2L21,7c0,-1.1 -0.9,-2 -2,-2zM19,21L8,21L8,7h11v14z"
+        ).toNodes(),
+        fill = SolidColor(Color.Black)
+    ).build()
+}
+
 /** Name of a device; [own] is this one. */
 @Composable
 fun RenameDialog(own: Boolean, initial: String, announced: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {

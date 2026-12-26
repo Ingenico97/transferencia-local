@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,11 +52,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,14 +93,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -108,8 +115,10 @@ import androidx.compose.ui.unit.sp
 import com.transferencialocal.ApkInstall
 import com.transferencialocal.Appearance
 import com.transferencialocal.ChatSearch
+import com.transferencialocal.ChatSelection
 import com.transferencialocal.ChatUiState
 import com.transferencialocal.DeleteDecision
+import com.transferencialocal.DeleteForm
 import com.transferencialocal.Deletion
 import com.transferencialocal.Delivery
 import com.transferencialocal.ImageLoader
@@ -117,6 +126,8 @@ import com.transferencialocal.ParsedMessage
 import com.transferencialocal.SearchFilter
 import com.transferencialocal.SearchHit
 import com.transferencialocal.SearchResults
+import com.transferencialocal.SelectionActions
+import com.transferencialocal.SharePlan
 import com.transferencialocal.ui.theme.LocalAppColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -153,8 +164,14 @@ class ChatActions(
     val dismissError: () -> Unit,
     val setAppearance: (Appearance) -> Unit,
     val sendClipboard: () -> Unit,
-    val deleteMessage: (msgId: String, decision: DeleteDecision) -> Unit,
+    val select: ((ChatSelection) -> ChatSelection) -> Unit,
+    /** Opens the dialog to delete, changes its options or, with `null`, closes it. */
+    val askDelete: (DeleteForm?) -> Unit,
+    val confirmDelete: (DeleteDecision) -> Unit,
+    val share: (SharePlan) -> Unit,
+    val warn: (String) -> Unit,
     val forgetDeletion: (orderId: String) -> Unit,
+    val forgetDeletions: () -> Unit,
     val cancelTransfer: (blake3Hex: String) -> Unit,
     /** Try again to get a message of ours, and its file, to the others. */
     val resend: (blake3Hex: String?) -> Unit,
@@ -195,7 +212,6 @@ fun ChatScreen(
 
     /** Message whose text can be selected inside its bubble. */
     var selectingId by rememberSaveable { mutableStateOf<String?>(null) }
-    var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
     var deletionsOpen by rememberSaveable { mutableStateOf(false) }
     val captions = remember(uiState.meta, uiState.peers) { Deletion.captions(uiState.meta, uiState::nameOf) }
 
@@ -231,6 +247,18 @@ fun ChatScreen(
         }
     }
     val latestShown by rememberUpdatedState(shown)
+
+    val selection = uiState.selection
+    /** What is chosen and on the list, from oldest to newest. */
+    val picked = remember(shown, selection) {
+        if (selection.isActive) shown.filter { it.msgId in selection.ids }.asReversed() else emptyList()
+    }
+    LaunchedEffect(shown) {
+        val ids = shown.mapTo(HashSet()) { it.msgId }
+        actions.select { it.keepOnly(ids) }
+    }
+    val focus = LocalFocusManager.current
+    LaunchedEffect(selection.isActive) { if (selection.isActive) focus.clearFocus() }
 
     LaunchedEffect(currentHit) {
         val index = latestShown.indexOfFirst { it.msgId == currentHit?.msgId }
@@ -276,6 +304,8 @@ fun ChatScreen(
     BackHandler(enabled = selectingId != null) { selectingId = null }
     BackHandler(enabled = settingsOpen) { settingsOpen = false }
     BackHandler(enabled = searchOpen && !settingsOpen) { closeSearch() }
+    // The last one goes first.
+    BackHandler(enabled = selection.isActive) { actions.select { ChatSelection() } }
 
     val onlineCount = uiState.peers.count { it.online }
     val peersLabel = when (uiState.peers.size) {
@@ -311,6 +341,22 @@ fun ChatScreen(
         }
 
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            if (picked.isNotEmpty()) {
+                SelectionBar(picked, parsed, actions) { selectingId = it }
+            } else if (!searchOpen) {
+                TopBar(
+                    uiState = uiState,
+                    onlineCount = onlineCount,
+                    showNames = wide,
+                    onDevices = actions.openDevices,
+                    onSearch = {
+                        searchOpen = true
+                        if (!wide) settingsOpen = false
+                    },
+                    onSettings = { settingsOpen = !settingsOpen }
+                )
+            }
+            // It stays while selecting: the filter still says what is on the list.
             if (searchOpen) {
                 SearchBar(
                     query = query,
@@ -325,18 +371,6 @@ fun ChatScreen(
                     },
                     onStep = { currentHit = ChatSearch.step(results.hits, currentHit, it) },
                     onClose = { closeSearch() }
-                )
-            } else {
-                TopBar(
-                    uiState = uiState,
-                    onlineCount = onlineCount,
-                    showNames = wide,
-                    onDevices = actions.openDevices,
-                    onSearch = {
-                        searchOpen = true
-                        if (!wide) settingsOpen = false
-                    },
-                    onSettings = { settingsOpen = !settingsOpen }
                 )
             }
             HorizontalDivider(color = colors.line)
@@ -397,9 +431,15 @@ fun ChatScreen(
                                             delivery = rememberDelivery(msg, uiState),
                                             cancelled = msg.blake3Hex != null &&
                                                 msg.blake3Hex in uiState.meta?.cancelled.orEmpty(),
+                                            choosing = selection.isActive,
+                                            chosen = msg.msgId in selection.ids,
+                                            onToggle = { actions.select { it.toggle(msg.msgId) } },
+                                            onLongPress = {
+                                                selectingId = null
+                                                actions.select { it.add(msg.msgId) }
+                                            },
                                             selecting = selectingId == msg.msgId,
-                                            onSelect = { on -> selectingId = if (on) msg.msgId else null },
-                                            onDelete = { deletingId = msg.msgId },
+                                            onSelectEnd = { selectingId = null },
                                             deletion = captions[msg.msgId],
                                             maxBubble = bubbleMax,
                                             scale = appearance.zoom / 100f,
@@ -489,15 +529,22 @@ fun ChatScreen(
         }
     }
 
-    // Gone if another device deletes it first.
-    uiState.messages.firstOrNull { it.msgId == deletingId }?.let { msg ->
-        DeleteDialog(msg, parsed(msg).fileName, uiState, onDismiss = { deletingId = null }) { decision ->
-            deletingId = null
-            actions.deleteMessage(msg.msgId, decision)
+    uiState.deleting?.let { form ->
+        val messages = uiState.messages.filter { it.msgId in form.ids }
+        if (messages.isNotEmpty()) {
+            DeleteDialog(
+                form = form,
+                messages = messages,
+                fileName = parsed(messages.first()).fileName,
+                uiState = uiState,
+                onChange = actions.askDelete,
+                onDismiss = { actions.askDelete(null) },
+                onDelete = actions.confirmDelete
+            )
         }
     }
     if (deletionsOpen) {
-        DeletionsDialog(uiState, onForget = actions.forgetDeletion) { deletionsOpen = false }
+        DeletionsDialog(uiState, onForget = actions.forgetDeletion, onForgetAll = actions.forgetDeletions) { deletionsOpen = false }
     }
 }
 
@@ -616,6 +663,109 @@ private fun TopBar(
         }
         IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, "Buscar", tint = colors.ink) }
         IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Ajustes", tint = colors.ink) }
+    }
+}
+
+/** Instead of the top bar while there are messages chosen. */
+@Composable
+private fun SelectionBar(
+    picked: List<MessageDto>,
+    parsed: (MessageDto) -> ParsedMessage,
+    actions: ChatActions,
+    onSelectText: (String) -> Unit
+) {
+    val colors = LocalAppColors.current
+    val context = LocalContext.current
+    val sharePlan = remember(picked) { SelectionActions.share(picked) }
+    fun leave() = actions.select { ChatSelection() }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).background(colors.other).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = ::leave) { Icon(Icons.Filled.Close, "Salir de la selección", tint = colors.ink) }
+        Text(
+            if (picked.size == 1) "1 seleccionado" else "${picked.size} seleccionados",
+            color = colors.ink,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+        )
+        if (sharePlan != null) {
+            IconButton(onClick = {
+                actions.share(sharePlan)
+                leave()
+            }) { Icon(Icons.Filled.Share, "Compartir", tint = colors.ink) }
+        }
+        IconButton(onClick = {
+            val text = SelectionActions.text(picked)
+            if (SelectionActions.fits(text, SelectionActions.MAX_COPY_BYTES)) {
+                copyText(context, text, if (picked.size == 1) "Copiado" else "${picked.size} mensajes copiados")
+                leave()
+            } else {
+                actions.warn("Es demasiado texto para copiarlo de una vez. Elige menos mensajes.")
+            }
+        }) { Icon(CopyIcon, "Copiar", tint = colors.ink) }
+        IconButton(onClick = {
+            if (picked.size > SelectionActions.MAX_DELETE) {
+                actions.warn("Se pueden borrar hasta ${SelectionActions.MAX_DELETE} mensajes a la vez.")
+            } else {
+                actions.askDelete(DeleteForm(picked.mapTo(LinkedHashSet()) { it.msgId }))
+            }
+        }) { Icon(Icons.Filled.Delete, "Borrar…", tint = colors.ink) }
+        picked.singleOrNull()?.let { msg -> SingleMenu(msg, parsed(msg), actions, ::leave, onSelectText) }
+    }
+}
+
+/** What only makes sense with one message. */
+@Composable
+private fun SingleMenu(
+    msg: MessageDto,
+    parsed: ParsedMessage,
+    actions: ChatActions,
+    onDone: () -> Unit,
+    onSelectText: (String) -> Unit
+) {
+    val links = parsed.links.take(3)
+    val name = parsed.fileName.orEmpty()
+    val isFile = msg.kind == MessageKindDto.ATTACHMENT
+    if (links.isEmpty() && !isFile && parsed.blocks.isEmpty()) return
+    var open by remember(msg.msgId) { mutableStateOf(false) }
+    val context = LocalContext.current
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Filled.MoreVert, "Más opciones", tint = LocalAppColors.current.ink)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            @Composable
+            fun Item(label: String, action: () -> Unit) = DropdownMenuItem(
+                text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                onClick = {
+                    open = false
+                    onDone()
+                    action()
+                }
+            )
+            for (link in links) {
+                // With several links, which one is which.
+                val which = if (links.size > 1) " de ${Uri.parse(link).host.orEmpty()}" else ""
+                Item("Abrir enlace$which") { actions.openUrl(link) }
+                Item("Copiar enlace$which") { copyText(context, link, "Enlace copiado") }
+            }
+            val locator = msg.localLocator?.takeIf { msg.blobState is BlobStateDto.Available && it.isNotBlank() }
+            if (ApkInstall.isOffered(msg)) {
+                Item("Instalar") { actions.installApk(msg.msgId) }
+            } else if (locator != null) {
+                // An app sent from here is not installed from here.
+                if (!ApkInstall.isApk(msg)) Item("Abrir") { actions.openFile(locator, name, msg.mimeType) }
+                if (ImageLoader.looksLikeImage(name, msg.sizeBytes)) {
+                    Item("Copiar imagen") { actions.copyImage(locator, name) }
+                }
+            }
+            if (isFile) Item("Copiar nombre") { copyText(context, name, "Copiado") }
+            if (parsed.blocks.isNotEmpty()) Item("Seleccionar texto") { onSelectText(msg.msgId) }
+        }
     }
 }
 
@@ -896,9 +1046,14 @@ private fun MessageBubble(
     sender: String?,
     delivery: Delivery,
     cancelled: Boolean,
+    /** Several messages are being chosen: a tap anywhere on the row is for that. */
+    choosing: Boolean,
+    chosen: Boolean,
+    onToggle: () -> Unit,
+    onLongPress: () -> Unit,
+    /** Its text is being selected. */
     selecting: Boolean,
-    onSelect: (Boolean) -> Unit,
-    onDelete: () -> Unit,
+    onSelectEnd: () -> Unit,
     /** How the deletion ordered on other devices goes. */
     deletion: String?,
     maxBubble: Dp,
@@ -914,27 +1069,27 @@ private fun MessageBubble(
 ) {
     val colors = LocalAppColors.current
     val isText = msg.kind == MessageKindDto.TEXT
-    var menu by remember { mutableStateOf(false) }
-    val copy = rememberCopy(if (isText) msg.text.orEmpty() else parsed.fileName.orEmpty(), "Copiado")
     // A match inside the hidden part must be visible.
     val short = parsed.preview?.takeIf { highlight.needle.isEmpty() || parsed.countHits(highlight.needle) == 0 }
 
     Box(Modifier.fillMaxWidth(), contentAlignment = if (msg.isLocal) Alignment.CenterEnd else Alignment.CenterStart) {
-        // The menu opens next to the bubble, not at the edge of the screen.
-        Box {
+        Box(
+            // Nor from a keyboard or a screen reader can anything inside be used meanwhile.
+            if (choosing) Modifier.focusProperties { canFocus = false }.clearAndSetSemantics {} else Modifier
+        ) {
             Column(
                 Modifier
                     .widthIn(max = maxBubble)
                     .clip(RoundedCornerShape(16.dp))
                     .background(if (msg.isLocal) colors.mine else colors.other)
-                    .longPressFirst(enabled = !selecting) { menu = true }
+                    .longPressFirst(enabled = !selecting, onLongPress)
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         // The long press belongs to the selection.
                         enabled = !selecting,
-                        onLongClickLabel = "Opciones del mensaje",
-                        onLongClick = { menu = true },
+                        onLongClickLabel = "Seleccionar mensaje",
+                        onLongClick = onLongPress,
                         onClick = {}
                     )
                     .padding(horizontal = 13.dp, vertical = 9.dp),
@@ -950,12 +1105,12 @@ private fun MessageBubble(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.combinedClickable(
                             onClickLabel = "Cambiar el nombre de este equipo",
-                            onLongClick = { menu = true }
+                            onLongClick = onLongPress
                         ) { actions.rename(msg.originDeviceHex) }
                     )
                 }
                 if (!isText) {
-                    Attachment(msg, parsed.fileName.orEmpty(), scale, highlight, downloadError, anyPeerOnline, cancelled, delivery, images, actions, { menu = true }, onOpenImage)
+                    Attachment(msg, parsed.fileName.orEmpty(), scale, highlight, downloadError, anyPeerOnline, cancelled, delivery, images, actions, onLongPress, onOpenImage)
                 }
                 val before = remember(parsed, highlight.needle) {
                     parsed.fileName?.let { ChatSearch.find(it, highlight.needle).size } ?: 0
@@ -964,7 +1119,7 @@ private fun MessageBubble(
                     SelectionContainer {
                         MessageBlocks(parsed.blocks, scale, highlight, before, actions.openUrl)
                     }
-                    SmallLink("Terminar selección", { onSelect(false) })
+                    SmallLink("Terminar selección", onSelectEnd)
                 } else {
                     MessageBlocks(short ?: parsed.blocks, scale, highlight, before, actions.openUrl)
                 }
@@ -987,39 +1142,18 @@ private fun MessageBubble(
                     )
                 }
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                @Composable
-                fun Item(label: String, action: () -> Unit) = DropdownMenuItem(
-                    text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        menu = false
-                        action()
-                    }
-                )
-                val context = LocalContext.current
-                val links = parsed.links.take(3)
-                for (link in links) {
-                    // With several links, which one is which.
-                    val which = if (links.size > 1) " de ${Uri.parse(link).host.orEmpty()}" else ""
-                    Item("Abrir enlace$which") { actions.openUrl(link) }
-                    Item("Copiar enlace$which") { copyText(context, link, "Enlace copiado") }
-                }
-                val locator = msg.localLocator?.takeIf { msg.blobState is BlobStateDto.Available && it.isNotBlank() }
-                if (ApkInstall.isOffered(msg)) {
-                    Item("Instalar") { actions.installApk(msg.msgId) }
-                } else if (locator != null) {
-                    // An app sent from here is not installed from here.
-                    if (!ApkInstall.isApk(msg)) {
-                        Item("Abrir") { actions.openFile(locator, parsed.fileName.orEmpty(), msg.mimeType) }
-                    }
-                    if (ImageLoader.looksLikeImage(parsed.fileName.orEmpty(), msg.sizeBytes)) {
-                        Item("Copiar imagen") { actions.copyImage(locator, parsed.fileName.orEmpty()) }
-                    }
-                }
-                Item(if (isText) "Copiar mensaje" else "Copiar nombre", copy)
-                if (parsed.blocks.isNotEmpty()) Item("Seleccionar texto") { onSelect(true) }
-                Item("Borrar…", onDelete)
-            }
+        }
+        if (choosing) {
+            // Over everything, so a tap never reaches a link, a picture or a button.
+            val label = parsed.fileName ?: msg.text.orEmpty().take(120)
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (chosen) colors.accent.copy(alpha = 0.22f) else Color.Transparent)
+                    .toggleable(chosen, role = Role.Checkbox) { onToggle() }
+                    .semantics { contentDescription = label }
+            )
         }
     }
 }

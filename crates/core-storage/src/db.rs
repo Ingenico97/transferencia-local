@@ -522,7 +522,7 @@ impl Storage {
     ) -> Result<Option<(MessageRecord, Option<LocalBlobEntry>)>, StorageError> {
         let write_txn = self.db.begin_write()?;
         let _ = deletions::take_missing(&write_txn, msg_id)?;
-        let Some(erased) = deletions::erase(&write_txn, msg_id)? else {
+        let Some(erased) = deletions::erase(&write_txn, &[*msg_id])?.pop().flatten() else {
             return Ok(None);
         };
         write_txn.commit()?;
@@ -557,6 +557,19 @@ impl Storage {
             .is_none();
         write_txn.commit()?;
         Ok(new)
+    }
+
+    /// Marca varios archivos como cancelados en este equipo.
+    pub fn cancel_blobs(&self, hashes: &[[u8; 32]]) -> Result<(), StorageError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CANCELLED_BLOBS_TABLE)?;
+            for hash in hashes {
+                table.insert(hash, &())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 
     /// Marca o desmarca un archivo como cancelado en este equipo. `true` si cambió.

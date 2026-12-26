@@ -234,9 +234,9 @@ pub enum EngineEvent {
     ActiveTransferCountChanged {
         count: u32,
     },
-    /// A message was deleted on this device, by the person or by an order from another one.
-    MessageRemoved {
-        msg_id: [u8; 16],
+    /// Messages deleted on this device at once, by the person or by orders from another one.
+    MessagesRemoved {
+        msg_ids: Vec<[u8; 16]>,
     },
     /// Something in [`ChatMeta`] changed: deliveries, cancellations, deletions or nicknames.
     ChatMetaChanged,
@@ -254,6 +254,15 @@ pub enum EngineEvent {
     Warning {
         message: String,
     },
+}
+
+/// How deleting several messages at once ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchDeletion {
+    /// Messages ordered deleted; the ones already gone do not count.
+    pub count: usize,
+    /// What happened on this device with each one, if it was included.
+    pub here: Vec<DeletionOutcome>,
 }
 
 /// Bounded capacity of each authenticated peer's outbound control message channel.
@@ -958,29 +967,67 @@ impl LocalChatEngine {
         delete_files: bool,
         chosen_file: Option<String>,
     ) -> Result<Option<DeletionOutcome>, SyncError> {
+        let done = self.delete_all(vec![msg_id], scope, delete_files, chosen_file).await?;
+        Ok(done.here.first().copied())
+    }
+
+    /// [`Self::delete_message`] for several messages at once, always with the strict rules about
+    /// files: only what this app received and nobody edited, never asking anything.
+    pub async fn delete_messages(
+        &self,
+        msg_ids: Vec<[u8; 16]>,
+        scope: DeletionScope,
+        delete_files: bool,
+    ) -> Result<BatchDeletion, SyncError> {
+        self.delete_all(msg_ids, scope, delete_files, None).await
+    }
+
+    async fn delete_all(
+        &self,
+        msg_ids: Vec<[u8; 16]>,
+        scope: DeletionScope,
+        delete_files: bool,
+        chosen_file: Option<String>,
+    ) -> Result<BatchDeletion, SyncError> {
         let core = &self.core;
         let storage = Arc::clone(&core.storage);
         let issued = tokio::task::spawn_blocking(move || {
-            storage.issue_deletion(&msg_id, scope, delete_files, chosen_file)
+            storage.issue_deletions(&msg_ids, scope, delete_files, chosen_file)
         })
         .await
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
-        let Some((_, applied)) = issued else {
-            return Ok(None);
-        };
+        let count = issued.len();
+        if count == 0 {
+            return Ok(BatchDeletion::default());
+        }
         let _ = core.events_tx.send(EngineEvent::ChatMetaChanged);
         core.wake_deletions().await;
-        let Some(applied) = applied else {
-            return Ok(None);
-        };
-        core.after_deletion(&applied).await?;
-        if applied.outcome.is_some() {
-            return Ok(applied.outcome);
+        let applied: Vec<AppliedDeletion> = issued.into_iter().filter_map(|(_, a)| a).collect();
+        core.after_deletions(&applied).await?;
+        if applied.iter().any(|a| a.outcome.is_none()) {
+            core.run_file_deletions().await;
         }
-        core.run_file_deletions().await;
-        let ended = core.file_deletions.lock().await.remove(&applied.order_id);
-        // Without an answer, saving the result failed and it will be tried again on opening.
-        Ok(ended.or(Some(DeletionOutcome::FileFailed)))
+        let mut ended = core.file_deletions.lock().await;
+        let here = applied
+            .iter()
+            .map(|a| {
+                // Without an answer, saving the result failed and it will be tried again on opening.
+                a.outcome
+                    .or_else(|| ended.remove(&a.order_id))
+                    .unwrap_or(DeletionOutcome::FileFailed)
+            })
+            .collect();
+        Ok(BatchDeletion { count, here })
+    }
+
+    /// Stop listing every answered deletion; the ones waiting for a device stay.
+    pub async fn dismiss_answered_deletions(&self) -> Result<(), SyncError> {
+        let storage = Arc::clone(&self.core.storage);
+        tokio::task::spawn_blocking(move || storage.dismiss_answered_deletions())
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        let _ = self.core.events_tx.send(EngineEvent::ChatMetaChanged);
+        Ok(())
     }
 
     /// Stop listing an answered deletion of [`ChatMeta::deletions`].
@@ -1434,26 +1481,44 @@ impl EngineCore {
 
     async fn stop_transfers(&self, blake3: [u8; 32]) -> Result<(), SyncError> {
         self.set_cancelled(blake3, true).await?;
-        self.pending_attachments.lock().await.remove(&blake3);
-        // A task without its slot ends by itself.
-        if let Some(slot) = self.downloads.lock().await.remove(&blake3) {
-            slot.notify.notify_one();
-        }
+        self.forget_transfer(&blake3).await;
         Ok(())
     }
 
-    /// Finish what the database cannot do when a message is deleted here.
-    async fn after_deletion(&self, applied: &AppliedDeletion) -> Result<(), SyncError> {
-        if let Some(blake3) = applied.unused_blob {
-            self.stop_transfers(blake3).await?;
-            let part = self.config.staging_dir.join(part_file_name(&blake3));
-            let _ = tokio::task::spawn_blocking(move || fs::remove_file(part)).await;
+    async fn forget_transfer(&self, blake3: &[u8; 32]) {
+        self.pending_attachments.lock().await.remove(blake3);
+        // A task without its slot ends by itself.
+        if let Some(slot) = self.downloads.lock().await.remove(blake3) {
+            slot.notify.notify_one();
         }
-        if applied.was_visible {
-            let _ = self.events_tx.send(EngineEvent::MessageRemoved {
-                msg_id: applied.msg_id,
-            });
+    }
+
+    /// Finish what the database cannot do when messages are deleted here. Everything goes in one
+    /// event: one for each message would overflow the channel.
+    async fn after_deletions(&self, applied: &[AppliedDeletion]) -> Result<(), SyncError> {
+        let msg_ids: Vec<_> = applied.iter().filter(|a| a.was_visible).map(|a| a.msg_id).collect();
+        let unused: Vec<[u8; 32]> = applied.iter().filter_map(|a| a.unused_blob).collect();
+        if !msg_ids.is_empty() {
+            let _ = self.events_tx.send(EngineEvent::MessagesRemoved { msg_ids });
         }
+        if unused.is_empty() {
+            return Ok(());
+        }
+        let transfer = Arc::clone(&self.transfer);
+        let hashes = unused.clone();
+        tokio::task::spawn_blocking(move || transfer.cancel_all(&hashes))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        for blake3 in &unused {
+            self.forget_transfer(blake3).await;
+        }
+        let staging = self.config.staging_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for blake3 in &unused {
+                let _ = fs::remove_file(staging.join(part_file_name(blake3)));
+            }
+        })
+        .await;
         Ok(())
     }
 
@@ -1527,7 +1592,7 @@ impl EngineCore {
         .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
 
         // Not held while sending: the reader needs it, and the peer may be waiting for us to read.
-        let (orders, results, ask) = {
+        let (mut orders, results, ask) = {
             let mut known = known.lock().await;
             let orders: Vec<_> = log
                 .orders
@@ -1548,10 +1613,24 @@ impl EngineCore {
                 .collect();
             (orders, results, ask)
         };
-        // Orders first: a result means nothing without its order.
-        for part in orders.chunks(MAX_DELETIONS_PER_FRAME) {
+        // Orders first: a result means nothing without its order. The ones given together travel in
+        // the same frame, because they are obeyed together.
+        orders.sort_by_key(|o| (o.created_at_ms, o.issuer, o.order_id));
+        let mut frame: Vec<core_storage::DeletionOrder> = Vec::new();
+        for batch in orders.chunk_by(|a, b| (a.created_at_ms, a.issuer) == (b.created_at_ms, b.issuer)) {
+            for part in batch.chunks(MAX_DELETIONS_PER_FRAME) {
+                if frame.len() + part.len() > MAX_DELETIONS_PER_FRAME {
+                    let orders = std::mem::take(&mut frame);
+                    let _ = control_tx
+                        .send(ControlMessage::Deletions { orders, results: Vec::new() })
+                        .await;
+                }
+                frame.extend_from_slice(part);
+            }
+        }
+        if !frame.is_empty() {
             let _ = control_tx
-                .send(ControlMessage::Deletions { orders: part.to_vec(), results: Vec::new() })
+                .send(ControlMessage::Deletions { orders: frame, results: Vec::new() })
                 .await;
         }
         for part in results.chunks(MAX_DELETIONS_PER_FRAME) {
@@ -1574,9 +1653,7 @@ impl EngineCore {
             tokio::task::spawn_blocking(move || storage.receive_deletions(&log))
                 .await
                 .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
-        for deletion in &applied {
-            self.after_deletion(deletion).await?;
-        }
+        self.after_deletions(&applied).await?;
         if applied.iter().any(|d| d.outcome.is_none()) {
             // A big file takes a while to check: the conversation goes on meanwhile.
             let core = Arc::clone(self);

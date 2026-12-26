@@ -22,6 +22,9 @@ use crate::types::{
 type Id = [u8; 16];
 type Hash = [u8; 32];
 
+/// Mensajes que se pueden borrar de una vez: los que caben en una trama de `localchat/3`.
+pub const MAX_DELETIONS_AT_ONCE: usize = 1_024;
+
 /// `(msg_id, order_id)` -> orden.
 const ORDERS_TABLE: TableDefinition<(Id, Id), &[u8]> = TableDefinition::new("deletion_orders");
 /// `order_id` -> `msg_id`.
@@ -289,51 +292,81 @@ pub(crate) fn deleted_mark(record: &MessageRecord) -> MessageRecord {
     }
 }
 
+/// Qué queda del archivo de un mensaje borrado.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileUse {
+    NoFile,
+    /// Otro mensaje que sigue aquí lo usa.
+    Shared,
+    /// También era de otro mensaje borrado a la vez, que responde por él.
+    Sibling,
+    /// Ya nadie lo usa.
+    Unused(Hash),
+}
+
 /// Lo que había al borrar un mensaje.
 pub(crate) struct Erased {
     pub record: MessageRecord,
     /// Entrada olvidada, si nadie más usa el archivo.
     pub blob: Option<LocalBlobEntry>,
-    /// Ningún otro mensaje usa el archivo.
-    pub unused: Option<Hash>,
+    pub file: FileUse,
 }
 
-/// Cambia el mensaje por la marca de borrado y olvida su archivo si nadie más lo usa. `None` si no
-/// existe o ya estaba borrado.
-pub(crate) fn erase(txn: &WriteTransaction, msg_id: &Id) -> Result<Option<Erased>, StorageError> {
+/// Cambia cada mensaje por la marca de borrado y olvida los archivos que ya nadie usa. En el lugar
+/// de los que no existen o ya estaban borrados hay `None`.
+pub(crate) fn erase(txn: &WriteTransaction, ids: &[Id]) -> Result<Vec<Option<Erased>>, StorageError> {
     let mut messages = txn.open_table(MESSAGES_TABLE)?;
-    let Some(bytes) = messages.get(msg_id)?.map(|v| v.value().to_vec()) else {
-        return Ok(None);
-    };
-    let old: MessageRecord = decode_postcard_exact(&bytes)?;
-    if old.is_deleted() {
-        return Ok(None);
+    let mut out = Vec::with_capacity(ids.len());
+    // El último mensaje de cada archivo es el que responde por él.
+    let mut last: BTreeMap<Hash, usize> = BTreeMap::new();
+    for (at, msg_id) in ids.iter().enumerate() {
+        let bytes = messages.get(msg_id)?.map(|v| v.value().to_vec());
+        let old: Option<MessageRecord> = bytes.map(|b| decode_postcard_exact(&b)).transpose()?;
+        let Some(record) = old.filter(|r| !r.is_deleted()) else {
+            out.push(None);
+            continue;
+        };
+        messages.insert(msg_id, encode_postcard(&deleted_mark(&record))?.as_slice())?;
+        if let MessageBody::Attachment(meta) = &record.body {
+            last.insert(meta.blake3, at);
+        }
+        out.push(Some(Erased { record, blob: None, file: FileUse::NoFile }));
     }
-    messages.insert(msg_id, encode_postcard(&deleted_mark(&old))?.as_slice())?;
+    if last.is_empty() {
+        return Ok(out);
+    }
 
-    let (mut blob, mut unused) = (None, None);
-    if let MessageBody::Attachment(meta) = &old.body {
-        let mut used = false;
-        for item in messages.iter()? {
-            let record: MessageRecord = decode_postcard_exact(item?.1.value())?;
-            if matches!(&record.body, MessageBody::Attachment(m) if m.blake3 == meta.blake3) {
-                used = true;
-                break;
+    let mut used: BTreeSet<Hash> = BTreeSet::new();
+    for item in messages.iter()? {
+        let record: MessageRecord = decode_postcard_exact(item?.1.value())?;
+        if let MessageBody::Attachment(meta) = &record.body {
+            if last.contains_key(&meta.blake3) {
+                used.insert(meta.blake3);
             }
         }
-        if !used {
-            unused = Some(meta.blake3);
-            blob = match txn.open_table(BLOBS_TABLE)?.remove(&meta.blake3)? {
+    }
+    let mut blobs = txn.open_table(BLOBS_TABLE)?;
+    let mut receipts = txn.open_table(BLOB_RECEIPTS_TABLE)?;
+    for (at, erased) in out.iter_mut().enumerate() {
+        let Some(erased) = erased else { continue };
+        let MessageBody::Attachment(meta) = &erased.record.body else {
+            continue;
+        };
+        let hash = meta.blake3;
+        erased.file = if used.contains(&hash) {
+            FileUse::Shared
+        } else if last.get(&hash) != Some(&at) {
+            FileUse::Sibling
+        } else {
+            erased.blob = match blobs.remove(&hash)? {
                 Some(v) => Some(decode_postcard_exact(v.value())?),
                 None => None,
             };
-            txn.open_table(BLOB_RECEIPTS_TABLE)?.retain_in(
-                (meta.blake3, [0u8; 16])..=(meta.blake3, [0xff; 16]),
-                |_, _| false,
-            )?;
-        }
+            receipts.retain_in((hash, [0u8; 16])..=(hash, [0xff; 16]), |_, _| false)?;
+            FileUse::Unused(hash)
+        };
     }
-    Ok(Some(Erased { record: old, blob, unused }))
+    Ok(out)
 }
 
 fn store_result(
@@ -351,42 +384,49 @@ fn store_result(
     Ok(())
 }
 
-/// Cumple `order` en este equipo. `chosen_file` es el archivo que la persona aceptó borrar aquí;
-/// sin él solo se borra lo que consta como recibido.
+/// Cumple en este equipo órdenes dadas a la vez. `chosen_file` es el archivo que la persona aceptó
+/// borrar aquí; sin él solo se borra lo que consta como recibido.
 fn apply(
     txn: &WriteTransaction,
-    order: &DeletionOrder,
+    orders: &[&DeletionOrder],
     me: &DeviceId,
-    chosen_file: Option<String>,
-) -> Result<AppliedDeletion, StorageError> {
-    let was_missing = take_missing(txn, &order.msg_id)?;
-    let mut applied = AppliedDeletion {
-        order_id: order.order_id,
-        msg_id: order.msg_id,
-        was_visible: false,
-        unused_blob: None,
-        outcome: Some(DeletionOutcome::Deleted),
-    };
-    match erase(txn, &order.msg_id)? {
-        None => {
-            // La orden puede llegar antes que el mensaje: `insert_remote_message` la respeta.
-            let known = txn.open_table(MESSAGES_TABLE)?.get(&order.msg_id)?.is_some();
-            if known && !was_missing {
-                applied.outcome = Some(DeletionOutcome::AlreadyDeleted);
+    chosen_file: Option<&str>,
+) -> Result<Vec<AppliedDeletion>, StorageError> {
+    let ids: Vec<Id> = orders.iter().map(|o| o.msg_id).collect();
+    let mut out = Vec::with_capacity(orders.len());
+    for (order, erased) in orders.iter().zip(erase(txn, &ids)?) {
+        let was_missing = take_missing(txn, &order.msg_id)?;
+        let mut applied = AppliedDeletion {
+            order_id: order.order_id,
+            msg_id: order.msg_id,
+            was_visible: false,
+            unused_blob: None,
+            outcome: Some(DeletionOutcome::Deleted),
+        };
+        match erased {
+            None => {
+                // La orden puede llegar antes que el mensaje: `insert_remote_message` la respeta.
+                let known = txn.open_table(MESSAGES_TABLE)?.get(&order.msg_id)?.is_some();
+                if known && !was_missing {
+                    applied.outcome = Some(DeletionOutcome::AlreadyDeleted);
+                }
+            }
+            Some(erased) => {
+                applied.was_visible = true;
+                if let FileUse::Unused(hash) = erased.file {
+                    applied.unused_blob = Some(hash);
+                }
+                if order.delete_files {
+                    applied.outcome = file_outcome(txn, order, me, &erased, chosen_file)?;
+                }
             }
         }
-        Some(erased) => {
-            applied.was_visible = true;
-            applied.unused_blob = erased.unused;
-            if order.delete_files {
-                applied.outcome = file_outcome(txn, order, me, &erased, chosen_file)?;
-            }
+        if let Some(outcome) = applied.outcome {
+            store_result(txn, &order.order_id, me, outcome)?;
         }
+        out.push(applied);
     }
-    if let Some(outcome) = applied.outcome {
-        store_result(txn, &order.order_id, me, outcome)?;
-    }
-    Ok(applied)
+    Ok(out)
 }
 
 /// Decide qué pasa con el archivo; `None` si queda encargado en [`FILE_TASKS_TABLE`].
@@ -395,20 +435,22 @@ fn file_outcome(
     order: &DeletionOrder,
     me: &DeviceId,
     erased: &Erased,
-    chosen_file: Option<String>,
+    chosen_file: Option<&str>,
 ) -> Result<Option<DeletionOutcome>, StorageError> {
     let MessageBody::Attachment(meta) = &erased.record.body else {
         return Ok(Some(DeletionOutcome::Deleted));
     };
-    if erased.unused.is_none() {
-        return Ok(Some(DeletionOutcome::KeptShared));
+    match erased.file {
+        FileUse::Shared => return Ok(Some(DeletionOutcome::KeptShared)),
+        FileUse::NoFile | FileUse::Sibling => return Ok(Some(DeletionOutcome::Deleted)),
+        FileUse::Unused(_) => {}
     }
     let chosen_here = chosen_file.is_some();
     let received = txn
         .open_table(RECEIVED_FILES_TABLE)?
         .get(&meta.blake3)?
         .map(|v| v.value().to_owned());
-    let Some(locator) = chosen_file.or(received) else {
+    let Some(locator) = chosen_file.map(str::to_owned).or(received) else {
         let has_file = erased.blob.as_ref().is_some_and(|b| b.state == BlobState::Available);
         return Ok(Some(if !has_file {
             DeletionOutcome::Deleted
@@ -440,37 +482,67 @@ impl Storage {
         delete_files: bool,
         chosen_file: Option<String>,
     ) -> Result<Option<(DeletionOrder, Option<AppliedDeletion>)>, StorageError> {
+        Ok(self.issue_deletions(&[*msg_id], scope, delete_files, chosen_file)?.pop())
+    }
+
+    /// Como [`Self::issue_deletion`], con varios mensajes en una sola transacción. Los que ya no
+    /// están no aparecen en la respuesta. `chosen_file` solo sirve con un mensaje.
+    #[allow(clippy::type_complexity)]
+    pub fn issue_deletions(
+        &self,
+        msg_ids: &[Id],
+        scope: DeletionScope,
+        delete_files: bool,
+        chosen_file: Option<String>,
+    ) -> Result<Vec<(DeletionOrder, Option<AppliedDeletion>)>, StorageError> {
         if let DeletionScope::Devices(ids) = &scope {
             if ids.is_empty() || ids.len() > MAX_DELETION_DEVICES {
                 return Err(StorageError::InvalidInput("no devices to delete from".into()));
             }
         }
-        let me = self.device_id()?;
-        let Some(record) = self.get_message(msg_id)?.filter(|r| !r.is_deleted()) else {
-            return Ok(None);
-        };
-        let order = DeletionOrder {
-            order_id: Uuid::now_v7().into_bytes(),
-            issuer: me,
-            created_at_ms: now_unix_ms(),
-            msg_id: *msg_id,
-            scope,
-            delete_files,
-            was_attachment: matches!(record.body, MessageBody::Attachment(_)),
-            message_at_ms: record.created_at_ms,
-        };
-        let only_here = order.scope == DeletionScope::Devices(vec![me]);
-        let txn = self.db.begin_write()?;
-        if !only_here {
-            insert_order(&txn, &order)?;
+        if msg_ids.len() > MAX_DELETIONS_AT_ONCE {
+            return Err(StorageError::InvalidInput(format!(
+                "se pueden borrar hasta {MAX_DELETIONS_AT_ONCE} mensajes a la vez"
+            )));
         }
-        let applied = if order.scope.includes(&me) {
-            Some(apply(&txn, &order, &me, chosen_file)?)
+        if chosen_file.is_some() && msg_ids.len() != 1 {
+            return Err(StorageError::InvalidInput("a chosen file needs a single message".into()));
+        }
+        let me = self.device_id()?;
+        let created_at_ms = now_unix_ms();
+        let mut orders = Vec::new();
+        for msg_id in msg_ids.iter().collect::<BTreeSet<_>>() {
+            let Some(record) = self.get_message(msg_id)?.filter(|r| !r.is_deleted()) else {
+                continue;
+            };
+            orders.push(DeletionOrder {
+                order_id: Uuid::now_v7().into_bytes(),
+                issuer: me,
+                created_at_ms,
+                msg_id: *msg_id,
+                scope: scope.clone(),
+                delete_files,
+                was_attachment: matches!(record.body, MessageBody::Attachment(_)),
+                message_at_ms: record.created_at_ms,
+            });
+        }
+        if orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_write()?;
+        if scope != DeletionScope::Devices(vec![me]) {
+            for order in &orders {
+                insert_order(&txn, order)?;
+            }
+        }
+        let applied = if scope.includes(&me) {
+            let all: Vec<&DeletionOrder> = orders.iter().collect();
+            apply(&txn, &all, &me, chosen_file.as_deref())?.into_iter().map(Some).collect()
         } else {
-            None
+            vec![None; orders.len()]
         };
         txn.commit()?;
-        Ok(Some((order, applied)))
+        Ok(orders.into_iter().zip(applied).collect())
     }
 
     /// Guarda lo que otro equipo sabe y cumple aquí las órdenes nuevas. El segundo valor dice si
@@ -483,6 +555,8 @@ impl Storage {
         let mut applied = Vec::new();
         let mut changed = false;
         let txn = self.db.begin_write()?;
+        // Las órdenes de una misma selección llevan la misma fecha y se cumplen juntas.
+        let mut batches: BTreeMap<(u64, DeviceId), Vec<&DeletionOrder>> = BTreeMap::new();
         for order in &log.orders {
             // Un equipo revocado ya no manda aquí.
             if txn.open_table(REVOKED_PEERS_TABLE)?.get(&order.issuer)?.is_some()
@@ -492,8 +566,11 @@ impl Storage {
             }
             changed = true;
             if order.scope.includes(&me) {
-                applied.push(apply(&txn, order, &me, None)?);
+                batches.entry((order.created_at_ms, order.issuer)).or_default().push(order);
             }
+        }
+        for orders in batches.values() {
+            applied.extend(apply(&txn, orders, &me, None)?);
         }
         for result in &log.results {
             // Lo que pasó en este equipo solo lo dice este equipo.
@@ -578,6 +655,25 @@ impl Storage {
         }
         out.sort_by_key(|s| std::cmp::Reverse((s.order.created_at_ms, s.order.order_id)));
         Ok(out)
+    }
+
+    /// Quita de la lista todas las ya respondidas; las que esperan a un equipo siguen.
+    pub fn dismiss_answered_deletions(&self) -> Result<usize, StorageError> {
+        let answered: Vec<Id> = self
+            .deletion_statuses()?
+            .iter()
+            .filter(|s| !s.is_pending() && s.needs_attention())
+            .map(|s| s.order.order_id)
+            .collect();
+        let txn = self.db.begin_write()?;
+        {
+            let mut dismissed = txn.open_table(DISMISSED_TABLE)?;
+            for id in &answered {
+                dismissed.insert(id, &())?;
+            }
+        }
+        txn.commit()?;
+        Ok(answered.len())
     }
 
     /// Quita de la lista una orden ya respondida.

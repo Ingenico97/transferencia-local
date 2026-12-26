@@ -33,7 +33,7 @@ pub use protocol::{
     ERR_UNSUPPORTED_VERSION,
 };
 pub use sync_engine::{
-    BlobReader, BlobSink, EngineConfig, EngineEvent, LocalChatEngine, LocalInfo, PeerInfo,
+    BatchDeletion, BlobReader, BlobSink, EngineConfig, EngineEvent, LocalChatEngine, LocalInfo, PeerInfo,
 };
 pub use tls::{
     build_pairing_manual_client_config, build_pairing_qr_client_config,

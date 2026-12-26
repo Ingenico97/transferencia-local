@@ -32,7 +32,7 @@ pub(crate) const BLOBS_TABLE: TableDefinition<[u8; 32], &[u8]> = TableDefinition
 const PEER_ACKS_TABLE: TableDefinition<DeviceId, u64> = TableDefinition::new("peer_acks");
 pub(crate) const BLOB_RECEIPTS_TABLE: TableDefinition<([u8; 32], DeviceId), ()> =
     TableDefinition::new("blob_receipts");
-const CANCELLED_BLOBS_TABLE: TableDefinition<[u8; 32], ()> = TableDefinition::new("cancelled_blobs");
+pub(crate) const CANCELLED_BLOBS_TABLE: TableDefinition<[u8; 32], ()> = TableDefinition::new("cancelled_blobs");
 const NICKNAMES_TABLE: TableDefinition<DeviceId, &str> = TableDefinition::new("nicknames");
 
 const META_KEY_SCHEMA_VERSION: &str = "db_schema_version";

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -267,6 +267,12 @@ pub struct BatchDeletion {
 
 /// Bounded capacity of each authenticated peer's outbound control message channel.
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
+/// How much of that channel the history may take. The rest is for new messages, which are dropped
+/// if it is full, and it bounds the copies of the history in memory.
+const MAX_QUEUED_HISTORY: usize = 4;
+const QUEUED_HISTORY_STEP: Duration = Duration::from_millis(5);
+/// Messages a peer may be waiting for in answer to its `OriginalsRequest`s.
+const MAX_OWED_ORIGINALS: usize = 65_536;
 
 struct ActivePeerSession {
     conn: Connection,
@@ -327,6 +333,14 @@ enum DownloadRound {
 struct DialState {
     offline_ticks: u32,
     attempts: u32,
+}
+
+/// What a peer asked for and is still to be sent.
+#[derive(Default)]
+struct Owed {
+    /// Only the last vector counts: it includes the ones before.
+    delta: Option<BTreeMap<DeviceId, u64>>,
+    originals: BTreeSet<[u8; 16]>,
 }
 
 struct RunningState {
@@ -1448,6 +1462,18 @@ impl LocalChatEngine {
     }
 }
 
+/// Queue a part of something long once the previous ones are on their way. `false` if the
+/// connection ended.
+async fn send_history(tx: &mpsc::Sender<ControlMessage>, msg: ControlMessage) -> bool {
+    while tx.max_capacity() - tx.capacity() >= MAX_QUEUED_HISTORY {
+        if tx.is_closed() {
+            return false;
+        }
+        tokio::time::sleep(QUEUED_HISTORY_STEP).await;
+    }
+    tx.send(msg).await.is_ok()
+}
+
 /// Pair each record with what is known here about its attachment.
 fn with_blobs(
     storage: &Storage,
@@ -1621,27 +1647,23 @@ impl EngineCore {
             for part in batch.chunks(MAX_DELETIONS_PER_FRAME) {
                 if frame.len() + part.len() > MAX_DELETIONS_PER_FRAME {
                     let orders = std::mem::take(&mut frame);
-                    let _ = control_tx
-                        .send(ControlMessage::Deletions { orders, results: Vec::new() })
-                        .await;
+                    let part = ControlMessage::Deletions { orders, results: Vec::new() };
+                    send_history(control_tx, part).await;
                 }
                 frame.extend_from_slice(part);
             }
         }
         if !frame.is_empty() {
-            let _ = control_tx
-                .send(ControlMessage::Deletions { orders: frame, results: Vec::new() })
-                .await;
+            let part = ControlMessage::Deletions { orders: frame, results: Vec::new() };
+            send_history(control_tx, part).await;
         }
         for part in results.chunks(MAX_DELETIONS_PER_FRAME) {
-            let _ = control_tx
-                .send(ControlMessage::Deletions { orders: Vec::new(), results: part.to_vec() })
-                .await;
+            let part = ControlMessage::Deletions { orders: Vec::new(), results: part.to_vec() };
+            send_history(control_tx, part).await;
         }
         for part in ask.chunks(MAX_ORIGINALS_PER_REQUEST) {
-            let _ = control_tx
-                .send(ControlMessage::OriginalsRequest { msg_ids: part.to_vec() })
-                .await;
+            let part = ControlMessage::OriginalsRequest { msg_ids: part.to_vec() };
+            send_history(control_tx, part).await;
         }
         Ok(())
     }
@@ -1689,7 +1711,7 @@ impl EngineCore {
         // The largest message fits 14 times in a frame.
         for part in records.chunks(14) {
             let batch = ControlMessage::DeltaBatch { messages: part.to_vec(), has_more: false };
-            if control_tx.send(batch).await.is_err() {
+            if !send_history(control_tx, batch).await {
                 break;
             }
         }
@@ -2220,7 +2242,6 @@ impl EngineCore {
 
         // Collision resolution via deterministic tie-breaker (smaller device_id wins).
         let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAPACITY);
-        let delta_in_flight = Arc::new(AtomicBool::new(false));
         let stable_id = conn.stable_id();
         let ack = Arc::new(Notify::new());
         let deletions = Arc::new(Notify::new());
@@ -2330,32 +2351,49 @@ impl EngineCore {
             }
         });
 
-        if version >= 3 {
-            if let Err(e) = self.share_deletions(&control_tx, &known_deletions).await {
-                warn!("failed to share deletions: {e}");
-            }
-        }
-        // The only one that shares from here on, so that orders and results keep their order.
-        let deletion_task = tokio::spawn({
+        // Everything long goes out from this task and never from the reader below: two peers that
+        // stop reading to send each other a long history would wait for each other forever.
+        let remote_vv: BTreeMap<DeviceId, u64> = remote_vv_vec.into_iter().collect();
+        self.note_peer_vector(peer_id, &remote_vv).await;
+        let owed = Arc::new(std::sync::Mutex::new(Owed {
+            delta: Some(remote_vv),
+            ..Default::default()
+        }));
+        let asked = Arc::new(Notify::new());
+        let history_task = tokio::spawn({
             let core = Arc::clone(&self);
             let tx = control_tx.clone();
             let known = Arc::clone(&known_deletions);
+            let owed = Arc::clone(&owed);
+            let asked = Arc::clone(&asked);
             async move {
-                while version >= 3 && !tx.is_closed() {
-                    deletions.notified().await;
-                    if let Err(e) = core.share_deletions(&tx, &known).await {
-                        warn!("failed to share deletions: {e}");
+                while !tx.is_closed() {
+                    // First, so that a deleted message is never shown on the way.
+                    if version >= 3 {
+                        if let Err(e) = core.share_deletions(&tx, &known).await {
+                            warn!("failed to share deletions: {e}");
+                        }
+                    }
+                    let Owed { delta, originals } =
+                        std::mem::take(&mut *owed.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Some(vector) = delta {
+                        if let Err(e) = core.enqueue_delta_batches(&tx, peer_id, &vector).await {
+                            warn!("failed to send the history: {e}");
+                        }
+                    }
+                    if !originals.is_empty() {
+                        let ids = originals.into_iter().collect();
+                        if let Err(e) = core.send_originals(&tx, peer_id, ids).await {
+                            warn!("failed to answer OriginalsRequest: {e}");
+                        }
+                    }
+                    tokio::select! {
+                        _ = deletions.notified() => {}
+                        _ = asked.notified() => {}
                     }
                 }
             }
         });
-
-        // Enqueue initial bidirectional delta batches from our storage against peer's version_vector.
-        let remote_vv: BTreeMap<DeviceId, u64> = remote_vv_vec.into_iter().collect();
-        self.note_peer_vector(peer_id, &remote_vv).await;
-        if let Err(e) = self.enqueue_delta_batches(&control_tx, peer_id, &remote_vv).await {
-            warn!("failed to enqueue initial delta batches: {e}");
-        }
 
         let ack_core = Arc::clone(&self);
         let ack_tx = control_tx.clone();
@@ -2461,20 +2499,8 @@ impl EngineCore {
                 ControlMessage::DeltaRequest { from_vector } => {
                     let from_vector: BTreeMap<DeviceId, u64> = from_vector.into_iter().collect();
                     self.note_peer_vector(peer_id, &from_vector).await;
-                    // Coalesce/gate concurrent DeltaRequest handling per connection so a stalled
-                    // peer cannot queue unbounded copies of the history in RAM.
-                    if delta_in_flight
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let res = self.enqueue_delta_batches(&control_tx, peer_id, &from_vector).await;
-                        delta_in_flight.store(false, Ordering::SeqCst);
-                        if let Err(e) = res {
-                            warn!("failed to answer DeltaRequest: {e}");
-                        }
-                    } else {
-                        debug!("coalescing overlapping DeltaRequest from peer {}", hex::encode(&peer_id[..6]));
-                    }
+                    owed.lock().unwrap_or_else(|e| e.into_inner()).delta = Some(from_vector);
+                    asked.notify_one();
                 }
                 ControlMessage::DeltaBatch { messages, has_more } => {
                     let mut saw_gap = false;
@@ -2524,9 +2550,12 @@ impl EngineCore {
                     }
                 }
                 ControlMessage::OriginalsRequest { msg_ids } => {
-                    if let Err(e) = self.send_originals(&control_tx, peer_id, msg_ids).await {
-                        warn!("failed to answer OriginalsRequest: {e}");
+                    {
+                        let mut owed = owed.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = MAX_OWED_ORIGINALS.saturating_sub(owed.originals.len());
+                        owed.originals.extend(msg_ids.into_iter().take(room));
                     }
+                    asked.notify_one();
                 }
                 ControlMessage::NewMessage(rec) => {
                     match self.ingest_remote_record(peer_id, &rec).await {
@@ -2554,7 +2583,7 @@ impl EngineCore {
         conn.close(VarInt::from_u32(0), b"session ended");
         writer_task.abort();
         ack_task.abort();
-        deletion_task.abort();
+        history_task.abort();
         blob_accept_task.abort();
 
         // Remove this session only if it is still the registered connection for `peer_id`.
@@ -2647,7 +2676,7 @@ impl EngineCore {
                                 *entry = rec.origin_seq;
                             }
                         }
-                        if control_tx.send(candidate).await.is_err() {
+                        if !send_history(control_tx, candidate).await {
                             return Ok(());
                         }
                         break;

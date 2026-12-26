@@ -637,7 +637,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 sender = _uiState.value.nameOf(msg.originDeviceHex),
                 fileName = msg.sanitizedName ?: msg.originalName ?: "Archivo",
                 sizeBytes = msg.sizeBytes?.toLong() ?: 0,
-                locator = ApkInstall.locatorOf(msg, _uiState.value.meta).orEmpty()
+                locator = ApkInstall.locatorOf(msg, _uiState.value.meta).orEmpty(),
+                blake3Hex = msg.blake3Hex.orEmpty()
             )
             withContext(Dispatchers.Main) { getApplication<TransferApp>().installer.ask(request) }
         }

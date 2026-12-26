@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::db::{
-    Storage, BLOBS_TABLE, BLOB_RECEIPTS_TABLE, MESSAGES_TABLE, REVOKED_PEERS_TABLE,
+    Storage, BLOBS_TABLE, BLOB_RECEIPTS_TABLE, CANCELLED_BLOBS_TABLE, MESSAGES_TABLE,
     TRUSTED_PEERS_TABLE,
 };
 use crate::error::StorageError;
@@ -558,8 +558,9 @@ impl Storage {
         // Las órdenes de una misma selección llevan la misma fecha y se cumplen juntas.
         let mut batches: BTreeMap<(u64, DeviceId), Vec<&DeletionOrder>> = BTreeMap::new();
         for order in &log.orders {
-            // Un equipo revocado ya no manda aquí.
-            if txn.open_table(REVOKED_PEERS_TABLE)?.get(&order.issuer)?.is_some()
+            // Las órdenes no van firmadas y pueden llegar por otro equipo. Un equipo revocado no
+            // manda aquí, ni con un nombre inventado ni con el nuestro: las propias ya se conocen.
+            if txn.open_table(TRUSTED_PEERS_TABLE)?.get(&order.issuer)?.is_none()
                 || !insert_order(&txn, order)?
             {
                 continue;
@@ -574,7 +575,7 @@ impl Storage {
         }
         for result in &log.results {
             // Lo que pasó en este equipo solo lo dice este equipo.
-            if result.device_id == me
+            if txn.open_table(TRUSTED_PEERS_TABLE)?.get(&result.device_id)?.is_none()
                 || txn.open_table(ORDER_INDEX_TABLE)?.get(&result.order_id)?.is_none()
             {
                 continue;
@@ -747,14 +748,30 @@ impl Storage {
     }
 
     /// Guarda un archivo que la app acaba de recibir, dejando constancia de que es recibido.
-    pub fn record_received_blob(&self, entry: &LocalBlobEntry) -> Result<(), StorageError> {
+    /// `false`, sin guardar nada, si mientras tanto se canceló o se borraron sus mensajes: se mira
+    /// en la misma transacción para que un borrado simultáneo ocurra entero antes o después.
+    pub fn record_received_blob(&self, entry: &LocalBlobEntry) -> Result<bool, StorageError> {
         let encoded = encode_postcard(entry)?;
         let txn = self.db.begin_write()?;
+        let mut wanted = false;
+        if txn.open_table(CANCELLED_BLOBS_TABLE)?.get(&entry.blake3)?.is_none() {
+            for item in txn.open_table(MESSAGES_TABLE)?.iter()? {
+                let record: MessageRecord = decode_postcard_exact(item?.1.value())?;
+                if matches!(&record.body, MessageBody::Attachment(m) if m.blake3 == entry.blake3) {
+                    wanted = true;
+                    break;
+                }
+            }
+        }
+        if !wanted {
+            txn.abort()?;
+            return Ok(false);
+        }
         txn.open_table(BLOBS_TABLE)?.insert(&entry.blake3, encoded.as_slice())?;
         txn.open_table(RECEIVED_FILES_TABLE)?
             .insert(&entry.blake3, entry.local_locator.as_str())?;
         txn.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Dónde guardó la app cada archivo que recibió.

@@ -30,6 +30,14 @@ object IncomingShares {
         return host != ownPackage && !host.startsWith("$ownPackage.")
     }
 
+    /**
+     * The [streams] that the other app was able to give permission for. Android checks that only for
+     * what travels in the clip of the intent, where it puts the shared files by itself. Without this,
+     * an app could name a file that only this one can read and have it sent.
+     */
+    fun <T> permitted(streams: List<T>, clip: List<T>, flags: Int): List<T> =
+        if (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) emptyList() else streams.filter(clip.toSet()::contains)
+
     /** `null` if the intent is not a share or brings nothing usable. */
     fun read(context: Context, intent: Intent, nameOf: (Uri) -> String): IncomingShare? {
         val uris: List<Uri> = when (intent.action) {
@@ -41,7 +49,8 @@ object IncomingShares {
                 .orEmpty()
             else -> return null
         }
-        val valid = uris
+        val clip = intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }
+        val valid = permitted(uris, clip.orEmpty(), intent.flags)
             .filter { isAcceptable(it.scheme, it.authority, context.packageName) }
             .distinct()
         val files = valid

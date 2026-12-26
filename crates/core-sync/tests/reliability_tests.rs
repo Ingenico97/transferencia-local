@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use core_storage::{AttachmentMeta, BlobState, Storage};
+use core_storage::{AttachmentMeta, BlobState, MessageBody, Storage, MAX_TEXT_MESSAGE_BYTES};
 use core_sync::{
     build_pairing_server_config, build_sync_server_config,
     generate_ed25519_identity, read_frame, write_frame, BlobRequest, ControlMessage, EngineEvent,
@@ -541,4 +541,44 @@ async fn network_change_invalidates_the_open_pairing_window() {
     .await;
     assert!(!ok);
     a.engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_long_histories_cross_without_blocking_each_other() {
+    let a = TestNode::new("A");
+    let b = TestNode::new("B");
+    a.engine.start().await.unwrap();
+    b.engine.start().await.unwrap();
+    pair_nodes_via_qr(&a, &b).await;
+    restart_disconnected(&[&a, &b]).await;
+    // More than what fits in the control channel plus the window of the stream, on each side.
+    const EACH: usize = 1_100;
+    let write = |node: &TestNode| {
+        let storage = node.engine.storage();
+        tokio::task::spawn_blocking(move || {
+            let content = "x".repeat(MAX_TEXT_MESSAGE_BYTES);
+            for _ in 0..EACH {
+                storage.insert_local_message(MessageBody::Text { content: content.clone() }).unwrap();
+            }
+        })
+    };
+    let (x, y) = tokio::join!(write(&a), write(&b));
+    x.unwrap();
+    y.unwrap();
+    connect_paired_nodes(&a, &b).await;
+    let seen = |node: &TestNode, from: &TestNode| {
+        node.engine.storage().version_vector().unwrap().get(&from.device_id()).copied()
+    };
+    // However slow the machine is, something must keep arriving.
+    let mut last = (None, None);
+    let mut since = tokio::time::Instant::now();
+    while last != (Some(EACH as u64), Some(EACH as u64)) {
+        let now = (seen(&a, &b), seen(&b, &a));
+        if now != last {
+            last = now;
+            since = tokio::time::Instant::now();
+        }
+        assert!(since.elapsed() < LONG, "stuck at {last:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

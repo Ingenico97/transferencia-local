@@ -914,6 +914,31 @@ fn resolve_total_bytes_for_blob(engine: &LocalChatEngine, blake3: &[u8; 32], fal
 }
 
 // ---------------------------------------------------------------------------
+// UniFFI Object: FileHasher
+// ---------------------------------------------------------------------------
+
+/// BLAKE3 of something read in parts, to compare it with [`MessageDto::blake3_hex`].
+#[derive(uniffi::Object)]
+pub struct FileHasher(Mutex<blake3::Hasher>);
+
+#[uniffi::export]
+impl FileHasher {
+    #[uniffi::constructor]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Mutex::new(blake3::Hasher::new()))
+    }
+
+    pub fn update(&self, part: Vec<u8>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).update(&part);
+    }
+
+    pub fn finish_hex(&self) -> String {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).finalize().to_hex().to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UniFFI Object: LocalChatNode
 // ---------------------------------------------------------------------------
 
@@ -1359,6 +1384,14 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+
+    #[test]
+    fn a_file_read_in_parts_has_the_hash_of_the_whole() {
+        let data: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
+        let hasher = FileHasher::new();
+        data.chunks(65_536).for_each(|part| hasher.update(part.to_vec()));
+        assert_eq!(hasher.finish_hex(), hex::encode(blake3::hash(&data).as_bytes()));
+    }
 
     struct MemoryPlatformSink {
         blobs: Mutex<HashMap<String, Vec<u8>>>,

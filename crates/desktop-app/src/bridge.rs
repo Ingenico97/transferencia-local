@@ -1757,6 +1757,17 @@ mod tests {
         let here = DeletionScope::Devices(vec![s.engine.local_info().device_id]);
         s.engine.delete_message(deleted[0].msg_id, here, false, None).await.unwrap();
         // Another device orders to delete "cinco", which is here, and "siete", which is not yet.
+        s.engine
+            .storage()
+            .upsert_trusted_peer(&core_storage::TrustedPeer {
+                device_id: ANDROID,
+                display_name: "Celular".into(),
+                cert_sha256: [1; 32],
+                cert_der: vec![1; 8],
+                last_addr: None,
+                paired_at_ms: 1,
+            })
+            .unwrap();
         let later = [(5, now - 3_600_000 + 5), (7, now + 7)];
         let orders = later.map(|(seq, created_at_ms)| DeletionOrder {
             order_id: [seq as u8; 16],

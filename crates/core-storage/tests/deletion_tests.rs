@@ -71,6 +71,11 @@ impl Device {
             .unwrap();
     }
 
+    fn pair(&self, other: &Device) {
+        self.trust(other);
+        other.trust(self);
+    }
+
     fn messages(&self) -> Vec<MessageRecord> {
         self.storage.list_messages(None, 100).unwrap()
     }
@@ -99,7 +104,7 @@ impl Device {
 #[test]
 fn everywhere_reaches_everyone_and_nobody_brings_it_back() {
     let (pc, phone, tablet) = (Device::new(), Device::new(), Device::new());
-    pc.trust(&phone);
+    pc.pair(&phone);
     let secret = pc.text("secreto");
     pc.text("se queda");
     pc.sync_to(&phone);
@@ -116,6 +121,8 @@ fn everywhere_reaches_everyone_and_nobody_brings_it_back() {
     assert!(!status.needs_attention());
 
     // Un equipo nuevo recibe la orden y nunca el contenido.
+    tablet.pair(&phone);
+    tablet.pair(&pc);
     phone.sync_to(&tablet);
     assert_eq!(tablet.messages().len(), 1);
     assert!(tablet.storage.missing_originals().unwrap().is_empty());
@@ -133,6 +140,9 @@ fn everywhere_reaches_everyone_and_nobody_brings_it_back() {
 #[test]
 fn another_device_relays_the_order_and_keeps_its_copy() {
     let (pc, phone, tablet) = (Device::new(), Device::new(), Device::new());
+    pc.pair(&phone);
+    pc.pair(&tablet);
+    phone.pair(&tablet);
     let msg = pc.text("solo sobra en el celular");
     pc.sync_to(&phone);
     pc.sync_to(&tablet);
@@ -144,7 +154,6 @@ fn another_device_relays_the_order_and_keeps_its_copy() {
     assert_eq!((pc.messages().len(), tablet.messages().len()), (1, 1));
 
     // La respuesta vuelve por el mismo camino.
-    pc.trust(&phone);
     phone.sync_to(&tablet);
     tablet.sync_to(&pc);
     assert_eq!(pc.outcome_of(&phone), Some(DeletionOutcome::Deleted));
@@ -153,6 +162,7 @@ fn another_device_relays_the_order_and_keeps_its_copy() {
 #[test]
 fn an_order_may_arrive_before_its_message() {
     let (pc, phone) = (Device::new(), Device::new());
+    pc.pair(&phone);
     let msg = pc.text("tarde");
     let original = msg.clone();
     pc.delete(&msg, DeletionScope::Devices(vec![phone.id]), false);
@@ -220,7 +230,7 @@ fn a_remote_order_only_touches_received_files() {
 #[test]
 fn files_without_proof_or_still_in_use_are_kept() {
     let (pc, phone) = (Device::new(), Device::new());
-    pc.trust(&phone);
+    pc.pair(&phone);
     // Recibido por una versión anterior: no consta.
     let old = pc.file();
     pc.sync_to(&phone);
@@ -269,6 +279,7 @@ fn deleting_here_uses_the_received_copy_and_not_the_original() {
 #[test]
 fn a_revoked_device_gives_no_orders_and_nobody_answers_for_us() {
     let (pc, phone) = (Device::new(), Device::new());
+    pc.pair(&phone);
     let msg = pc.text("mío");
     pc.sync_to(&phone);
     phone.delete(&msg, DeletionScope::Everywhere, false);
@@ -279,6 +290,7 @@ fn a_revoked_device_gives_no_orders_and_nobody_answers_for_us() {
     assert_eq!(pc.messages().len(), 1);
 
     let (a, b) = (Device::new(), Device::new());
+    a.pair(&b);
     let msg = a.text("hola");
     a.delete(&msg, DeletionScope::Devices(vec![b.id]), false);
     let mut log = a.storage.deletion_log().unwrap();
@@ -319,6 +331,7 @@ fn waits_only_for_devices_that_can_answer() {
 #[test]
 fn equal_knowledge_gives_equal_digests() {
     let (pc, phone) = (Device::new(), Device::new());
+    pc.pair(&phone);
     let empty = DeletionLog::default().digest();
     assert_eq!(pc.storage.deletion_log().unwrap().digest(), empty);
     for n in 0..5 {
@@ -344,7 +357,7 @@ fn unknown_outcomes_from_newer_versions_count_as_deleted() {
 #[test]
 fn messages_with_the_same_file_deleted_together_leave_no_false_notice() {
     let (pc, phone) = (Device::new(), Device::new());
-    pc.trust(&phone);
+    pc.pair(&phone);
     let ids: Vec<_> = (0..2).map(|_| pc.file().msg_id).collect();
     pc.sync_to(&phone);
     phone.has_blob("C:/recibidos/foto.png", true);
@@ -397,7 +410,7 @@ fn a_batch_has_limits() {
 #[test]
 fn dismissing_all_keeps_the_ones_that_wait() {
     let (pc, phone) = (Device::new(), Device::new());
-    pc.trust(&phone);
+    pc.pair(&phone);
     let ids: Vec<_> = (0..3).map(|_| pc.file().msg_id).collect();
     pc.sync_to(&phone);
     phone.has_blob("C:/recibidos/foto.png", true);

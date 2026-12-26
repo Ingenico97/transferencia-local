@@ -2,6 +2,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -100,8 +101,14 @@ async fn a_device_that_was_off_deletes_when_it_returns_and_a_new_one_never_sees_
     phone.engine.send_text("después".into()).await.unwrap();
     wait_until_message_count(&tablet, 1, WAIT).await;
     assert_eq!(count(&tablet).await, 1);
-    assert!(tablet.engine.storage().missing_originals().unwrap().is_empty());
     assert_eq!(files_in(&tablet), 0);
+    // It only obeys who it was paired with. Until then it knows there was a message, not which.
+    let missing = || tablet.engine.storage().missing_originals().unwrap().len();
+    assert_eq!(missing(), 1);
+    pair_nodes_via_qr(&pc, &tablet).await;
+    connect_paired_nodes(&pc, &tablet).await;
+    eventually("order accepted", async || missing() == 0).await;
+    assert_eq!(count(&tablet).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -302,6 +309,63 @@ async fn deleting_stops_a_download_and_leaves_nothing() {
         .await
         .unwrap()
         .is_some_and(|b| b.state == BlobState::Available));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_deleted_while_it_is_being_saved_does_not_come_back() {
+    for cancel in [false, true] {
+        let [pc, phone] = paired(["PC", "Celular"]).await;
+        connect_paired_nodes(&pc, &phone).await;
+        let sink = Arc::clone(&phone.sink);
+        sink.hold_publications.store(true, Ordering::SeqCst);
+        let hash = send_file(&pc, "foto.png", &sample_data(9, 50_000)).await;
+        eventually("being saved", async || sink.published.load(Ordering::SeqCst) == 1).await;
+        if cancel {
+            phone.engine.cancel_transfer(hash).await.unwrap();
+        } else {
+            let msg = pc.engine.list_messages(None, 1).await.unwrap().remove(0).0;
+            delete(&pc, &msg, DeletionScope::Everywhere, true).await;
+            gone(&phone).await;
+        }
+        assert_eq!(files_in(&phone), 1);
+        let mut rx = phone.engine.subscribe();
+        sink.hold_publications.store(false, Ordering::SeqCst);
+        eventually("file removed", async || files_in(&phone) == 0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, EngineEvent::BlobStateChanged { state: BlobState::Available, .. }));
+        }
+        let blob = phone.engine.get_blob(hash).await.unwrap();
+        assert!(!blob.is_some_and(|b| b.state == BlobState::Available));
+        assert!(phone.engine.storage().received_files().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_device_cannot_delete_through_another() {
+    let [pc, phone, tablet] = paired(["PC", "Celular", "Tablet"]).await;
+    connect_paired_nodes(&pc, &phone).await;
+    connect_paired_nodes(&phone, &tablet).await;
+    let (msg, _) = share_file(&pc, &[&phone, &tablet], 3).await;
+    pc.engine.revoke_peer(tablet.device_id()).await.unwrap();
+
+    // The tablet gives its orders in the name of each of the others, and with an invented one.
+    tablet.engine.stop().await;
+    let real = tablet.engine.storage();
+    real.issue_deletion(&msg.msg_id, DeletionScope::Everywhere, true, None).unwrap().unwrap();
+    let order = real.deletion_log().unwrap().orders.remove(0);
+    let forged: Vec<_> = [phone.device_id(), [9; 16]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, issuer)| core_storage::DeletionOrder { order_id: [i as u8 + 1; 16], issuer, ..order.clone() })
+        .collect();
+    let log = core_storage::DeletionLog { orders: forged, results: Vec::new() };
+    let (applied, changed) = phone.engine.storage().receive_deletions(&log).unwrap();
+    assert!(applied.is_empty() && !changed, "the phone does not even pass them on");
+    let own = core_storage::DeletionOrder { order_id: [5; 16], issuer: pc.device_id(), ..order };
+    let log = core_storage::DeletionLog { orders: vec![own], results: Vec::new() };
+    assert!(!pc.engine.storage().receive_deletions(&log).unwrap().1);
+    assert_eq!((count(&pc).await, count(&phone).await), (1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -25,6 +25,8 @@ object ApkInstall {
     private const val REASON_NO_NETWORK = 1
     private const val REASON_DEVELOPER_BLOCKED = 2
 
+    const val GONE = "El archivo ya no está en Descargas o cambió después de recibirse. Pide que lo envíen otra vez."
+
     /** How long a request survives while the person is in the settings of Android. */
     const val RESUME_TTL_MS = 10 * 60_000L
 

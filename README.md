@@ -53,14 +53,14 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Si no ves los avisos en Windows**, revisa *Configuración → Sistema → Notificaciones*. La app te lo dice en **Ajustes** cuando están apagadas.
 - **Bajo cada mensaje tuyo ves si llegó:** *Enviando*, *Entregado*, *Entregado a 1 de 2*, *Pendiente* o *Envío interrumpido*, con **Reintentar** cuando hace falta. Los archivos muestran su avance y se pueden cancelar.
 - **Al borrar eliges dónde:** *Solo en este equipo*, *En todos mis equipos* o *Elegir equipos*.
-  - Si uno está apagado, lo borra cuando vuelve a conectarse, aunque el equipo que dio la orden ya no esté: los demás se la pasan. Una vez enviada, no se puede deshacer.
+  - Si uno está apagado, lo borra cuando vuelve a conectarse, aunque el equipo que dio la orden ya no esté: los demás se la pasan. Un equipo solo obedece a los que emparejaste directamente con él, así que empareja todos entre sí. Una vez enviada, no se puede deshacer.
   - Lo borrado *en todos* tampoco llega a los equipos que emparejes después.
   - El borrado llega a los equipos con la v0.5.0 o posterior. Si uno tiene una versión anterior, la app te avisa y lo borra cuando lo actualices.
   - En **Ajustes → Borrados pendientes** ves qué equipos faltan. **Quitar todos** limpia los avisos ya respondidos.
 - **Borrar también el archivo** es opcional. En los otros equipos solo se borran archivos que la app recibió desde la v0.5.0, que siguen en la carpeta de recibidos y que nadie editó. En un PC van a la Papelera; en Android se borran para siempre. Los originales de quien los envió no se tocan. Si un archivo se conserva, la app te dice por qué.
 - **Cualquier equipo emparejado puede borrar en los demás.** Empareja solo equipos tuyos o de total confianza.
 - **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
-- **Si recibes un `.apk` en Android**, toca **Instalar**. La app te muestra quién lo envió y Android te pide confirmarlo. La primera vez tienes que permitir *Instalar apps desconocidas* para esta app. En los Samsung, el *Bloqueador automático* puede impedirlo.
+- **Si recibes un `.apk` en Android**, toca **Instalar**. La app te muestra quién lo envió, comprueba que el archivo no haya cambiado desde que llegó y Android te pide confirmarlo. La primera vez tienes que permitir *Instalar apps desconocidas* para esta app. En los Samsung, el *Bloqueador automático* puede impedirlo.
 - **Si un archivo falla**, su tarjeta muestra el motivo y un botón **Reintentar**. La app deja siempre un mínimo de 512 MiB libres en el disco.
 - **Si envías un archivo y luego lo modificas** antes de que el otro termine de descargarlo, el otro verá *"El archivo original cambió"*. Envíalo otra vez.
 

@@ -48,6 +48,9 @@ pub struct TestBlobSink {
     pub min_offset_tracker: Arc<RwLock<Option<Arc<AtomicU64>>>>,
     /// As if every file were open in another program.
     pub locked: AtomicBool,
+    /// Publications wait here, with the file already saved, while this is set.
+    pub hold_publications: AtomicBool,
+    pub published: AtomicU32,
 }
 
 impl TestBlobSink {
@@ -58,6 +61,8 @@ impl TestBlobSink {
             fail_publications: AtomicU32::new(0),
             min_offset_tracker: Arc::new(RwLock::new(None)),
             locked: AtomicBool::new(false),
+            hold_publications: AtomicBool::new(false),
+            published: AtomicU32::new(0),
         }
     }
 
@@ -82,6 +87,10 @@ impl BlobSink for TestBlobSink {
         }
         let dest = publish_staging_to_dir(staging_path, &self.inbox_dir, sanitized_name, blake3)
             .map_err(|e| SinkError::Io(e.to_string()))?;
+        self.published.fetch_add(1, Ordering::SeqCst);
+        while self.hold_publications.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(dest.to_string_lossy().to_string())
     }
 

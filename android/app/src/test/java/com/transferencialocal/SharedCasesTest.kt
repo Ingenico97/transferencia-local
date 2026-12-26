@@ -1,5 +1,6 @@
 package com.transferencialocal
 
+import android.content.Intent
 import com.transferencialocal.ui.theme.Palettes
 import com.transferencialocal.ui.theme.Seed
 import org.junit.Assert.assertEquals
@@ -125,6 +126,16 @@ class SharedCasesTest {
         assertEquals(Palettes.DEFAULT, bad.light.palette)
         assertEquals(Palettes.DEFAULT, bad.dark.palette)
         assertEquals(Appearance.ZOOM_MAX, bad.zoom)
+    }
+
+    @Test
+    fun sharesOnlyAcceptWhatTheOtherAppCanGive() {
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val both = listOf("a", "b")
+        assertEquals(both, IncomingShares.permitted(both, both, read or Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertEquals(listOf("b"), IncomingShares.permitted(both, listOf("b", "miniatura"), read))
+        assertEquals(emptyList<String>(), IncomingShares.permitted(both, both, 0))
+        assertEquals(emptyList<String>(), IncomingShares.permitted(both, emptyList(), read))
     }
 
     @Test

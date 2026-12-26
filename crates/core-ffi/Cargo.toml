@@ -23,10 +23,10 @@ core-sync.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
 hex.workspace = true
+blake3.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-blake3.workspace = true
 tempfile.workspace = true

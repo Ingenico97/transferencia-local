@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use core_storage::{
     available_space, check_free_space_with_reserve, compute_file_tail_blake3, hash_file, now_unix_ms, part_file_name,
-    same_volume, sanitize_filename, sanitize_mime_type, write_chunk_at, AttachmentMeta, BlobState, DeviceId,
-    LocalBlobEntry, Storage, CHUNK_SIZE_BYTES, DISK_RESERVE_BYTES, MAX_CONCURRENT_BLOB_STREAMS, MAX_FILE_SIZE_BYTES,
+    same_volume, sanitize_filename, sanitize_mime_type, write_chunk_at, AttachmentMeta, BlobState, DeletionOutcome,
+    DeviceId, LocalBlobEntry, Storage, CHUNK_SIZE_BYTES, DISK_RESERVE_BYTES, MAX_CONCURRENT_BLOB_STREAMS, MAX_FILE_SIZE_BYTES,
     MAX_RESUME_RESETS,
 };
 use quinn::{Connection, RecvStream, SendStream};
@@ -1071,7 +1071,14 @@ impl TransferManager {
                                 state: BlobState::Available,
                                 updated_at_ms: now_unix_ms(),
                             };
-                            storage.record_received_blob(&entry)?;
+                            if !storage.record_received_blob(&entry)? {
+                                // Deleted or cancelled while it was being saved.
+                                let outcome = sink.remove_file(&locator, false);
+                                if outcome != DeletionOutcome::FileDeleted {
+                                    warn!("a file no longer wanted was left behind: {outcome:?}");
+                                }
+                                return Err(SyncError::Network("download cancelled".into()));
+                            }
                             Ok(locator)
                         })
                         .await

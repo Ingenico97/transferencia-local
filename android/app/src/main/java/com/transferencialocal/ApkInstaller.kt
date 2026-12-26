@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.IOException
 import kotlinx.coroutines.currentCoroutineContext
+import uniffi.core_ffi.FileHasher
 
 /** A received `.apk` that the person wants to install. */
 data class ApkRequest(
@@ -33,6 +34,8 @@ data class ApkRequest(
     val fileName: String,
     val sizeBytes: Long,
     val locator: String,
+    /** BLAKE3 it had when it was received. */
+    val blake3Hex: String,
     /** What the file says about itself; `null` if Android does not let it be read in place. */
     val appName: String? = null,
     val packageName: String? = null
@@ -84,6 +87,9 @@ class ApkInstaller(private val app: Application) {
                 InstallStep.Confirm(describe(request), app.packageManager.canRequestPackageInstalls())
             } catch (e: InstallProblem) {
                 InstallStep.Failed(request, e.message.orEmpty())
+            } catch (e: RuntimeException) {
+                currentCoroutineContext().ensureActive()
+                InstallStep.Failed(request, "Android no permitió revisarla: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -184,15 +190,14 @@ class ApkInstaller(private val app: Application) {
 
     /** The file must be the one this app saved in Downloads, and still have the size it had. */
     private fun checkFile(request: ApkRequest) {
-        val gone = "El archivo ya no está en Descargas o cambió después de recibirse. Pide que lo envíen otra vez."
-        if (!MediaStoreHelpers.isDownloadsRow(request.locator)) throw InstallProblem(gone)
+        if (!MediaStoreHelpers.isDownloadsRow(request.locator)) throw InstallProblem(ApkInstall.GONE)
         val uri = Uri.parse(request.locator)
         val ours = runCatching {
             app.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME), null, null, null)
                 ?.use { it.moveToFirst() && it.getString(0) == app.packageName }
         }.getOrNull() == true
         val size = runCatching { app.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull()
-        if (!ours || request.sizeBytes <= 0 || size != request.sizeBytes) throw InstallProblem(gone)
+        if (!ours || request.sizeBytes <= 0 || size != request.sizeBytes) throw InstallProblem(ApkInstall.GONE)
     }
 
     private fun describe(request: ApkRequest): ApkRequest {
@@ -221,7 +226,11 @@ class ApkInstaller(private val app: Application) {
         packageInstaller.mySessions.forEach { abandon(it.sessionId) }
 
         val storage = app.getSystemService(StorageManager::class.java)
-        val free = storage.getAllocatableBytes(storage.getUuidForPath(app.filesDir))
+        val free = try {
+            storage.getAllocatableBytes(storage.getUuidForPath(app.filesDir))
+        } catch (e: IOException) {
+            throw InstallProblem("Android no pudo decir cuánto espacio queda: ${e.message.orEmpty()}")
+        }
         if (free < request.sizeBytes) throw InstallProblem(ApkInstall.NO_ROOM)
 
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
@@ -245,9 +254,14 @@ class ApkInstaller(private val app: Application) {
         }
     }
 
+    /**
+     * Checks the very bytes handed to Android: a file changed at any time since it was received,
+     * even during the copy, is never installed.
+     */
     private suspend fun copy(request: ApkRequest, session: PackageInstaller.Session) {
         val input = app.contentResolver.openInputStream(Uri.parse(request.locator))
             ?: throw IOException("sin acceso al archivo")
+        val hasher = FileHasher()
         input.use { from ->
             session.openWrite("base.apk", 0, request.sizeBytes).use { to ->
                 val buffer = ByteArray(MediaStoreHelpers.MAX_READ_CHUNK_BYTES)
@@ -258,13 +272,15 @@ class ApkInstaller(private val app: Application) {
                     val read = from.read(buffer)
                     if (read <= 0) break
                     to.write(buffer, 0, read)
+                    hasher.update(if (read == buffer.size) buffer else buffer.copyOf(read))
                     done += read
                     if (done - shown >= request.sizeBytes / 100) {
                         shown = done
                         _step.update { if (it is InstallStep.Copying) it.copy(done = done) else it }
                     }
                 }
-                if (done != request.sizeBytes) throw IOException("el archivo cambió")
+                val same = done == request.sizeBytes && hasher.finishHex().equals(request.blake3Hex, ignoreCase = true)
+                if (!same) throw InstallProblem(ApkInstall.GONE)
                 session.fsync(to)
             }
         }

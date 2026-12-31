@@ -385,15 +385,18 @@ describe('devices', () => {
 describe('from v0.7', () => {
   it('keeps the PC linked and works as before until it is updated', async () => {
     const { access } = await link();
-    const { token } = await (await connectPc()).next('paired');
-    // As v0.7.1 left it.
+    const before = await connectPc();
+    const { token } = await before.next('paired');
+    // As v0.7.1 left it, with the PC still connected.
     await inRelay((s) => {
+      for (const w of s.getWebSockets()) w.serializeAttachment({ since: Date.now() });
       s.storage.sql.exec('CREATE TABLE pc (id INTEGER PRIMARY KEY CHECK (id = 1), token_hash TEXT NOT NULL)');
       s.storage.sql.exec('INSERT INTO pc SELECT 1, token_hash FROM devices');
       s.storage.sql.exec('DELETE FROM devices');
       s.storage.sql.exec('DELETE FROM meta');
     });
     await inRelay((s, relay) => new (relay.constructor as new (s: DurableObjectState, e: unknown) => Relay)(s, {}));
+    expect(await before.whenClosed()).toBe(1012);
 
     const old = await connectPc(`Bearer ${token}`);
     const sent = use(access, 'enviar_mensaje', { texto: 'hola' });

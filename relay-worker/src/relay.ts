@@ -123,6 +123,11 @@ export class Relay extends DurableObject<Env> {
     `);
     this.queue = new Queue(this.sql);
     ctx.storage.transactionSync(() => this.bringFromV07());
+    // A connection can outlive an update of the relay. One made with v0.7 does not say whose it is,
+    // so it could not be found: the PC connects again by itself.
+    for (const socket of ctx.getWebSockets()) {
+      if (!lineOf(socket).device) socket.close(1012, 'updated');
+    }
   }
 
   /**
@@ -576,6 +581,7 @@ export class Relay extends DurableObject<Env> {
 
   override webSocketClose(socket: WebSocket): void {
     const { device } = lineOf(socket);
+    if (!device) return;
     // The one that took its place may already be waiting for answers.
     if (this.ctx.getWebSockets(device).some((s) => s !== socket && s.readyState === WebSocket.OPEN)) return;
     if (device === PC) this.settleAll();

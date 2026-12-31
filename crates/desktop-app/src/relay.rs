@@ -576,7 +576,8 @@ mod tests {
             tell(peer, assistants()).await;
             let hello = hear(peer).await;
             assert_eq!(hello["type"], "hello");
-            self.wait_for(|s| *s == RelayStatus::On).await;
+            // The list arrives after the welcome, which is what turns the status on.
+            self.wait_for(|s| *s == RelayStatus::On && !self.relay.view().link.assistants.is_empty()).await;
             hello
         }
 

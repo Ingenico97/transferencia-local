@@ -3,11 +3,15 @@
 use egui::{vec2, Button, Color32, RichText, Sense, Stroke, Theme, ThemePreference, Ui, WidgetInfo, WidgetType};
 
 use crate::bridge::BridgeStatus;
+use crate::local_time::local_time;
+use crate::relay::{RelayStatus, RelayView};
+use crate::relay_audit::AuditEntry;
 use crate::icons::{icon_button, Icon};
 use crate::settings::{
     palette_seed, parse_bridge_port, Settings, MIN_BRIDGE_PORT, OWN, ZOOM_MAX, ZOOM_MIN,
 };
 use crate::theme::{bold, contrast, Colors, Seed, PALETTES};
+use zeroize::Zeroizing;
 
 pub enum PanelAction {
     Close,
@@ -20,6 +24,10 @@ pub enum PanelAction {
     WindowsNotifications,
     CopyBridgeToken,
     RotateBridgeToken,
+    LinkRelay { address: String, key: Zeroizing<String> },
+    UnlinkRelay,
+    CopyRelayAddress,
+    RevokeAssistant(String),
 }
 
 /// Data shown under "Más".
@@ -33,6 +41,7 @@ pub struct PanelInfo {
     pub device: String,
     pub sync_port: u16,
     pub bridge: BridgeStatus,
+    pub relay: RelayView,
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -234,6 +243,130 @@ fn bridge(ui: &mut Ui, settings: &mut Settings, status: &BridgeStatus) -> Option
     action
 }
 
+fn note(ui: &mut Ui, text: impl Into<String>, color: Color32) {
+    ui.label(RichText::new(text).size(12.5).color(color));
+}
+
+fn when(at_ms: u64) -> String {
+    let t = local_time(at_ms);
+    format!("{:02}-{:02} {:02}:{:02}", t.day, t.month, t.hour, t.minute)
+}
+
+fn call_in_words(entry: &AuditEntry) -> String {
+    let what = match entry.tool.as_str() {
+        "listar_equipos" => "vio los equipos",
+        "enviar_mensaje" => "envió un mensaje",
+        _ => "pidió algo desconocido",
+    };
+    let mut out = format!("{} · {} {what}", when(entry.at_ms), entry.assistant);
+    if let Some(error) = &entry.error {
+        out.push_str(&format!(" (no se hizo: {error})"));
+    }
+    out
+}
+
+/// Address and key of the relay, only while this PC is not linked.
+fn link_form(ui: &mut Ui, address: Option<&str>) -> Option<PanelAction> {
+    let id = ui.id().with("relay_link");
+    let (mut url, mut key) = ui
+        .data(|d| d.get_temp::<(String, Zeroizing<String>)>(id))
+        .unwrap_or_else(|| (address.unwrap_or_default().to_owned(), Zeroizing::default()));
+    let label = ui.label("Dirección del relevo");
+    ui.add(
+        egui::TextEdit::singleline(&mut url)
+            .hint_text("https://….workers.dev")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+    let label = ui.label("Clave única");
+    ui.add(
+        egui::TextEdit::singleline(&mut *key)
+            .password(true)
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+    let ready = !url.trim().is_empty() && !key.trim().is_empty();
+    let clicked = ui.add_enabled(ready, Button::new("Vincular este PC")).clicked();
+    let action = clicked.then(|| PanelAction::LinkRelay {
+        address: url.clone(),
+        key: std::mem::take(&mut key),
+    });
+    ui.data_mut(|d| d.insert_temp(id, (url, key)));
+    action
+}
+
+fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<PanelAction> {
+    let c = Colors::get(ui.ctx());
+    let mut action = None;
+    section(ui, "Acceso remoto");
+    ui.checkbox(&mut settings.remote_enabled, "Permitir mis asistentes de internet");
+    note(
+        ui,
+        "Claude o ChatGPT podrán ver tus equipos y enviar mensajes al chat, sin leerlo. Lo que \
+         envíen pasa por tu cuenta de Cloudflare, que técnicamente podría verlo.",
+        c.muted,
+    );
+    let (text, color) = match &relay.status {
+        RelayStatus::Off => ("Apagado".to_owned(), c.muted),
+        RelayStatus::NotLinked => ("Falta vincular este PC con tu relevo.".to_owned(), c.ink),
+        RelayStatus::Connecting => ("Conectando…".to_owned(), c.muted),
+        RelayStatus::On => ("Conectado".to_owned(), c.ink),
+        RelayStatus::Retrying(reason) => (format!("{reason} Reintentando…"), c.warn),
+        RelayStatus::Stopped(reason) => (reason.clone(), c.error),
+    };
+    note(ui, text, color);
+
+    if matches!(relay.status, RelayStatus::NotLinked | RelayStatus::Stopped(_)) {
+        action = link_form(ui, relay.address.as_deref()).or(action);
+    } else if let Some(address) = relay.address.as_deref().filter(|_| settings.remote_enabled) {
+        note(ui, address, c.muted);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Copiar dirección")
+                .on_hover_text("La que se pega en Claude o ChatGPT al agregar el conector.")
+                .clicked()
+            {
+                action = Some(PanelAction::CopyRelayAddress);
+            }
+            if ui
+                .button("Desvincular este PC")
+                .on_hover_text("Para volver a usarlo necesitarás la clave única.")
+                .clicked()
+            {
+                action = Some(PanelAction::UnlinkRelay);
+            }
+        });
+    }
+
+    if relay.status == RelayStatus::On {
+        ui.add_space(4.0);
+        if relay.assistants.is_empty() {
+            note(ui, "Aún no hay asistentes vinculados.", c.muted);
+        }
+        for assistant in &relay.assistants {
+            let used = assistant
+                .last_used_at_ms
+                .map_or_else(|| "sin usar".to_owned(), |at| format!("último uso {}", when(at)));
+            ui.push_id(&assistant.id, |ui| {
+                let detail = format!("{} · {used}", assistant.client);
+                if row(ui, &assistant.label, &detail, Some("Revocar")) {
+                    action = Some(PanelAction::RevokeAssistant(assistant.id.clone()));
+                }
+            });
+        }
+    }
+    if !relay.recent.is_empty() {
+        egui::CollapsingHeader::new("Registro de llamadas")
+            .id_salt("relay_log")
+            .show(ui, |ui| {
+                for entry in &relay.recent {
+                    note(ui, call_in_words(entry), if entry.ok { c.ink } else { c.warn });
+                }
+            });
+    }
+    action
+}
+
 pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<PanelAction> {
     let mut action = None;
     ui.add_space(8.0);
@@ -356,6 +489,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings, info: &PanelInfo) -> Option<Pa
             own_colors(ui, settings, theme);
 
             if let Some(asked) = bridge(ui, settings, &info.bridge) {
+                action = Some(asked);
+            }
+            if let Some(asked) = remote(ui, settings, &info.relay) {
                 action = Some(asked);
             }
 

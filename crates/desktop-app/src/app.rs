@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::background::{self, Tray};
 use crate::bridge::{BridgeController, BridgeStatus};
+use crate::relay::RelayController;
 use crate::clipboard::{
     cleanup_clipboard_temp, copy_secret, is_ctrl_v_held, read_clipboard_beyond_text, read_clipboard_content,
     ClipboardContent, PasteShortcut, PreparedClipboardImage,
@@ -228,6 +229,8 @@ struct RunningApp {
     engine: LocalChatEngine,
     /// `None` only while the app is closing.
     bridge: Option<BridgeController>,
+    /// The same.
+    relay: Option<RelayController>,
     sink: Arc<DesktopBlobSink>,
     data_dir: PathBuf,
     staging_dir: PathBuf,
@@ -482,10 +485,15 @@ impl TransferenciaApp {
             staging_dir.clone(),
             move || bridge_ctx.request_repaint(),
         );
+        let relay_ctx = egui_ctx.clone();
+        let relay = RelayController::new(rt.handle(), engine.clone(), data_dir.clone(), move || {
+            relay_ctx.request_repaint();
+        });
 
         RunningApp {
             engine,
             bridge: Some(bridge),
+            relay: Some(relay),
             sink,
             data_dir,
             staging_dir,
@@ -544,6 +552,9 @@ impl eframe::App for TransferenciaApp {
                     let settings = &self.settings.current;
                     bridge.set(settings.bridge_enabled.then_some(settings.bridge_port));
                 }
+                if let Some(relay) = &app.relay {
+                    relay.set(self.settings.current.remote_enabled);
+                }
                 if background::is_hidden() {
                     // Nobody to draw for.
                     return;
@@ -594,13 +605,22 @@ impl eframe::App for TransferenciaApp {
         if let AppMode::Running(app) = &mut self.mode {
             let engine = app.engine.clone();
             let bridge = app.bridge.take();
+            let relay = app.relay.take();
             info!("Closing desktop window; stopping LocalChatEngine cleanly");
             let _ = self.rt.block_on(async move {
                 tokio::time::timeout(Duration::from_secs(3), async move {
-                    // First the bridge, so that nothing new arrives while the engine closes.
-                    if let Some(bridge) = bridge {
-                        bridge.close().await;
-                    }
+                    // First these two, so that nothing new arrives while the engine closes.
+                    let bridge = async {
+                        if let Some(bridge) = bridge {
+                            bridge.close().await;
+                        }
+                    };
+                    let relay = async {
+                        if let Some(relay) = relay {
+                            relay.close().await;
+                        }
+                    };
+                    tokio::join!(bridge, relay);
                     engine.stop().await;
                 })
                 .await
@@ -1648,6 +1668,23 @@ impl RunningApp {
         }
     }
 
+    fn link_relay(&mut self, address: &str, key: &str) {
+        let Some(relay) = &self.relay else {
+            return;
+        };
+        if let Err(e) = relay.link(address, key) {
+            self.show_error(e);
+        }
+    }
+
+    fn copy_relay_address(&mut self) {
+        let Some(address) = self.relay.as_ref().and_then(|r| r.view().address) else {
+            return;
+        };
+        self.egui_ctx.copy_text(format!("{address}/mcp"));
+        self.show_flash("Dirección copiada. Pégala al agregar el conector.");
+    }
+
     fn show_error(&mut self, text: String) {
         self.banner = Some(UiBanner {
             kind: BannerKind::Error,
@@ -1912,6 +1949,7 @@ impl RunningApp {
                         .bridge
                         .as_ref()
                         .map_or(BridgeStatus::Off, BridgeController::status),
+                    relay: self.relay.as_ref().map(RelayController::view).unwrap_or_default(),
                 };
                 let action = egui::SidePanel::right("settings_panel")
                     .exact_width(330.0)
@@ -1929,6 +1967,19 @@ impl RunningApp {
                     Some(PanelAction::Rename) => self.ask_rename(None),
                     Some(PanelAction::CopyBridgeToken) => self.copy_bridge_token(),
                     Some(PanelAction::RotateBridgeToken) => self.rotate_bridge_token(),
+                    Some(PanelAction::LinkRelay { address, key }) => self.link_relay(&address, &key),
+                    Some(PanelAction::CopyRelayAddress) => self.copy_relay_address(),
+                    Some(PanelAction::UnlinkRelay) => {
+                        if let Some(relay) = &self.relay {
+                            relay.unlink();
+                        }
+                    }
+                    Some(PanelAction::RevokeAssistant(id)) => {
+                        if let Some(relay) = &self.relay {
+                            relay.revoke(id);
+                            self.show_flash("Asistente revocado. Ya no puede usar el chat.");
+                        }
+                    }
                     Some(PanelAction::WindowsNotifications) => {
                         let _ = open::that_detached("ms-settings:notifications");
                     }

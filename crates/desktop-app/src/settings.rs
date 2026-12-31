@@ -41,6 +41,8 @@ pub struct Settings {
     /// Other programs on this PC can read and send through the local bridge.
     pub bridge_enabled: bool,
     pub bridge_port: u16,
+    /// Assistants on the internet can use the chat through the person's own relay.
+    pub remote_enabled: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +62,7 @@ impl Default for Settings {
             tray_explained: false,
             bridge_enabled: false,
             bridge_port: DEFAULT_BRIDGE_PORT,
+            remote_enabled: false,
         }
     }
 }
@@ -141,6 +144,7 @@ impl Settings {
                 "avisos" => out.notifications = value != "no",
                 "bandeja_explicada" => out.tray_explained = value == "si",
                 "puente" => out.bridge_enabled = value == "si",
+                "remoto" => out.remote_enabled = value == "si",
                 "puente_puerto" => {
                     if let Some(port) = parse_bridge_port(value) {
                         out.bridge_port = port;
@@ -183,6 +187,7 @@ impl Settings {
             ("avisos", self.notifications),
             ("bandeja_explicada", self.tray_explained),
             ("puente", self.bridge_enabled),
+            ("remoto", self.remote_enabled),
         ] {
             out.push_str(&format!("{key}={}\n", if on { "si" } else { "no" }));
         }
@@ -291,6 +296,7 @@ mod tests {
         store.current.tray_explained = true;
         store.current.bridge_enabled = true;
         store.current.bridge_port = 50_123;
+        store.current.remote_enabled = true;
         store.save_if_changed();
         assert!(!store.is_dirty());
         assert_eq!(SettingsStore::load(dir.path()).current, store.current);
@@ -305,9 +311,9 @@ mod tests {
         assert_eq!(s.light.palette, "original", "Vesper has no light variant");
         assert_eq!(s.dark.palette, "original", "own colors were unreadable");
         assert_eq!(s.zoom, ZOOM_MAX);
-        for text in ["", "puente=quizas\npuente_puerto=80", "puente_puerto=99999", "puente_puerto=x"] {
+        for text in ["", "puente=quizas\nremoto=1\npuente_puerto=80", "puente_puerto=99999", "puente_puerto=x"] {
             let s = Settings::parse(text);
-            assert!(!s.bridge_enabled, "off unless it was turned on");
+            assert!(!s.bridge_enabled && !s.remote_enabled, "off unless it was turned on");
             assert_eq!(s.bridge_port, DEFAULT_BRIDGE_PORT);
         }
         assert_eq!(Settings::parse("colores_dia=ñandu1 a b").light.own, None);

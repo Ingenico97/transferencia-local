@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "transferencia-local",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-17",
+  // Needed to look up safely who an assistant is (OAuth client metadata).
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // Addresses of sign-in pages carry data of the request: nothing is kept.
+  "observability": { "enabled": false },
+  // Without an id, `wrangler deploy` creates it in the account of whoever deploys.
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  "durable_objects": { "bindings": [{ "name": "RELAY", "class_name": "Relay" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }]
+}

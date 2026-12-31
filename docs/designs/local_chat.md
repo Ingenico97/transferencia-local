@@ -8,7 +8,7 @@
 
 ## Overview
 
-**Transferencia Local** es una aplicación personal de mensajería y transferencia de archivos diseñada para tres dispositivos del mismo dueño: un computador con Windows 10/11, una tablet Android (API 29+) y un celular Android (API 29+). Mantiene un único hilo cronológico ("chat conmigo mismo") sincronizado sobre red local (LAN/Wi-Fi), sin cuentas de usuario, sin servidores en la nube y sin tráfico hacia internet en tiempo de ejecución.
+**Transferencia Local** es una aplicación personal de mensajería y transferencia de archivos diseñada para tres dispositivos del mismo dueño: un computador con Windows 10/11, una tablet Android (API 29+) y un celular Android (API 29+). Mantiene un único hilo cronológico ("chat conmigo mismo") sincronizado sobre red local (LAN/Wi-Fi), sin cuentas de usuario, sin servidores en la nube y sin tráfico hacia internet en tiempo de ejecución, salvo que la persona active el [acceso remoto](#acceso-remoto-mcp-a-través-de-un-relevo-propio) (v0.7.0).
 
 El núcleo de metadatos, verificación de integridad y red reside en crates Rust compartidos (`core-storage` y `core-sync`). La interfaz de escritorio corre como aplicación nativa en Rust (`egui`/`eframe`) y la interfaz móvil en Android usa Jetpack Compose conectado al núcleo mediante `core-ffi` (UniFFI y `cargo-ndk`). Los archivos enviados no se almacenan dentro de la base de datos: los archivos recibidos se entregan directamente en carpetas del usuario (`Transferencia local` dentro de la carpeta Documentos del sistema en Windows y `Descargas` vía `MediaStore.Downloads` en Android).
 
@@ -334,6 +334,7 @@ Dependencias exactas del workspace (`[workspace.dependencies]`):
     *   Base de datos: `%LOCALAPPDATA%\TransferenciaLocal\local_chat.redb`
     *   Staging `.part`: `%LOCALAPPDATA%\TransferenciaLocal\staging\<blake3_lower_hex>.part`
     *   Logs: `%LOCALAPPDATA%\TransferenciaLocal\logs\local_chat.log`
+    *   Acceso remoto: `relay_token` (dirección del relevo y token de este PC) y `mcp_audit.jsonl` (registro de llamadas), en la misma carpeta y solo legibles por el usuario
     *   Token del puente local: `%LOCALAPPDATA%\TransferenciaLocal\bridge_token` (se crea al activarlo por primera vez)
     *   Buzón recibido: `dirs::document_dir().join("Transferencia local")` (respaldo si `document_dir()` devuelve `None`: `%USERPROFILE%\Transferencia local` con advertencia en UI)
 *   **Android:**
@@ -809,6 +810,33 @@ Un mensaje con archivo llega antes que el archivo. Mientras `file.state` no sea 
 *   Con `copy_to_inbox` en `true` se envía una copia guardada en la carpeta de recibidos, así que el original se puede borrar o cambiar enseguida. Con `false` se comparte el original, que debe seguir en su lugar hasta que los demás equipos lo descarguen.
 *   Se rechazan con 400 las rutas relativas, de red (también las unidades asignadas, como `Z:`), de dispositivo, con flujos alternativos (`archivo:otro`) y las carpetas; con 403 los enlaces simbólicos, lo que en realidad está fuera de los discos del PC y los archivos internos de la app. Si el archivo no existe responde 404, si supera 4 GiB 413 y si falta espacio 507.
 *   Si otro programa tiene el archivo bloqueado responde **423**: basta con cerrarlo y reintentar.
+
+## Acceso remoto (MCP a través de un relevo propio)
+
+Desde la v0.7.0, asistentes de internet como Claude o ChatGPT pueden enviar mensajes al chat. No cambia Android, `core-ffi`, el protocolo ni `DB_SCHEMA_VERSION`.
+
+```text
+Asistente ── HTTPS (MCP + OAuth) ──▶ relay-worker (Cloudflare de la persona) ◀── WSS que abre el PC ── relay.rs ──▶ LocalChatEngine ── LAN ──▶ Android
+```
+
+### Piezas
+
+*   **`relay-worker/`:** un Worker con `@cloudflare/workers-oauth-provider` y el SDK oficial de MCP, y un único Durable Object (`Relay`) que mantiene la conexión del PC. Cada persona lo instala en su cuenta; nadie opera uno compartido.
+*   **`crates/desktop-app/src/relay.rs`:** la conexión saliente (`tokio-tungstenite` con `rustls` y `ring`), la vinculación y las herramientas. `relay_audit.rs` escribe el registro.
+
+### Decisiones
+
+*   **Herramientas fijas:** `listar_equipos` y `enviar_mensaje`. No hay forma de leer el chat, los archivos ni ejecutar nada.
+*   **Sin aprobaciones en el PC.** Se vincula una vez en el navegador, con la clave única (`OWNER_KEY`, secreto de Cloudflare de 24 caracteres o más). No se crea sesión: la clave se pide en cada vinculación, así que ninguna página puede aprobar en nombre del dueño. Diez intentos fallidos desde una red la frenan diez minutos.
+*   **Sin registro abierto (DCR).** Los asistentes se identifican con CIMD, que comprueba su dominio. La página advierte si no es `claude.ai` ni `chatgpt.com`. Hasta que la clave es correcta no se escribe ninguna autorización.
+*   **Revocación inmediata.** Cada llamada comprueba en el Durable Object que el asistente siga vinculado; no depende de que caduque el token ni de cuánto tarde KV en propagarse. La sesión de cada asistente dura un año desde su último uso.
+*   **Identidad del PC.** La clave única se usa una vez y se cambia por un token propio de 32 bytes, guardado junto a su dirección en `relay_token` (solo legible por el usuario). El relevo solo guarda su SHA-256. Un relevo atiende a un PC: el último vinculado reemplaza al anterior.
+*   **Etiqueta.** El PC antepone `[Nombre]`, elegido al vincular, y la pone en una línea aparte si el texto empieza con un título, una lista o similar.
+*   **Límites:** por asistente, 20 consultas y 15 mensajes por minuto, y 100 mensajes por hora; 40 llamadas por minuto en total. El PC aplica además los suyos: 60 por minuto y 4 a la vez.
+*   **Registro.** Una línea JSON por llamada: quién, qué, tamaño y resultado, nunca el contenido. Si no se puede escribir, la llamada se rechaza. Rota al llegar a 1 MiB.
+*   **Respuesta incierta.** Si la conexión se corta después de entregar la llamada, el asistente recibe que «puede que sí» se haya hecho. El relevo no reintenta, para no duplicar mensajes.
+*   **Costo en reposo.** El PC envía `ping` cada 30 s y Cloudflare responde sin despertar el objeto. `GET /mcp` devuelve 405, así que ningún asistente deja conexiones abiertas. Sin `ping` durante 75 s, el PC se da por desconectado.
+*   **Riesgo aceptado:** Cloudflare descifra el tráfico y podría leer lo que envían los asistentes. El relevo no guarda mensajes y tiene los registros apagados. Quien obtenga la clave única puede vincular un asistente o reemplazar al PC.
 
 ## Cambios de la v0.6.1 y la v0.6.2
 

@@ -34,7 +34,13 @@ serde_json = "1"
 serde.workspace = true
 subtle.workspace = true
 rand.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+
+# Acceso remoto: conexión que abre este PC hacia el relevo
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rustls.workspace = true
+webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Bandeja del sistema

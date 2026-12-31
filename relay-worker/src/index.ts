@@ -6,10 +6,12 @@ import {
 } from '@cloudflare/workers-oauth-provider';
 import { cleanLabel, consentPage, isKnownClient, MAX_LABEL, messagePage } from './consent';
 import { relayOf, type Env } from './env';
-import { serveMcp } from './mcp';
+import { serveMcp, warmUp } from './mcp';
 import { checkOwnerKey, MIN_KEY_LENGTH, type KeyCheck } from './owner';
 
 export { Relay } from './relay';
+
+await warmUp();
 
 const USER = 'owner';
 const SCOPE = 'chat';

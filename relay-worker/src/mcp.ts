@@ -1,4 +1,4 @@
-import { createMcpHandler, McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { createMcpHandler, McpServer, type CallToolResult, type Transport } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { CallResult, Tool } from './relay';
 
@@ -68,7 +68,7 @@ function sayWithImage(data: Record<string, unknown>): CallToolResult {
   return result;
 }
 
-const OFFLINE = () => say('El PC está apagado, suspendido o sin internet. No se hizo nada.', true);
+const OFFLINE = () => say('El PC no está conectado: puede estar apagado, suspendido o sin internet, o tener cerrada la app Transferencia Local. No se hizo nada.', true);
 const WRITES = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 
 function toResult(result: CallResult, offline: () => CallToolResult): CallToolResult {
@@ -95,6 +95,8 @@ function buildServer(call: Call): McpServer {
   const server = new McpServer(
     { name: 'transferencia-local', title: 'Transferencia Local', version: '0.7.1' },
     {
+      // The tools never change: nobody has to stay connected to be told.
+      capabilities: { tools: { listChanged: false } },
       instructions:
         'Envía mensajes, archivos y pantallazos al chat privado de la persona, que ve en su PC y en sus equipos Android. ' +
         'Todo lo enviado llega a todos sus equipos emparejados; no se puede elegir uno.',
@@ -158,4 +160,32 @@ export function serveMcp(request: Request, call: Call): Promise<Response> {
     maxRequestBodySize: MAX_BODY,
     onerror: () => {},
   }).fetch(request);
+}
+
+/**
+ * Answer one of each kind of request that goes nowhere. With so little use, almost every call finds
+ * a Worker that has just started, and the first answer costs several times the 10 ms that the free
+ * plan gives to a request. Starting has its own, much longer, allowance.
+ */
+export async function warmUp(): Promise<void> {
+  const nothing: Call = async () => ({ status: 'ok', data: {} });
+  const clientInfo = { name: 'warm-up', version: '1' };
+  for (const [method, params] of [
+    ['initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo }],
+    ['tools/list', {}],
+    ['tools/call', { name: 'enviar_mensaje', arguments: { texto: 'x' } }],
+    ['tools/call', { name: 'enviar_archivo', arguments: { modo: 'contenido_nube', nombre: 'x', contenido_texto: 'x' } }],
+    ['tools/call', { name: 'sacar_pantallazo', arguments: {} }],
+  ] as const) {
+    // Straight to the server: while starting, a Worker cannot read a request.
+    const server = buildServer(nothing);
+    await new Promise<void>((resolve, reject) => {
+      const line: Transport = {
+        start: async () => {},
+        close: async () => {},
+        send: async () => resolve(),
+      };
+      server.connect(line).then(() => line.onmessage?.({ jsonrpc: '2.0', id: 1, method, params }), reject);
+    });
+  }
 }

@@ -1,11 +1,9 @@
 import { createMcpHandler, McpServer, type CallToolResult, type Transport } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import type { CallResult, Tool } from './relay';
+import { MAX_FILE_BYTES, type CallResult, type Tool } from './relay';
 
 /** The chat takes up to 65536 bytes, with the assistant's label included. */
 export const MAX_TEXT_BYTES = 65_000;
-/** Of a file written by an assistant, once decoded. */
-export const MAX_FILE_BYTES = 1536 * 1024;
 /** Room for that file in base64, or as text with some characters written escaped. */
 const MAX_BODY = 2560 * 1024;
 
@@ -37,7 +35,6 @@ const FILE = z.object({
     .max(400)
     .describe('Nombre exacto con su extensión. En carpeta_pc puede incluir una subcarpeta, como reportes/enero.pdf.'),
   contenido_texto: z.string().optional().describe('Solo en contenido_nube: el contenido, si es texto.'),
-  // Decoded and measured in the PC: here there is little time to do it.
   contenido_base64: z
     .string()
     .max(Math.ceil(MAX_FILE_BYTES / 3) * 4)
@@ -99,14 +96,15 @@ function buildServer(call: Call): McpServer {
       capabilities: { tools: { listChanged: false } },
       instructions:
         'Envía mensajes, archivos y pantallazos al chat privado de la persona, que ve en su PC y en sus equipos Android. ' +
-        'Todo lo enviado llega a todos sus equipos emparejados; no se puede elegir uno.',
+        'Todo lo enviado llega a todos sus equipos; no se puede elegir uno. Si alguno está apagado o sin internet, ' +
+        'lo recibe al conectarse: no lo envíes otra vez.',
     },
   );
   server.registerTool(
     'listar_equipos',
     {
       title: 'Listar equipos',
-      description: 'Dice si el PC está conectado y qué equipos emparejados están ahora en su red.',
+      description: 'Dice qué equipos tiene la persona, cuáles están conectados y cuánto les falta recibir.',
       inputSchema: NOTHING,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -133,7 +131,7 @@ function buildServer(call: Call): McpServer {
       title: 'Enviar archivo',
       description:
         'Envía un archivo al chat de la persona: uno que ya está en la carpeta de recibidos de su PC, o uno nuevo ' +
-        'que escribas tú. No puedes ver qué hay en esa carpeta: si no sabes el nombre exacto, pregúntalo.',
+        'que escribas tú. Lo primero necesita el PC encendido. No puedes ver qué hay en esa carpeta: si no sabes el nombre exacto, pregúntalo.',
       inputSchema: FILE,
       annotations: WRITES,
     },

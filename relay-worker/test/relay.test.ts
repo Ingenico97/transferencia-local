@@ -1,176 +1,6 @@
-import { env as testEnv, runInDurableObject } from 'cloudflare:test';
-import { exports } from 'cloudflare:workers';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { Env } from '../src/env';
+import { describe, expect, it } from 'vitest';
 import { networkOf } from '../src/owner';
-import type { Relay } from '../src/relay';
-
-const env = testEnv as unknown as Env;
-const SELF = (exports as unknown as { default: Fetcher }).default;
-const ORIGIN = 'https://relevo.example';
-const KEY = 'clave-de-prueba-0123456789abcdef';
-const CLAUDE = 'https://claude.ai/oauth/client.json';
-const CHATGPT = 'https://chatgpt.com/oauth/client.json';
-const CALLBACKS: Record<string, string> = {
-  [CLAUDE]: 'https://claude.ai/api/mcp/auth_callback',
-  [CHATGPT]: 'https://chatgpt.com/connector_platform_oauth_redirect',
-  'https://raro.example/client.json': 'https://raro.example/cb',
-};
-const VERIFIER = 'v'.repeat(64);
-
-type Json = Record<string, any>;
-let ip = 0;
-const newIp = () => `203.0.113.${++ip}`;
-const relay = () => env.RELAY.get(env.RELAY.idFromName('owner'));
-
-function fetchRelay(path: string, init: RequestInit = {}): Promise<Response> {
-  return SELF.fetch(`${ORIGIN}${path}`, { redirect: 'manual', ...init });
-}
-
-async function authorizePath(client: string, extra: Record<string, string> = {}): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(VERIFIER)));
-  const challenge = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-  return `/authorize?${new URLSearchParams({
-    response_type: 'code',
-    client_id: client,
-    redirect_uri: CALLBACKS[client]!,
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    state: 'estado',
-    resource: `${ORIGIN}/mcp`,
-    ...extra,
-  })}`;
-}
-
-async function approve(client: string, label: string, key = KEY, from = newIp()): Promise<Response> {
-  const body = new URLSearchParams({ label, key }).toString();
-  return fetchRelay(await authorizePath(client), {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded',
-      'content-length': String(body.length),
-      'cf-connecting-ip': from,
-    },
-    body,
-  });
-}
-
-async function tokens(params: Record<string, string>): Promise<Response> {
-  return fetchRelay('/oauth/token', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(params).toString(),
-  });
-}
-
-async function link(client = CLAUDE, label = 'Claude'): Promise<{ access: string; refresh: string }> {
-  const response = await approve(client, label);
-  expect(response.status).toBe(302);
-  const back = new URL(response.headers.get('location')!);
-  expect(back.origin + back.pathname).toBe(CALLBACKS[client]);
-  expect(back.searchParams.get('state')).toBe('estado');
-  const got = (await (
-    await tokens({
-      grant_type: 'authorization_code',
-      code: back.searchParams.get('code')!,
-      client_id: client,
-      redirect_uri: CALLBACKS[client]!,
-      code_verifier: VERIFIER,
-    })
-  ).json()) as Json;
-  return { access: got.access_token, refresh: got.refresh_token };
-}
-
-async function rpc(access: string, method: string, params: Json = {}, headers: Record<string, string> = {}) {
-  return fetchRelay('/mcp', {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${access}`,
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-protocol-version': '2025-11-25',
-      ...headers,
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-}
-
-/** The answer, whether it comes as JSON or as a single event. */
-async function answer(response: Response): Promise<Json> {
-  const text = await response.text();
-  return JSON.parse(text.startsWith('{') ? text : /^data: (\{.*)$/m.exec(text)![1]!);
-}
-
-async function use(access: string, name: string, args: Json = {}): Promise<Json> {
-  const response = await rpc(access, 'tools/call', { name, arguments: args });
-  expect(response.status).toBe(200);
-  return (await answer(response)).result;
-}
-
-class Pc {
-  readonly messages: Json[] = [];
-  closed: number | null = null;
-  private waiting: (() => void)[] = [];
-
-  constructor(readonly socket: WebSocket) {
-    socket.accept();
-    socket.addEventListener('message', (e) => {
-      if (e.data === 'pong') return;
-      this.messages.push(JSON.parse(e.data as string));
-      this.waiting.splice(0).forEach((f) => f());
-    });
-    socket.addEventListener('close', (e) => {
-      this.closed = e.code;
-      this.waiting.splice(0).forEach((f) => f());
-    });
-  }
-
-  async next(type: string): Promise<Json> {
-    for (;;) {
-      const at = this.messages.findIndex((m) => m.type === type);
-      if (at >= 0) return this.messages.splice(at, 1)[0]!;
-      await new Promise<void>((resolve) => this.waiting.push(resolve));
-    }
-  }
-
-  async whenClosed(): Promise<number> {
-    while (this.closed === null) await new Promise<void>((resolve) => this.waiting.push(resolve));
-    return this.closed;
-  }
-
-  say(message: Json) {
-    this.socket.send(JSON.stringify(message));
-  }
-
-  async answerNext(reply: Json): Promise<Json> {
-    const call = await this.next('call');
-    this.say({ type: 'result', id: call.id, ...reply });
-    return call;
-  }
-}
-
-const open: Pc[] = [];
-beforeEach(async () => {
-  await runInDurableObject(relay(), (_: Relay, state) => {
-    for (const table of ['pc', 'assistants', 'events']) state.storage.sql.exec(`DELETE FROM ${table}`);
-  });
-  for (const { name } of (await env.OAUTH_KV.list()).keys) await env.OAUTH_KV.delete(name);
-});
-afterEach(() => open.splice(0).forEach((pc) => pc.closed === null && pc.socket.close(1000)));
-
-function dial(authorization: string, headers: Record<string, string> = {}): Promise<Response> {
-  return fetchRelay('/device', {
-    headers: { upgrade: 'websocket', 'x-relay-protocol': '1', 'cf-connecting-ip': newIp(), authorization, ...headers },
-  });
-}
-
-async function connectPc(authorization = `Owner ${KEY}`): Promise<Pc> {
-  const response = await dial(authorization);
-  expect(response.status).toBe(101);
-  const pc = new Pc(response.webSocket!);
-  open.push(pc);
-  return pc;
-}
+import { CHATGPT, CLAUDE, KEY, ORIGIN, answer, approve, authorizePath, connectPc, dial, env, fetchRelay, inRelay, link, newIp, rpc, tokens, type Json, use } from './helpers';
 
 describe('sign-in', () => {
   it('says where to sign in, and does not let anyone register', async () => {
@@ -190,7 +20,7 @@ describe('sign-in', () => {
     expect(page.status).toBe(200);
     expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     const text = await page.text();
-    expect(text).toContain('¿Vincular Claude con tu PC?');
+    expect(text).toContain('¿Vincular Claude con tus equipos?');
     expect(text).not.toContain('No es un asistente conocido');
 
     const odd = await (await fetchRelay(await authorizePath('https://raro.example/client.json'))).text();
@@ -335,8 +165,8 @@ describe('assistants', () => {
   it('does not trust a PC that went silent', async () => {
     const { access } = await link();
     await connectPc();
-    await runInDurableObject(relay(), (_: Relay, state) => {
-      for (const s of state.getWebSockets()) s.serializeAttachment({ since: Date.now() - 80_000 });
+    await inRelay((state) => {
+      for (const s of state.getWebSockets()) s.serializeAttachment({ ...s.deserializeAttachment(), since: Date.now() - 80_000 });
     });
     expect((await use(access, 'enviar_mensaje', { texto: 'x' })).content[0].text).toContain('No se hizo nada');
   });

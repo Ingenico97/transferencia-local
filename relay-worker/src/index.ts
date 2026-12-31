@@ -16,7 +16,8 @@ await warmUp();
 const USER = 'owner';
 const SCOPE = 'chat';
 const YEAR = 365 * 24 * 3600;
-const PROTOCOL = '1';
+/** The first one is the PC up to v0.7. */
+const PROTOCOLS = ['1', '2'];
 const MAX_FORM = 4 * 1024;
 
 type Props = { assistantId: string };
@@ -36,7 +37,7 @@ const pages = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === '/authorize') return authorize(request, env);
-    if (pathname === '/device') return connectPc(request, env);
+    if (pathname === '/device') return connectDevice(request, env);
     if (pathname === '/' && request.method === 'GET') {
       return messagePage('Transferencia Local', 'Este es un relevo privado. Aquí no hay nada que ver.', 200);
     }
@@ -96,14 +97,18 @@ async function authorize(request: Request, env: Env): Promise<Response> {
   }
 }
 
-/** The PC connects here: `Owner <key>` the first time and `Bearer <its own token>` afterwards. */
-async function connectPc(request: Request, env: Env): Promise<Response> {
+/**
+ * The devices connect here with `Bearer <its own token>`. The first time, the PC does it with
+ * `Owner <key>` and an Android with `Code <the one that the PC shows>`.
+ */
+async function connectDevice(request: Request, env: Env): Promise<Response> {
   if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 426 });
   // Browsers always send it, and no web page has any business here.
   if (request.headers.has('origin')) return new Response(null, { status: 403 });
-  if (request.headers.get('x-relay-protocol') !== PROTOCOL) return new Response(null, { status: 400 });
+  const protocol = request.headers.get('x-relay-protocol') ?? '';
+  if (!PROTOCOLS.includes(protocol)) return new Response(null, { status: 400 });
 
-  const headers = new Headers({ upgrade: 'websocket' });
+  const headers = new Headers({ upgrade: 'websocket', 'x-relay-protocol': protocol });
   const authorization = request.headers.get('authorization') ?? '';
   if (authorization.startsWith('Owner ')) {
     const check = await checkOwnerKey(env, authorization.slice('Owner '.length), ipOf(request));

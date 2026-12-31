@@ -1,0 +1,29 @@
+{
+  "about": "An item sealed by the relay (relay-worker/src/seal.ts). The key is only for tests.",
+  "relay_id": "000102030405060708090a0b0c0d0e0f",
+  "device": {
+    "private_key": "SFQupjNOie5IytHEDy7kM4plCGPrMwqmJKxLQ2KzkGs=",
+    "public_key": "iOtHOS5ERBgiFla0Fh9iCCdIDT0zVFJRqYzx0w3lzAQ=",
+    "jwk": {
+      "kty": "OKP",
+      "crv": "X25519",
+      "d": "SFQupjNOie5IytHEDy7kM4plCGPrMwqmJKxLQ2KzkGs",
+      "x": "iOtHOS5ERBgiFla0Fh9iCCdIDT0zVFJRqYzx0w3lzAQ"
+    }
+  },
+  "item": {
+    "seq": 1,
+    "msg_id": "019b75d2a5007abc8def0123456789ab",
+    "created_at_ms": 1798740000000,
+    "epk": "kcQs03eAXg3WXlXOBDQQddZx6Y7OSXJEPA6bI6wdxiQ=",
+    "key": "TtsTnAIMu01fsx5JTl6MixNfLshcXkw01uhKQZ9AwoSVUv3gLc7IwtuvN8W+ZX7s",
+    "data": "YBDxC00AZ6c9byIybENPfL04wpOuAI78i9OYyzclurWOuw176JJKybrMYWayBP4AqfT0j5LDYlr60hcTl4tQN5tRdW5BOO5LqufSo3TTUUWS3I5S/rGt4YYsiHdk9XbE4MGxhsjLiz1gEY0="
+  },
+  "head": {
+    "kind": "file",
+    "label": "Claude",
+    "name": "año 2026.txt",
+    "comment": "¿Lo ves? 👋"
+  },
+  "file": "aG9sYQo="
+}

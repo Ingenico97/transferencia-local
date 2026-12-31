@@ -1,6 +1,8 @@
 # Relevo de Transferencia Local
 
-Programa opcional que permite a Claude o ChatGPT enviar mensajes a tu chat. Funciona en tu propia cuenta de Cloudflare, con el plan gratis, y no guarda los mensajes.
+Programa opcional que permite a Claude o Antigravity enviar mensajes a tu chat. Funciona en tu propia cuenta de Cloudflare, con el plan gratis.
+
+Lo que envían llega a todos tus equipos. Si alguno está apagado o sin internet, lo espera hasta 7 días, cifrado para que solo ese equipo pueda abrirlo. Se borra en cuanto lo tienen todos. Cloudflare podría verlo solo en el instante en que llega, antes de cifrarse.
 
 ## Instalarlo
 
@@ -43,5 +45,7 @@ npm.cmd test
 ```powershell
 npm.cmd run check
 ```
+
+`test/measure.mjs` usa durante un minuto un relevo de prueba, para saber si cabe en el tiempo que da el plan gratis. No lo uses con el tuyo: ocuparía el lugar de tu PC.
 
 Para probarlo en este PC, crea `.dev.vars` con `OWNER_KEY=…` y usa `npm.cmd run dev`. La app acepta `http://localhost:8787`.

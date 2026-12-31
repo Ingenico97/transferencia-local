@@ -1,7 +1,11 @@
 import type { ConsentDescription } from '@cloudflare/workers-oauth-provider';
 
 /** Services whose domain is checked and that need no warning. */
-const KNOWN: Record<string, string> = { 'claude.ai': 'Claude', 'chatgpt.com': 'ChatGPT' };
+const KNOWN: Record<string, string> = {
+  'claude.ai': 'Claude',
+  'chatgpt.com': 'ChatGPT',
+  'antigravity.google': 'Antigravity',
+};
 
 export const MAX_LABEL = 24;
 
@@ -63,7 +67,7 @@ export function consentPage(details: ConsentDescription, error?: string, label?:
   const warnings = [
     known
       ? ''
-      : `<p class="warn">No es Claude ni ChatGPT. Dice llamarse «${escape(details.clientName)}»` +
+      : `<p class="warn">No es un asistente conocido. Dice llamarse «${escape(details.clientName)}»` +
         `${domain ? ` y viene de <strong>${escape(domain)}</strong>` : ' y nadie comprobó su nombre'}. ` +
         `Continúa solo si tú lo estás agregando ahora.</p>`,
     details.redirectIsLoopback

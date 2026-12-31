@@ -191,10 +191,10 @@ describe('sign-in', () => {
     expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     const text = await page.text();
     expect(text).toContain('¿Vincular Claude con tu PC?');
-    expect(text).not.toContain('No es Claude ni ChatGPT');
+    expect(text).not.toContain('No es un asistente conocido');
 
     const odd = await (await fetchRelay(await authorizePath('https://raro.example/client.json'))).text();
-    expect(odd).toContain('No es Claude ni ChatGPT');
+    expect(odd).toContain('No es un asistente conocido');
     expect(odd).toContain('raro.example');
     expect(odd).not.toContain('<script>');
   });

@@ -828,7 +828,7 @@ Asistente ── HTTPS (MCP + OAuth) ──▶ relay-worker (Cloudflare de la pe
 
 *   **Herramientas fijas:** `listar_equipos` y `enviar_mensaje`. No hay forma de leer el chat, los archivos ni ejecutar nada.
 *   **Sin aprobaciones en el PC.** Se vincula una vez en el navegador, con la clave única (`OWNER_KEY`, secreto de Cloudflare de 24 caracteres o más). No se crea sesión: la clave se pide en cada vinculación, así que ninguna página puede aprobar en nombre del dueño. Diez intentos fallidos desde una red la frenan diez minutos.
-*   **Sin registro abierto (DCR).** Los asistentes se identifican con CIMD, que comprueba su dominio. La página advierte si no es `claude.ai` ni `chatgpt.com`. Hasta que la clave es correcta no se escribe ninguna autorización.
+*   **Sin registro abierto (DCR).** Los asistentes se identifican con CIMD, que comprueba su dominio. La página advierte si no es `claude.ai`, `chatgpt.com` ni `antigravity.google`. Hasta que la clave es correcta no se escribe ninguna autorización.
 *   **Revocación inmediata.** Cada llamada comprueba en el Durable Object que el asistente siga vinculado; no depende de que caduque el token ni de cuánto tarde KV en propagarse. La sesión de cada asistente dura un año desde su último uso.
 *   **Identidad del PC.** La clave única se usa una vez y se cambia por un token propio de 32 bytes, guardado junto a su dirección en `relay_token` (solo legible por el usuario). El relevo solo guarda su SHA-256. Un relevo atiende a un PC: el último vinculado reemplaza al anterior.
 *   **Etiqueta.** El PC antepone `[Nombre]`, elegido al vincular, y la pone en una línea aparte si el texto empieza con un título, una lista o similar.

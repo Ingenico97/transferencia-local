@@ -77,7 +77,7 @@ export function consentPage(details: ConsentDescription, error?: string, label?:
   return html(
     `Vincular ${who}`,
     `<h1>¿Vincular ${escape(who)} con tu PC?</h1>
-<p>Podrá ver qué equipos tienes conectados y enviar mensajes a tu chat, sin volver a preguntarte. No podrá leer el chat.</p>
+<p>Podrá ver qué equipos tienes conectados, enviar mensajes y archivos a tu chat y sacar pantallazos de tu PC, sin volver a preguntarte. No podrá leer el chat, salvo lo que se vea en un pantallazo.</p>
 <p>El acceso se entrega a <strong>${escape(details.redirectHost)}</strong>.</p>
 ${warnings}${error ? `<p class="error" role="alert">${escape(error)}</p>` : ''}
 <form method="post">

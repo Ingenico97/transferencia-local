@@ -8,11 +8,16 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use core_storage::{msg_id_to_uuid_string, StorageError, MAX_TEXT_MESSAGE_BYTES};
-use core_sync::{ring_crypto_provider, LocalChatEngine, SyncError};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
+use core_storage::{
+    check_free_space, hash_file, msg_id_to_uuid_string, sanitize_filename, MessageBody, StorageError,
+    MAX_CAPTION_BYTES, MAX_TEXT_MESSAGE_BYTES,
+};
+use core_sync::{ring_crypto_provider, BlobSink, LocalChatEngine, SyncError};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -28,8 +33,12 @@ use tracing::{info, warn};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+use crate::bridge::find_in_inbox;
+use crate::clipboard::{cleanup_clipboard_temp, encode_rgba_to_staging_png};
 use crate::private_file::write_private;
 use crate::relay_audit::{AuditEntry, AuditLog};
+use crate::screenshot::{self, Screen};
+use crate::sink::DesktopBlobSink;
 
 const CREDENTIALS_FILE: &str = "relay_token";
 const PROTOCOL: &str = "1";
@@ -38,7 +47,10 @@ pub const MIN_KEY_LENGTH: usize = 24;
 const MAX_CONCURRENT: usize = 4;
 /// Of all the assistants together, in case the relay stopped limiting them.
 const MAX_CALLS_PER_MINUTE: usize = 60;
-const MAX_INCOMING: usize = 1024 * 1024;
+const MAX_SCREENSHOTS_PER_MINUTE: usize = 6;
+const MAX_INCOMING: usize = 4 * 1024 * 1024;
+/// Of a file written by an assistant. The free plan of Cloudflare has little time for more.
+const MAX_NEW_FILE: usize = 1536 * 1024;
 const MAX_LABEL_CHARS: usize = 24;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -109,12 +121,18 @@ pub struct RelayController {
 
 struct Shared {
     engine: LocalChatEngine,
+    sink: Arc<DesktopBlobSink>,
+    data_dir: PathBuf,
+    staging_dir: PathBuf,
     path: PathBuf,
     audit: AuditLog,
     credentials: Mutex<Option<Credentials>>,
     view: Mutex<RelayView>,
     slots: Arc<Semaphore>,
     calls: Mutex<VecDeque<Instant>>,
+    screenshots: Mutex<VecDeque<Instant>>,
+    /// The assistants can see the screenshots.
+    preview: AtomicBool,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -127,7 +145,9 @@ impl RelayController {
     pub fn new(
         rt: &tokio::runtime::Handle,
         engine: LocalChatEngine,
+        sink: Arc<DesktopBlobSink>,
         data_dir: PathBuf,
+        staging_dir: PathBuf,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let path = data_dir.join(CREDENTIALS_FILE);
@@ -143,11 +163,16 @@ impl RelayController {
                 recent: audit.recent(RECENT),
             }),
             engine,
+            sink,
+            data_dir,
+            staging_dir,
             path,
             audit,
             credentials: Mutex::new(credentials),
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
-            calls: Mutex::new(VecDeque::new()),
+            calls: Mutex::default(),
+            screenshots: Mutex::default(),
+            preview: AtomicBool::new(false),
             changed: Box::new(changed),
         });
         let (want, wanted) = watch::channel(false);
@@ -161,7 +186,8 @@ impl RelayController {
         }
     }
 
-    pub fn set(&self, on: bool) {
+    pub fn set(&self, on: bool, preview: bool) {
+        self.shared.preview.store(preview, Ordering::Relaxed);
         self.want.send_if_modified(|current| std::mem::replace(current, on) != on);
     }
 
@@ -585,14 +611,16 @@ impl Shared {
             assistant: label.clone(),
             assistant_id: call.assistant.id.chars().take(64).collect(),
             tool: call.tool.chars().take(64).collect(),
-            bytes: text.map_or(0, str::len),
+            bytes: text.map_or(0, str::len) as u64,
             ok: false,
             error: None,
             msg_id: None,
+            file: None,
+            preview: false,
         };
         let done = match Arc::clone(&self.slots).try_acquire_owned() {
             Err(_) => Err("El PC está ocupado con otras llamadas. Reintenta en unos segundos.".into()),
-            Ok(_slot) if !self.has_room() => {
+            Ok(_slot) if !has_room(&self.calls, MAX_CALLS_PER_MINUTE) => {
                 Err("Demasiadas llamadas seguidas. Espera un minuto.".into())
             }
             Ok(_slot) => {
@@ -601,6 +629,8 @@ impl Shared {
                     Ok(Ok(())) => match call.tool.as_str() {
                         "listar_equipos" => self.list_devices().await,
                         "enviar_mensaje" => self.send_message(&label, text.unwrap_or_default()).await,
+                        "enviar_archivo" => self.send_file(&label, &call.args, &mut entry).await,
+                        "sacar_pantallazo" => self.screenshot(&label, &call.args, &mut entry).await,
                         _ => Err("Esta versión de la app no sabe hacer eso.".into()),
                     },
                     failed => {
@@ -633,18 +663,6 @@ impl Shared {
         done
     }
 
-    fn has_room(&self) -> bool {
-        let mut calls = lock(&self.calls);
-        while calls.front().is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
-            calls.pop_front();
-        }
-        let room = calls.len() < MAX_CALLS_PER_MINUTE;
-        if room {
-            calls.push_back(Instant::now());
-        }
-        room
-    }
-
     async fn list_devices(&self) -> Done {
         let peers = self.engine.list_peers().await.map_err(|e| plain_error(&e))?;
         let nicknames = self.engine.chat_meta().await.map_err(|e| plain_error(&e))?.nicknames;
@@ -674,22 +692,204 @@ impl Shared {
             return Err("El texto es demasiado largo.".into());
         }
         let record = self.engine.send_text(text).await.map_err(|e| plain_error(&e))?;
+        Ok(self.sent(&record.msg_id).await)
+    }
+
+    /// The answer when something is already in the chat.
+    async fn sent(&self, msg_id: &[u8; 16]) -> Value {
         // It is already saved: not knowing who is online is no reason to say that it failed.
         let online = self
             .engine
             .list_peers()
             .await
             .map_or(0, |peers| peers.iter().filter(|p| p.online).count());
-        Ok(json!({
-            "msg_id": msg_id_to_uuid_string(&record.msg_id),
+        json!({
+            "msg_id": msg_id_to_uuid_string(msg_id),
             "equipos_en_linea": online,
             "nota": if online == 0 {
                 "Guardado en el PC. Llegará a los demás equipos cuando vuelvan a la misma red."
             } else {
                 "Guardado en el PC y enviado a los equipos en línea."
             },
-        }))
+        })
     }
+
+    async fn send_file(self: &Arc<Self>, label: &str, args: &Value, entry: &mut AuditEntry) -> Done {
+        let text = |name: &str| args.get(name).and_then(Value::as_str);
+        let name = text("nombre").unwrap_or_default().to_owned();
+        let caption = caption(label, text("comentario"))?;
+        let shared = Arc::clone(self);
+        let (locator, is_new) = match text("modo") {
+            Some("carpeta_pc") => {
+                let found = blocking(move || find_in_inbox(&shared.data_dir, &shared.sink, &name));
+                (found.await?, false)
+            }
+            Some("contenido_nube") => {
+                let bytes = match (text("contenido_texto"), text("contenido_base64")) {
+                    (Some(content), None) => content.as_bytes().to_vec(),
+                    (None, Some(content)) => BASE64_STANDARD
+                        .decode(content)
+                        .map_err(|_| "El contenido en base64 no es válido.".to_owned())?,
+                    _ => return Err("Falta el contenido, o viene de las dos formas a la vez.".into()),
+                };
+                if name.trim().is_empty() || bytes.is_empty() {
+                    return Err("Falta el nombre o el contenido del archivo.".into());
+                }
+                if bytes.len() > MAX_NEW_FILE {
+                    return Err("El archivo supera 1,5 MB.".into());
+                }
+                (blocking(move || shared.save_new_file(&name, &bytes)).await?, true)
+            }
+            _ => return Err("El modo debe ser carpeta_pc o contenido_nube.".into()),
+        };
+        self.send_saved(locator, is_new, caption, None, entry).await
+    }
+
+    /// Keep a file written by an assistant in the received files folder, marked as coming from the
+    /// internet: Windows is careful when opening it.
+    fn save_new_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        // With this extension the engine removes it if the app is cut off halfway.
+        let staging = self
+            .staging_dir
+            .join(format!("remoto_{}.part", uuid::Uuid::now_v7().simple()));
+        let saved = (|| -> Result<String, SyncError> {
+            fs::create_dir_all(&self.staging_dir)?;
+            check_free_space(&self.sink.inbox_dir(), bytes.len() as u64)?;
+            fs::write(&staging, bytes)?;
+            let (hash, _) = hash_file(&staging)?;
+            let safe_name = sanitize_filename(name, &hash);
+            Ok(self.sink.publish_verified_blob(&staging, &safe_name, "", &hash)?)
+        })();
+        // Already gone if it was moved.
+        let _ = fs::remove_file(&staging);
+        saved.map(PathBuf::from).map_err(|e| plain_error(&e))
+    }
+
+    async fn screenshot(self: &Arc<Self>, label: &str, args: &Value, entry: &mut AuditEntry) -> Done {
+        let screen = match args.get("monitor").and_then(Value::as_str) {
+            None | Some("principal") => Screen::Main,
+            Some("todos") => Screen::All,
+            Some(_) => return Err("El monitor debe ser principal o todos.".into()),
+        };
+        let caption = caption(label, args.get("comentario").and_then(Value::as_str))?;
+        let asked = args.get("incluir_vista_previa").and_then(Value::as_bool) == Some(true);
+        let with_preview = asked && self.preview.load(Ordering::Relaxed);
+        if !has_room(&self.screenshots, MAX_SCREENSHOTS_PER_MINUTE) {
+            return Err("Demasiados pantallazos seguidos. Espera un minuto.".into());
+        }
+        let shared = Arc::clone(self);
+        let (locator, size, preview) = blocking(move || {
+            let image = screenshot::capture(screen)?;
+            let locator = shared.save_screenshot(&image)?;
+            // The capture is worth sending even without it.
+            let preview = with_preview.then(|| screenshot::preview(&image)).and_then(|made| {
+                made.inspect_err(|e| warn!("no preview of the screenshot: {e}")).ok()
+            });
+            Ok((locator, image.dimensions(), preview))
+        })
+        .await?;
+        let mut answer = self
+            .send_saved(locator, true, caption, Some("image/png"), entry)
+            .await?;
+        answer["ancho"] = json!(size.0);
+        answer["alto"] = json!(size.1);
+        if let Some(preview) = preview {
+            entry.preview = true;
+            answer["vista_previa"] = json!({
+                "mime_type": "image/jpeg",
+                "base64": BASE64_STANDARD.encode(preview),
+            });
+        } else if asked {
+            answer["aviso"] = json!(if with_preview {
+                "No se pudo preparar la vista previa."
+            } else {
+                "La persona desactivó la vista previa para los asistentes."
+            });
+        }
+        Ok(answer)
+    }
+
+    fn save_screenshot(&self, image: &image::RgbaImage) -> Result<PathBuf, String> {
+        let failed = |e: &dyn std::fmt::Display| {
+            warn!("could not save a screenshot: {e}");
+            "El PC no pudo guardar el pantallazo.".to_owned()
+        };
+        let (width, height) = image.dimensions();
+        let png = encode_rgba_to_staging_png(&self.staging_dir, width as usize, height as usize, image)
+            .map_err(|e| failed(&e))?;
+        let saved = (|| -> Result<String, SyncError> {
+            let (hash, _) = hash_file(&png.temp_path)?;
+            let safe_name = sanitize_filename(&png.original_name, &hash);
+            Ok(self.sink.publish_own_file(&png.temp_path, &safe_name, &hash)?)
+        })();
+        cleanup_clipboard_temp(&png.temp_path);
+        saved.map(PathBuf::from).map_err(|e| failed(&e))
+    }
+
+    /// `is_new` files were made for this message, and go away if it cannot be sent.
+    async fn send_saved(
+        &self,
+        path: PathBuf,
+        is_new: bool,
+        caption: String,
+        mime_type: Option<&str>,
+        entry: &mut AuditEntry,
+    ) -> Done {
+        let part = |text: Option<&str>| text.map(str::to_owned).ok_or("El nombre no es válido.");
+        let name = part(path.file_name().and_then(|n| n.to_str()))?;
+        let locator = part(path.to_str())?;
+        entry.file = Some(name.clone());
+        let sent = self
+            .engine
+            .send_attachment(locator, name.clone(), mime_type.map(str::to_owned), Some(caption))
+            .await;
+        let (record, _) = sent.map_err(|e| {
+            if is_new {
+                let _ = fs::remove_file(&path);
+            }
+            plain_error(&e)
+        })?;
+        let mut answer = self.sent(&record.msg_id).await;
+        if let MessageBody::Attachment(a) = &record.body {
+            entry.bytes = a.size_bytes;
+            answer["nombre"] = json!(name);
+            answer["bytes"] = json!(a.size_bytes);
+        }
+        Ok(answer)
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+        warn!("remote call failed: {e}");
+        Err("El PC no pudo hacerlo por un error interno.".into())
+    })
+}
+
+/// Whether one more fits in this minute, counting it if so.
+fn has_room(times: &Mutex<VecDeque<Instant>>, most: usize) -> bool {
+    let mut times = lock(times);
+    while times.front().is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
+        times.pop_front();
+    }
+    let room = times.len() < most;
+    if room {
+        times.push_back(Instant::now());
+    }
+    room
+}
+
+fn caption(label: &str, comment: Option<&str>) -> Result<String, String> {
+    let caption = match comment.map(str::trim) {
+        None | Some("") => format!("[{label}]"),
+        Some(comment) => with_label(label, comment),
+    };
+    if caption.len() > MAX_CAPTION_BYTES {
+        return Err("El comentario es demasiado largo.".into());
+    }
+    Ok(caption)
 }
 
 fn plain_error(e: &SyncError) -> String {
@@ -749,33 +949,42 @@ mod tests {
     struct Setup {
         dir: TempDir,
         engine: LocalChatEngine,
+        sink: Arc<DesktopBlobSink>,
         relay: RelayController,
         server: TcpListener,
     }
 
     type Peer = WebSocketStream<TcpStream>;
 
-    fn engine_in(dir: &TempDir) -> LocalChatEngine {
-        let sink = crate::sink::DesktopBlobSink::with_inbox_dir(dir.path().join("recibidos"), false);
-        LocalChatEngine::new(
+    fn engine_in(dir: &TempDir) -> (LocalChatEngine, Arc<DesktopBlobSink>) {
+        let sink = DesktopBlobSink::with_inbox_dir(dir.path().join("recibidos"), false);
+        let sink = Arc::new(sink.unwrap());
+        let engine = LocalChatEngine::new(
             EngineConfig::new(dir.path().to_path_buf(), dir.path().join("staging"), "PC de prueba"),
-            Arc::new(sink.unwrap()) as Arc<dyn BlobSink>,
+            Arc::clone(&sink) as Arc<dyn BlobSink>,
         )
-        .unwrap()
+        .unwrap();
+        (engine, sink)
+    }
+
+    fn controller(dir: &TempDir, engine: &LocalChatEngine, sink: &Arc<DesktopBlobSink>) -> RelayController {
+        RelayController::new(
+            &tokio::runtime::Handle::current(),
+            engine.clone(),
+            Arc::clone(sink),
+            dir.path().into(),
+            dir.path().join("staging"),
+            || {},
+        )
     }
 
     impl Setup {
         async fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            let engine = engine_in(&dir);
-            let relay = RelayController::new(
-                &tokio::runtime::Handle::current(),
-                engine.clone(),
-                dir.path().into(),
-                || {},
-            );
+            let (engine, sink) = engine_in(&dir);
+            let relay = controller(&dir, &engine, &sink);
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            Self { dir, engine, relay, server }
+            Self { dir, engine, sink, relay, server }
         }
 
         fn address(&self) -> String {
@@ -812,7 +1021,7 @@ mod tests {
         }
 
         async fn link(&self) -> Peer {
-            self.relay.set(true);
+            self.relay.set(true, true);
             self.wait_for(|s| *s == RelayStatus::NotLinked).await;
             self.relay.link(&self.address(), KEY).unwrap();
             let (mut peer, said) = self.accept().await;
@@ -923,19 +1132,14 @@ mod tests {
         s.wait_for(|status| *status == RelayStatus::On).await;
 
         // Off and on again, also in a new run of the app.
-        s.relay.set(false);
+        s.relay.set(false, true);
         s.wait_for(|status| *status == RelayStatus::Off).await;
         while let Some(Ok(message)) = peer.next().await {
             assert!(matches!(message, Message::Close(_)) || message == Message::text("ping"));
         }
-        let again = RelayController::new(
-            &tokio::runtime::Handle::current(),
-            s.engine.clone(),
-            s.dir.path().into(),
-            || {},
-        );
+        let again = controller(&s.dir, &s.engine, &s.sink);
         assert_eq!(again.view().address, Some(s.address()));
-        again.set(true);
+        again.set(true, true);
         let (_peer, said) = s.accept().await;
         assert!(said.starts_with("Bearer "));
         tokio::time::timeout(Duration::from_secs(2), again.close()).await.unwrap();
@@ -954,9 +1158,9 @@ mod tests {
         s.refuse(403).await;
         s.wait_for(|status| matches!(status, RelayStatus::Stopped(r) if r.contains("clave"))).await;
 
-        s.relay.set(false);
+        s.relay.set(false, true);
         s.wait_for(|status| *status == RelayStatus::Off).await;
-        s.relay.set(true);
+        s.relay.set(true, true);
         s.refuse(500).await;
         s.wait_for(|status| matches!(status, RelayStatus::Retrying(_))).await;
         s.refuse(401).await;
@@ -982,6 +1186,108 @@ mod tests {
             assert_eq!(ask(&mut peer, "listar_equipos", json!({})).await["ok"], true);
         }
         assert_eq!(ask(&mut peer, "listar_equipos", json!({})).await["ok"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sends_files_of_the_folder_and_written_by_the_assistant() {
+        let s = Setup::new().await;
+        let mut peer = s.link().await;
+        let inbox = s.sink.inbox_dir();
+        fs::write(inbox.join("informe.pdf"), "contenido").unwrap();
+        let sent = ask(
+            &mut peer,
+            "enviar_archivo",
+            json!({ "modo": "carpeta_pc", "nombre": "informe.pdf", "comentario": "- revisa" }),
+        )
+        .await;
+        assert_eq!((&sent["ok"], &sent["data"]["bytes"]), (&json!(true), &json!(9)), "{sent}");
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1, "the original is sent, not a copy");
+
+        for (name, content) in [
+            ("notas/../día.md", json!({ "contenido_texto": "# ñ" })),
+            ("foto.bin", json!({ "contenido_base64": "AAEC/w==" })),
+        ] {
+            let mut args = content;
+            args["modo"] = json!("contenido_nube");
+            args["nombre"] = json!(name);
+            let sent = ask(&mut peer, "enviar_archivo", args).await;
+            assert_eq!(sent["ok"], true, "{sent}");
+            let path = inbox.join(sent["data"]["nombre"].as_str().unwrap());
+            assert!(path.is_file());
+            if cfg!(windows) {
+                let mark = fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap();
+                assert!(mark.contains("ZoneId=3"), "it came from the internet");
+            }
+        }
+        assert_eq!(fs::read_to_string(inbox.join("día.md")).unwrap(), "# ñ");
+        assert_eq!(fs::read(inbox.join("foto.bin")).unwrap(), [0, 1, 2, 255]);
+
+        let big = "a".repeat(MAX_NEW_FILE + 1);
+        for args in [
+            json!({}),
+            json!({ "modo": "carpeta_pc", "nombre": "../relay_token" }),
+            json!({ "modo": "url", "nombre": "a" }),
+            json!({ "modo": "contenido_nube", "nombre": "a.txt" }),
+            json!({ "modo": "contenido_nube", "nombre": "a.txt", "contenido_texto": "x", "contenido_base64": "eA==" }),
+            json!({ "modo": "contenido_nube", "nombre": "a.txt", "contenido_base64": "%%" }),
+            json!({ "modo": "contenido_nube", "nombre": " ", "contenido_texto": "x" }),
+            json!({ "modo": "contenido_nube", "nombre": "a.txt", "contenido_texto": big }),
+            json!({ "modo": "carpeta_pc", "nombre": "informe.pdf", "comentario": "a".repeat(MAX_CAPTION_BYTES) }),
+        ] {
+            assert_eq!(ask(&mut peer, "enviar_archivo", args).await["ok"], false);
+        }
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 3);
+        let captions: Vec<_> = s
+            .engine
+            .storage()
+            .list_messages(None, 200)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                MessageBody::Attachment(a) => a.caption,
+                MessageBody::Text { .. } => None,
+            })
+            .collect();
+        assert_eq!(captions, ["[Claude]\n- revisa", "[Claude]", "[Claude]"]);
+        let recent = s.relay.view().recent;
+        assert_eq!(recent.iter().filter_map(|e| e.file.as_deref()).count(), 3);
+    }
+
+    #[test]
+    fn a_screenshot_is_saved_whole() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let dir = TempDir::new().unwrap();
+        let (engine, sink) = engine_in(&dir);
+        let relay = controller(&dir, &engine, &sink);
+        let image = image::RgbaImage::from_pixel(40, 30, image::Rgba([1, 2, 3, 255]));
+        let path = relay.shared.save_screenshot(&image).unwrap();
+        assert!(path.starts_with(sink.inbox_dir()));
+        assert_eq!(image::open(&path).unwrap().to_rgba8(), image);
+    }
+
+    /// Needs a desktop that is not locked, like the one in `screenshot`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn sends_the_real_screen_and_shows_it_only_if_allowed() {
+        let s = Setup::new().await;
+        let mut peer = s.link().await;
+        let args = json!({ "incluir_vista_previa": true });
+        let seen = ask(&mut peer, "sacar_pantallazo", args.clone()).await;
+        assert_eq!(seen["ok"], true, "{}", seen["error"]);
+        let image = BASE64_STANDARD.decode(seen["data"]["vista_previa"]["base64"].as_str().unwrap());
+        assert!(image::load_from_memory(&image.unwrap()).is_ok());
+        s.relay.set(true, false);
+        let unseen = ask(&mut peer, "sacar_pantallazo", args).await;
+        assert!(unseen["data"]["vista_previa"].is_null() && unseen["data"]["aviso"].is_string());
+        let plain = ask(&mut peer, "sacar_pantallazo", json!({ "monitor": "todos" })).await;
+        assert!(plain["ok"] == true && plain["data"]["aviso"].is_null());
+        let seen: Vec<_> = s.relay.view().recent.iter().map(|e| e.preview).collect();
+        assert_eq!(seen, [false, false, true]);
+        for _ in 3..MAX_SCREENSHOTS_PER_MINUTE {
+            assert_eq!(ask(&mut peer, "sacar_pantallazo", json!({})).await["ok"], true);
+        }
+        assert_eq!(ask(&mut peer, "sacar_pantallazo", json!({})).await["ok"], false);
     }
 
     #[test]

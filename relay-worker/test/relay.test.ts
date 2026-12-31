@@ -243,7 +243,7 @@ describe('sign-in', () => {
 });
 
 describe('assistants', () => {
-  it('offers only the two tools and keeps nothing open', async () => {
+  it('offers only the fixed tools and keeps nothing open', async () => {
     const { access } = await link();
     const started = await answer(
       await rpc(access, 'initialize', {
@@ -254,8 +254,13 @@ describe('assistants', () => {
     );
     expect(started.result.serverInfo.name).toBe('transferencia-local');
     const { tools } = (await answer(await rpc(access, 'tools/list'))).result;
-    expect(tools.map((t: Json) => t.name)).toEqual(['listar_equipos', 'enviar_mensaje']);
-    expect(tools[1].annotations.readOnlyHint).toBe(false);
+    expect(tools.map((t: Json) => t.name)).toEqual([
+      'listar_equipos',
+      'enviar_mensaje',
+      'enviar_archivo',
+      'sacar_pantallazo',
+    ]);
+    expect(tools.map((t: Json) => t.annotations.readOnlyHint)).toEqual([true, false, false, false]);
     const get = await fetchRelay('/mcp', { headers: { authorization: `Bearer ${access}`, accept: 'text/event-stream' } });
     expect(get.status).toBe(405);
   });
@@ -263,7 +268,7 @@ describe('assistants', () => {
   it('refuses web pages and oversized requests', async () => {
     const { access } = await link();
     expect((await rpc(access, 'tools/list', {}, { origin: 'https://otra.example' })).status).toBe(403);
-    expect((await rpc(access, 'tools/call', { name: 'enviar_mensaje', arguments: { texto: 'a'.repeat(600_000) } })).status).toBe(413);
+    expect((await rpc(access, 'tools/call', { name: 'enviar_mensaje', arguments: { texto: 'a'.repeat(2_700_000) } })).status).toBe(413);
     for (const texto of ['   ', 'ñ'.repeat(32_501)]) {
       expect(JSON.stringify(await answer(await rpc(access, 'tools/call', { name: 'enviar_mensaje', arguments: { texto } })))).toMatch(/isError":true|"error"/);
     }
@@ -284,6 +289,42 @@ describe('assistants', () => {
     expect(await failed).toMatchObject({ isError: true, content: [{ text: 'No hay espacio' }] });
   });
 
+  it('carries files and brings the screenshot as an image', async () => {
+    const { access } = await link();
+    const pc = await connectPc();
+    const big = 'A'.repeat(2 * 1024 * 1024);
+    const file = { modo: 'contenido_nube', nombre: 'a.bin', contenido_base64: big };
+    const sent = use(access, 'enviar_archivo', file);
+    expect((await pc.answerNext({ ok: true, data: { nombre: 'a.bin' } })).args).toEqual(file);
+    expect((await sent).content).toHaveLength(1);
+
+    const seen = use(access, 'sacar_pantallazo', { incluir_vista_previa: true });
+    const image = 'B'.repeat(480_000);
+    await pc.answerNext({ ok: true, data: { ancho: 10, vista_previa: { mime_type: 'image/jpeg', base64: image } } });
+    const { content } = await seen;
+    expect(JSON.parse(content[0].text)).toEqual({ ancho: 10 });
+    expect(content[1]).toEqual({ type: 'image', data: image, mimeType: 'image/jpeg' });
+
+    const plain = use(access, 'sacar_pantallazo');
+    await pc.answerNext({ ok: true, data: { ancho: 10 } });
+    expect((await plain).content).toHaveLength(1);
+    expect((await use(access, 'sacar_pantallazo')).content[0].text).toContain('Demasiadas');
+  });
+
+  it('refuses files that do not fit or make no sense', async () => {
+    const { access } = await link();
+    for (const args of [
+      {},
+      { modo: 'url', nombre: 'a' },
+      { modo: 'carpeta_pc', nombre: '' },
+      { modo: 'carpeta_pc', nombre: 'a', comentario: 'ñ'.repeat(2001) },
+      { modo: 'contenido_nube', nombre: 'a', contenido_base64: 'A'.repeat(2 * 1024 * 1024 + 4) },
+    ]) {
+      const got = await answer(await rpc(access, 'tools/call', { name: 'enviar_archivo', arguments: args }));
+      expect(JSON.stringify(got)).toMatch(/isError":true|"error"/);
+    }
+  });
+
   it('says so when the PC is not there', async () => {
     const { access } = await link();
     expect(await use(access, 'enviar_mensaje', { texto: 'x' })).toMatchObject({ isError: true });
@@ -297,7 +338,7 @@ describe('assistants', () => {
     await runInDurableObject(relay(), (_: Relay, state) => {
       for (const s of state.getWebSockets()) s.serializeAttachment({ since: Date.now() - 80_000 });
     });
-    expect((await use(access, 'enviar_mensaje', { texto: 'x' })).content[0].text).toContain('no se envió');
+    expect((await use(access, 'enviar_mensaje', { texto: 'x' })).content[0].text).toContain('No se hizo nada');
   });
 
   it('warns that it may have been sent if the PC leaves halfway', async () => {

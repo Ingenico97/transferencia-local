@@ -121,13 +121,20 @@ $desde = $r.next_after_origin_seq
 El detalle de cada dirección, los errores y cómo consultar sin perder ni repetir mensajes está en [docs/designs/local_chat.md](docs/designs/local_chat.md#puente-local-http-en-127001).
 
 ### 9. Usar el chat desde Claude o ChatGPT (acceso remoto)
-Un asistente de internet puede ver qué equipos tienes conectados y enviarte mensajes al chat, aunque no estés frente al PC. Viene apagado y necesita un *relevo*: un programa pequeño que instalas en tu propia cuenta gratis de Cloudflare. Cómo instalarlo está en [relay-worker/README.md](relay-worker/README.md).
+Un asistente de internet puede ver qué equipos tienes conectados, enviarte mensajes y archivos al chat y sacar pantallazos de tu PC, aunque no estés frente a él. Viene apagado y necesita un *relevo*: un programa pequeño que instalas en tu propia cuenta gratis de Cloudflare. Cómo instalarlo está en [relay-worker/README.md](relay-worker/README.md).
 
 1. En Windows abre **Ajustes → Acceso remoto** y activa **Permitir mis asistentes de internet**.
 2. Escribe la dirección de tu relevo y tu clave única, y pulsa **Vincular este PC**. La clave se usa una vez y no se guarda.
 3. Pulsa **Copiar dirección** y pégala en tu asistente al agregar un conector personalizado. Se abrirá una página: elige el nombre que llevarán sus mensajes, como `[Claude]`, y escribe la clave única.
 
 Cada asistente se vincula una sola vez y después no vuelve a preguntar nada en el PC. En la misma sección ves cuándo se usó cada uno, el registro de lo que pidieron y el botón **Revocar**, que le corta el acceso de inmediato.
+
+Qué puedes pedirle:
+
+- **Un mensaje:** «Avísame por Transferencia Local cuando termines».
+- **Un archivo de tu PC:** «Envíame `informe.pdf`». Solo busca en tu carpeta de archivos recibidos, y no puede ver la lista: dile el nombre exacto.
+- **Un archivo que escriba él**, de hasta 1,5 MB. Queda marcado como llegado de internet.
+- **Un pantallazo:** llega a tus equipos y, si se lo pides, el asistente también ve una copia reducida. Puedes impedirlo con **Mostrarles los pantallazos que pidan**. Sale todo lo que esté a la vista, también contraseñas, y no se puede sacar con Windows bloqueado.
 
 El PC tiene que estar encendido, sin suspender y con la app abierta (puede estar junto al reloj). Si tu celular está en otra red, el mensaje le llega cuando vuelva a la misma que el PC.
 
@@ -140,7 +147,7 @@ El PC tiene que estar encendido, sin suspender y con la app abierta (puede estar
 - **Cero nube y cero caché duplicado:** salvo lo que envíe un asistente por el acceso remoto, nada pasa por internet. Los mensajes se guardan solo localmente en `redb`, los archivos se verifican con `BLAKE3` en streaming (`64 KiB` por chunk) con reanudación `.part`, y en Android `allowBackup` está deshabilitado para no subir tu base ni claves a Google Drive.
 - **Controles de seguridad incluidos:** saneamiento estricto de nombres de archivo contra *path traversal*, validación de enlaces (`http`/`https` únicamente), apertura directa en Windows solo para tipos de archivo seguros y marca de *archivo llegado desde otro equipo* (Mark of the Web) en todo lo recibido.
 - **Puente local apagado por defecto:** si lo activas, atiende solo a programas de este mismo PC (`127.0.0.1`), nunca a la red ni a páginas web, y exige un token que solo tu usuario de Windows puede leer. Cualquier programa que tenga ese token puede leer todo el chat y enviar en tu nombre, incluidos archivos de tu PC.
-- **Acceso remoto apagado por defecto:** si lo activas, el PC abre una conexión hacia tu propio relevo, sin abrir puertos. Los asistentes solo pueden ver los equipos y enviar mensajes; no pueden leer el chat ni tus archivos. Lo que envían pasa por Cloudflare, que técnicamente podría verlo; el relevo no lo guarda. Quien tenga tu clave única puede vincular asistentes: guárdala en un gestor de contraseñas.
+- **Acceso remoto apagado por defecto:** si lo activas, el PC abre una conexión hacia tu propio relevo, sin abrir puertos. Los asistentes solo pueden ver los equipos, enviar mensajes y archivos, y sacar pantallazos; no pueden leer el chat ni tus archivos, salvo lo que se vea en un pantallazo. Lo que envían pasa por Cloudflare, que técnicamente podría verlo; el relevo no lo guarda. Quien tenga tu clave única puede vincular asistentes: guárdala en un gestor de contraseñas.
 - **Código QR recomendado:** el QR lleva una clave aleatoria de 128 bits que autentica a los dos equipos. El código manual es más corto; está reforzado contra intentos de adivinarlo, pero su seguridad depende de que compares los 6 dígitos.
 
 ---

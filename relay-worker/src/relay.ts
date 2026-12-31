@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
 import { sha256Hex } from './owner';
 
-export const TOOLS = ['listar_equipos', 'enviar_mensaje'] as const;
+export const TOOLS = ['listar_equipos', 'enviar_mensaje', 'enviar_archivo', 'sacar_pantallazo'] as const;
 export type Tool = (typeof TOOLS)[number];
 
 export interface Assistant {
@@ -32,16 +32,19 @@ const HOUR = 60 * MINUTE;
 const LIMITS: Record<Tool, { minute: number; hour: number }> = {
   listar_equipos: { minute: 20, hour: 300 },
   enviar_mensaje: { minute: 15, hour: 100 },
+  enviar_archivo: { minute: 5, hour: 30 },
+  sacar_pantallazo: { minute: 2, hour: 10 },
 };
 const GLOBAL_PER_MINUTE = 40;
 const KEY_ATTEMPTS = { count: 10, window: 10 * MINUTE };
 export const MAX_ASSISTANTS = 20;
 
-const CALL_TIMEOUT = 30_000;
+/** A file of several gigabytes takes a while to be read. */
+const CALL_TIMEOUT = 50_000;
 /** The PC says "ping" every 30 s. Without one for this long, it is asleep or lost its network. */
 const PC_SILENCE = 75_000;
-/** Of what the PC sends: answers without files. */
-const MAX_PC_MESSAGE = 256 * 1024;
+/** Of what the PC sends: at most, the small copy of a screenshot. */
+const MAX_PC_MESSAGE = 1024 * 1024;
 
 /** Why the PC must not connect again by itself. */
 export const CLOSE_REPLACED = 4001;

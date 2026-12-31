@@ -486,9 +486,14 @@ impl TransferenciaApp {
             move || bridge_ctx.request_repaint(),
         );
         let relay_ctx = egui_ctx.clone();
-        let relay = RelayController::new(rt.handle(), engine.clone(), data_dir.clone(), move || {
-            relay_ctx.request_repaint();
-        });
+        let relay = RelayController::new(
+            rt.handle(),
+            engine.clone(),
+            Arc::clone(&sink),
+            data_dir.clone(),
+            staging_dir.clone(),
+            move || relay_ctx.request_repaint(),
+        );
 
         RunningApp {
             engine,
@@ -553,7 +558,8 @@ impl eframe::App for TransferenciaApp {
                     bridge.set(settings.bridge_enabled.then_some(settings.bridge_port));
                 }
                 if let Some(relay) = &app.relay {
-                    relay.set(self.settings.current.remote_enabled);
+                    let settings = &self.settings.current;
+                    relay.set(settings.remote_enabled, settings.remote_preview);
                 }
                 if background::is_hidden() {
                     // Nobody to draw for.

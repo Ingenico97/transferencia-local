@@ -721,7 +721,7 @@ fn prepare_file(
     copy_to_inbox: bool,
     closed: &AtomicBool,
 ) -> Result<(String, String), ApiError> {
-    let (path, file) = open_source(shared, given)?;
+    let (path, file) = open_source(&shared.data_dir, &shared.sink, given)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -781,7 +781,11 @@ impl Read for Interruptible<'_> {
 
 /// Open a file named by another program, if it is a regular file on a local disk that is not part
 /// of the app's own data. Returns its real location.
-fn open_source(shared: &Shared, given: &str) -> Result<(PathBuf, File), ApiError> {
+fn open_source(
+    data_dir: &Path,
+    sink: &DesktopBlobSink,
+    given: &str,
+) -> Result<(PathBuf, File), ApiError> {
     check_path_shape(given)?;
     let path = Path::new(given);
     if is_network_drive(path) {
@@ -804,8 +808,8 @@ fn open_source(shared: &Shared, given: &str) -> Result<(PathBuf, File), ApiError
             "El archivo no está en un disco de este PC",
         ));
     }
-    let own_data = fs::canonicalize(&shared.data_dir)?;
-    let inbox = fs::canonicalize(shared.sink.inbox_dir())?;
+    let own_data = fs::canonicalize(data_dir)?;
+    let inbox = fs::canonicalize(sink.inbox_dir())?;
     if real.starts_with(&own_data) && !real.starts_with(&inbox) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -817,6 +821,30 @@ fn open_source(shared: &Shared, given: &str) -> Result<(PathBuf, File), ApiError
     let _ = file.read(&mut [0u8; 1])?;
     io::Seek::rewind(&mut file)?;
     Ok((dunce::simplified(&real).to_path_buf(), file))
+}
+
+/// Find a file by its name inside the received files folder, or in a folder inside it. Whatever is
+/// wrong with the name, the answer is the same: it says nothing about the rest of the disk.
+pub fn find_in_inbox(data_dir: &Path, sink: &DesktopBlobSink, name: &str) -> Result<PathBuf, String> {
+    const NOT_THERE: &str = "No hay un archivo con ese nombre en la carpeta de recibidos del PC.";
+    let relative = Path::new(name);
+    let is_inside = !name.contains(':')
+        && relative.components().count() > 0
+        && relative.components().all(|c| matches!(c, Component::Normal(_)));
+    let inbox = sink.inbox_dir();
+    let full = inbox.join(relative);
+    let (Some(full), true) = (full.to_str(), is_inside) else {
+        return Err(NOT_THERE.into());
+    };
+    let (real, _) = open_source(data_dir, sink, full).map_err(|e| match e.status {
+        StatusCode::LOCKED => e.message,
+        _ => NOT_THERE.to_owned(),
+    })?;
+    // A link inside the folder can lead out of it.
+    match dunce::canonicalize(&inbox) {
+        Ok(inbox) if real.starts_with(&inbox) => Ok(real),
+        _ => Err(NOT_THERE.into()),
+    }
 }
 
 /// Reject by its text alone any path that is not `C:\…`, before touching the disk or the network.
@@ -1974,6 +2002,45 @@ mod tests {
         s.engine.stop().await;
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
         std::net::TcpListener::bind(("127.0.0.1", port)).expect("the port is free");
+    }
+
+    #[test]
+    fn only_the_inbox_can_be_searched_by_name() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("datos");
+        let inbox = dir.path().join("recibidos");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(inbox.join("sub")).unwrap();
+        fs::write(data.join(TOKEN_FILE), "secreto").unwrap();
+        fs::write(dir.path().join("fuera.txt"), "x").unwrap();
+        fs::write(inbox.join("año.pdf"), "x").unwrap();
+        fs::write(inbox.join("sub").join("b.txt"), "x").unwrap();
+        let sink = DesktopBlobSink::with_inbox_dir(inbox.clone(), false).unwrap();
+        let find = |name: &str| find_in_inbox(&data, &sink, name);
+        assert!(find("año.pdf").unwrap().ends_with("año.pdf"));
+        assert!(find("sub/b.txt").unwrap().ends_with("b.txt"));
+
+        let outside = dir.path().join("fuera.txt");
+        let mut bad = vec![
+            "", ".", "..", "sub", "no.txt", "../fuera.txt", "sub/../../fuera.txt", "../datos/bridge_token",
+            "/Windows/win.ini", "año.pdf:otro", "NUL", "a\0b", outside.to_str().unwrap(),
+        ];
+        if cfg!(windows) {
+            bad.extend(["..\\fuera.txt", "C:fuera.txt", "\\\\servidor\\a.txt", "\\\\?\\C:\\a.txt"]);
+            let link = inbox.join("enlace");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&link, &data])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            bad.push("enlace/bridge_token");
+        }
+        let answers: Vec<_> = bad.iter().map(|name| (name, find(name))).collect();
+        for (name, answer) in &answers {
+            assert_eq!(answer, &answers[0].1, "{name}");
+            assert!(answer.is_err());
+        }
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Settings {
     pub bridge_port: u16,
     /// Assistants on the internet can use the chat through the person's own relay.
     pub remote_enabled: bool,
+    /// They can also look at the screenshots they ask for.
+    pub remote_preview: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             bridge_enabled: false,
             bridge_port: DEFAULT_BRIDGE_PORT,
             remote_enabled: false,
+            remote_preview: true,
         }
     }
 }
@@ -145,6 +148,7 @@ impl Settings {
                 "bandeja_explicada" => out.tray_explained = value == "si",
                 "puente" => out.bridge_enabled = value == "si",
                 "remoto" => out.remote_enabled = value == "si",
+                "remoto_vista" => out.remote_preview = value != "no",
                 "puente_puerto" => {
                     if let Some(port) = parse_bridge_port(value) {
                         out.bridge_port = port;
@@ -188,6 +192,7 @@ impl Settings {
             ("bandeja_explicada", self.tray_explained),
             ("puente", self.bridge_enabled),
             ("remoto", self.remote_enabled),
+            ("remoto_vista", self.remote_preview),
         ] {
             out.push_str(&format!("{key}={}\n", if on { "si" } else { "no" }));
         }
@@ -297,6 +302,7 @@ mod tests {
         store.current.bridge_enabled = true;
         store.current.bridge_port = 50_123;
         store.current.remote_enabled = true;
+        store.current.remote_preview = false;
         store.save_if_changed();
         assert!(!store.is_dirty());
         assert_eq!(SettingsStore::load(dir.path()).current, store.current);

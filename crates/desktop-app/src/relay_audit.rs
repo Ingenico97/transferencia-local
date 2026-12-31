@@ -19,13 +19,19 @@ pub struct AuditEntry {
     pub assistant: String,
     pub assistant_id: String,
     pub tool: String,
-    /// Size of the text.
-    pub bytes: usize,
+    /// Size of the text or of the file.
+    pub bytes: u64,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_id: Option<String>,
+    /// Name of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The assistant got a copy of the screenshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
 }
 
 pub struct AuditLog {
@@ -92,10 +98,12 @@ mod tests {
             assistant: "Claude".into(),
             assistant_id: "a".repeat(1000),
             tool: "enviar_mensaje".into(),
-            bytes: n,
+            bytes: n as u64,
             ok: true,
             error: None,
             msg_id: None,
+            file: None,
+            preview: false,
         }
     }
 
@@ -116,6 +124,6 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(dir.path().join(AUDIT_FILE)).unwrap();
         file.write_all(b"{\"at_ms\":1").unwrap();
         let recent: Vec<_> = log.recent(1_500).iter().map(|e| e.bytes).collect();
-        assert_eq!(recent, (1_000..2_500).rev().collect::<Vec<_>>(), "also from the previous file");
+        assert_eq!(recent, (1_000..2_500u64).rev().collect::<Vec<_>>(), "also from the previous file");
     }
 }

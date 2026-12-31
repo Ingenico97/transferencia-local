@@ -256,9 +256,15 @@ fn call_in_words(entry: &AuditEntry) -> String {
     let what = match entry.tool.as_str() {
         "listar_equipos" => "vio los equipos",
         "enviar_mensaje" => "envió un mensaje",
+        "enviar_archivo" => "envió un archivo",
+        "sacar_pantallazo" if entry.preview => "sacó un pantallazo y lo vio",
+        "sacar_pantallazo" => "sacó un pantallazo",
         _ => "pidió algo desconocido",
     };
     let mut out = format!("{} · {} {what}", when(entry.at_ms), entry.assistant);
+    if let Some(file) = entry.file.as_deref().filter(|_| entry.tool == "enviar_archivo") {
+        out.push_str(&format!(": {file}"));
+    }
     if let Some(error) = &entry.error {
         out.push_str(&format!(" (no se hizo: {error})"));
     }
@@ -302,10 +308,15 @@ fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<Pan
     ui.checkbox(&mut settings.remote_enabled, "Permitir mis asistentes de internet");
     note(
         ui,
-        "Claude o ChatGPT podrán ver tus equipos y enviar mensajes al chat, sin leerlo. Lo que \
-         envíen pasa por tu cuenta de Cloudflare, que técnicamente podría verlo.",
+        "Los que vincules podrán ver tus equipos, enviar mensajes y archivos al chat y sacar \
+         pantallazos de este PC, sin preguntarte. No pueden leer el chat, salvo lo que se vea en \
+         un pantallazo. Todo pasa por tu cuenta de Cloudflare, que técnicamente podría verlo.",
         c.muted,
     );
+    ui.add_enabled_ui(settings.remote_enabled, |ui| {
+        ui.checkbox(&mut settings.remote_preview, "Mostrarles los pantallazos que pidan")
+            .on_hover_text("Si lo apagas, el pantallazo llega a tus equipos, pero el asistente no lo ve.");
+    });
     let (text, color) = match &relay.status {
         RelayStatus::Off => ("Apagado".to_owned(), c.muted),
         RelayStatus::NotLinked => ("Falta vincular este PC con tu relevo.".to_owned(), c.ink),
@@ -323,7 +334,7 @@ fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<Pan
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Copiar dirección")
-                .on_hover_text("La que se pega en Claude o ChatGPT al agregar el conector.")
+                .on_hover_text("La que se pega en el asistente al agregar el conector.")
                 .clicked()
             {
                 action = Some(PanelAction::CopyRelayAddress);

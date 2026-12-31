@@ -21,6 +21,7 @@ mod pairing_ui;
 mod private_file;
 mod relay;
 mod relay_audit;
+mod screenshot;
 mod search;
 mod selection;
 mod settings;

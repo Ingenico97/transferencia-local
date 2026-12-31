@@ -80,7 +80,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --locked
+        shell: pwsh
+        # El registro solo se ve con la sesión iniciada; así se sabe sin ella qué prueba falló.
+        run: |
+          cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -Variable lines
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $why = "$($lines | Out-String -Width 400)" -split "`r?`n" |
+              Select-String -Pattern '\.\.\. FAILED$|panicked at|^\s+(left|right): |^error' -Context 0, 1 |
+              Select-Object -First 15 | ForEach-Object { "$($_.Line) $($_.Context.PostContext)" }
+            Write-Output "::error title=Pruebas que fallaron::$($why -join '%0A')"
+            exit $code
+          }
 
       - name: Build desktop release
         run: cargo build -p desktop-app --release --locked

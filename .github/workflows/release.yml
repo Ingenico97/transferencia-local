@@ -277,6 +277,7 @@ jobs:
           ## Antes de instalar
 
           - Actualiza **todos** tus equipos a la misma versión.
+          - **Si usas el acceso remoto con la v0.7**, actualiza primero tu relevo en Cloudflare (`npx.cmd wrangler deploy` en `relay-worker`), después el PC y al final los Android. Los asistentes siguen vinculados.
           - **Si en Android tenías la v0.1.0**, desinstálala antes de instalar esta (solo esta vez, porque la app ahora lleva una firma permanente). El historial de ese equipo vuelve a llegar al emparejarlo otra vez.
           - En Windows, **SmartScreen** puede mostrar un aviso porque el programa no tiene certificado comercial pagado (*Más información → Ejecutar de todas formas*).
           - Emparejar dos equipos comparte **todo el historial** entre ellos. Hazlo solo con equipos tuyos o de total confianza.

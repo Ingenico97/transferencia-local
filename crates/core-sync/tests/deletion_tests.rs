@@ -104,7 +104,9 @@ async fn a_device_that_was_off_deletes_when_it_returns_and_a_new_one_never_sees_
     assert_eq!(files_in(&tablet), 0);
     // It only obeys who it was paired with. Until then it knows there was a message, not which.
     let missing = || tablet.engine.storage().missing_originals().unwrap().len();
-    assert_eq!(missing(), 1);
+    // The new message can get there before the history, which has its own task.
+    eventually("mark received", async || missing() == 1).await;
+    assert_eq!(count(&tablet).await, 1);
     pair_nodes_via_qr(&pc, &tablet).await;
     connect_paired_nodes(&pc, &tablet).await;
     eventually("order accepted", async || missing() == 0).await;

@@ -238,7 +238,8 @@ fn redact_key_value_token(input: &str, key: &str) -> String {
 }
 
 /// Debug builds only: with `TRANSFERENCIA_DEV_DIR` the app uses that folder for everything and stays
-/// off the network, to try the interface without touching the real chat.
+/// off the local network unless `TRANSFERENCIA_DEV_NETWORK` is set too, to try it without touching the
+/// real chat.
 pub(crate) fn dev_data_dir() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         std::env::var_os("TRANSFERENCIA_DEV_DIR").map(PathBuf::from)

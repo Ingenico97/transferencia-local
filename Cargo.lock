@@ -1049,9 +1049,10 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "blake3",
+ "core-relay",
  "core-storage",
  "core-sync",
  "hex",
@@ -1105,13 +1106,14 @@ dependencies = [
 
 [[package]]
 name = "core-relay"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "base64",
  "core-storage",
  "core-sync",
  "futures-util",
  "hex",
+ "quinn",
  "rand 0.8.8",
  "ring",
  "rustls",
@@ -1129,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "dunce",
@@ -1147,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "core-sync"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "base64",
  "blake3",
@@ -1286,7 +1288,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "desktop-app"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "axum",

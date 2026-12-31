@@ -24,4 +24,5 @@ url.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+quinn.workspace = true
 tempfile.workspace = true

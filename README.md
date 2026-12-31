@@ -1,6 +1,6 @@
 # Transferencia Local
 
-Aplicación personal y liviana de mensajería y transferencia de archivos en **red local (LAN/Wi-Fi)** para Windows y Android, sin cuentas de usuario, sin servidores en la nube y sin tráfico hacia internet, salvo que tú actives el [acceso remoto](#9-usar-el-chat-desde-claude-o-chatgpt-acceso-remoto).
+Aplicación personal y liviana de mensajería y transferencia de archivos en **red local (LAN/Wi-Fi)** para Windows y Android, sin cuentas de usuario, sin servidores en la nube y sin tráfico hacia internet, salvo que tú actives el [acceso remoto](#9-usar-el-chat-desde-claude-o-antigravity-acceso-remoto).
 
 👉 **[Descargar última versión (Windows + Android)](https://github.com/Ingenico97/transferencia-local/releases/latest)**
 
@@ -120,12 +120,14 @@ $desde = $r.next_after_origin_seq
 
 El detalle de cada dirección, los errores y cómo consultar sin perder ni repetir mensajes está en [docs/designs/local_chat.md](docs/designs/local_chat.md#puente-local-http-en-127001).
 
-### 9. Usar el chat desde Claude o ChatGPT (acceso remoto)
+### 9. Usar el chat desde Claude o Antigravity (acceso remoto)
 Un asistente de internet puede ver qué equipos tienes conectados, enviarte mensajes y archivos al chat y sacar pantallazos de tu PC, aunque no estés frente a él. Viene apagado y necesita un *relevo*: un programa pequeño que instalas en tu propia cuenta gratis de Cloudflare. Cómo instalarlo está en [relay-worker/README.md](relay-worker/README.md).
 
 1. En Windows abre **Ajustes → Acceso remoto** y activa **Permitir mis asistentes de internet**.
 2. Escribe la dirección de tu relevo y tu clave única, y pulsa **Vincular este PC**. La clave se usa una vez y no se guarda.
 3. Pulsa **Copiar dirección** y pégala en tu asistente al agregar un conector personalizado. Se abrirá una página: elige el nombre que llevarán sus mensajes, como `[Claude]`, y escribe la clave única.
+
+4. Para que tu Android reciba también fuera de casa, pulsa en el PC **Vincular un Android**. En el Android entra a **Ajustes → Acceso remoto → Escanear el código del PC**. El código sirve una vez y vence a los 5 minutos.
 
 Cada asistente se vincula una sola vez y después no vuelve a preguntar nada en el PC. En la misma sección ves cuándo se usó cada uno, el registro de lo que pidieron y el botón **Revocar**, que le corta el acceso de inmediato.
 
@@ -134,9 +136,13 @@ Qué puedes pedirle:
 - **Un mensaje:** «Avísame por Transferencia Local cuando termines».
 - **Un archivo de tu PC:** «Envíame `informe.pdf`». Solo busca en tu carpeta de archivos recibidos, y no puede ver la lista: dile el nombre exacto.
 - **Un archivo que escriba él**, de hasta 1,5 MB. Queda marcado como llegado de internet.
-- **Un pantallazo:** llega a tus equipos y, si se lo pides, el asistente también ve una copia reducida. Puedes impedirlo con **Mostrarles los pantallazos que pidan**. Sale todo lo que esté a la vista, también contraseñas, y no se puede sacar con Windows bloqueado.
+- **Un pantallazo del PC:** llega a tus equipos y, si se lo pides, el asistente también ve una copia reducida. Puedes impedirlo con **Mostrarles los pantallazos que pidan**. Sale todo lo que esté a la vista, también contraseñas, y no se puede sacar con Windows bloqueado.
 
-El PC tiene que estar encendido, sin suspender y con la app abierta (puede estar junto al reloj). Si tu celular está en otra red, el mensaje le llega cuando vuelva a la misma que el PC.
+Los mensajes y los archivos que escribe el asistente llegan directo a cada equipo vinculado, en cualquier red y aunque el PC esté apagado. Si un equipo no está conectado, lo esperan cifrados hasta 7 días. Los pantallazos y los archivos de tu PC necesitan el PC encendido y con la app abierta (puede estar junto al reloj), y llegan al Android cuando está en el mismo Wi-Fi.
+
+En el Android deja activado **Seguir conectado en segundo plano** y, en los ajustes de batería de Android, elige **Sin restricciones** para la app. Si no, puede recibir con retraso.
+
+Al actualizar desde la v0.7, actualiza primero el relevo (`npx.cmd wrangler deploy`), después el PC y al final los Android. Los asistentes siguen vinculados.
 
 ---
 
@@ -147,7 +153,7 @@ El PC tiene que estar encendido, sin suspender y con la app abierta (puede estar
 - **Cero nube y cero caché duplicado:** salvo lo que envíe un asistente por el acceso remoto, nada pasa por internet. Los mensajes se guardan solo localmente en `redb`, los archivos se verifican con `BLAKE3` en streaming (`64 KiB` por chunk) con reanudación `.part`, y en Android `allowBackup` está deshabilitado para no subir tu base ni claves a Google Drive.
 - **Controles de seguridad incluidos:** saneamiento estricto de nombres de archivo contra *path traversal*, validación de enlaces (`http`/`https` únicamente), apertura directa en Windows solo para tipos de archivo seguros y marca de *archivo llegado desde otro equipo* (Mark of the Web) en todo lo recibido.
 - **Puente local apagado por defecto:** si lo activas, atiende solo a programas de este mismo PC (`127.0.0.1`), nunca a la red ni a páginas web, y exige un token que solo tu usuario de Windows puede leer. Cualquier programa que tenga ese token puede leer todo el chat y enviar en tu nombre, incluidos archivos de tu PC.
-- **Acceso remoto apagado por defecto:** si lo activas, el PC abre una conexión hacia tu propio relevo, sin abrir puertos. Los asistentes solo pueden ver los equipos, enviar mensajes y archivos, y sacar pantallazos; no pueden leer el chat ni tus archivos, salvo lo que se vea en un pantallazo. Lo que envían pasa por Cloudflare, que técnicamente podría verlo; el relevo no lo guarda. Quien tenga tu clave única puede vincular asistentes: guárdala en un gestor de contraseñas.
+- **Acceso remoto apagado por defecto:** si lo activas, el PC y los Android que vincules abren una conexión hacia tu propio relevo, sin abrir puertos. Los asistentes solo pueden ver los equipos, enviar mensajes y archivos, y sacar pantallazos; no pueden leer el chat ni tus archivos, salvo lo que se vea en un pantallazo. Lo que envían pasa por Cloudflare, que técnicamente podría verlo al llegar; lo que queda esperando a un equipo se guarda cifrado para él y se borra al entregarse, o a los 7 días. Quien tenga tu clave única puede vincular asistentes: guárdala en un gestor de contraseñas.
 - **Código QR recomendado:** el QR lleva una clave aleatoria de 128 bits que autentica a los dos equipos. El código manual es más corto; está reforzado contra intentos de adivinarlo, pero su seguridad depende de que compares los 6 dígitos.
 
 ---
@@ -156,10 +162,11 @@ El PC tiene que estar encendido, sin suspender y con la app abierta (puede estar
 
 - **`crates/core-storage`**: base embebida ACID `redb` (100% Rust, sin C), log ordenado por UUIDv7/HLC, vector de versiones contiguo, saneamiento de rutas y streaming `BLAKE3`.
 - **`crates/core-sync`**: transporte QUIC LAN-only (`quinn`), `rustls 0.23` (`ring`), descubrimiento `mdns-sd`, emparejamiento en puerto UDP efímero separado, sincronización delta acotada por bytes y transferencias reanudables con verificación de ventana final de 64 KiB.
+- **`crates/core-relay`**: conexión con el relevo, compartida por Windows y Android: abre lo que espera cifrado y lo guarda en el historial.
 - **`crates/desktop-app`**: interfaz nativa Windows en `egui`/`eframe`.
 - **`relay-worker/`**: relevo opcional para el acceso remoto (TypeScript, Cloudflare Workers). No forma parte de las descargas.
 - **`crates/core-ffi`**: puente UniFFI `0.28` (`arm64-v8a`, `armeabi-v7a` y `x86_64`, con alineación ELF de 16 KB en 64 bits).
-- **`android/`**: aplicación Jetpack Compose con `MediaStore.Downloads`, CameraX/ZXing local, servicio en primer plano `connectedDevice` opcional y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
+- **`android/`**: aplicación Jetpack Compose con `MediaStore.Downloads`, CameraX/ZXing local, servicio en primer plano opcional (`connectedDevice` y `remoteMessaging`) y `FLAG_KEEP_SCREEN_ON` durante transferencias activas.
 
 La especificación técnica completa está en [docs/designs/local_chat.md](docs/designs/local_chat.md).
 

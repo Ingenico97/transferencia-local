@@ -440,7 +440,7 @@ impl TransferenciaApp {
         let start_tx = ui_tx.clone();
         let start_ctx = egui_ctx.clone();
         rt.spawn(async move {
-            if crate::dev_data_dir().is_some() {
+            if crate::dev_data_dir().is_some() && std::env::var_os("TRANSFERENCIA_DEV_NETWORK").is_none() {
                 info!("Development data folder in use: network not started");
             } else if let Err(e) = start_engine.start().await {
                 let _ = start_tx.send(UiNotification::Banner(

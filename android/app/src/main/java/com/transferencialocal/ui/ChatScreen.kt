@@ -178,7 +178,9 @@ class ChatActions(
     val copyImage: (locator: String, name: String) -> Unit,
     /** Ask for the name of a device; empty is this one. */
     val rename: (deviceIdHex: String) -> Unit,
-    val setKeepConnected: (Boolean) -> Unit
+    val setKeepConnected: (Boolean) -> Unit,
+    val linkRelay: (String) -> Unit,
+    val unlinkRelay: () -> Unit
 )
 
 @Composable
@@ -331,6 +333,9 @@ fun ChatScreen(
                 deviceName = uiState.localInfo?.displayName.orEmpty(),
                 keepConnected = uiState.keepConnected,
                 onKeepConnected = actions.setKeepConnected,
+                relay = uiState.relay,
+                onLinkRelay = actions.linkRelay,
+                onUnlinkRelay = actions.unlinkRelay,
                 onRename = { actions.rename("") },
                 onChange = actions.setAppearance,
                 onOpenDevices = actions.openDevices,

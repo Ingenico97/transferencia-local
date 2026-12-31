@@ -6,6 +6,7 @@
  *     $env:OWNER_KEY = '…'; node test/measure.mjs https://… [events of `wrangler tail --format json`]
  */
 import { readFileSync } from 'node:fs';
+import { linkAssistant, use } from './assistant.mjs';
 
 const [address, events] = process.argv.slice(2);
 const key = process.env.OWNER_KEY;
@@ -13,7 +14,6 @@ if (!address || !key) throw new Error('Falta la dirección o OWNER_KEY');
 const origin = new URL(address).origin;
 if (/^https:\/\/transferencia-local\./.test(origin)) throw new Error('Ese es el relevo de verdad');
 
-const CLIENT = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
 const FILE = Buffer.alloc(1536 * 1024, 'medida ').toString('base64');
 /** The relay takes 40 calls each minute, 5 of them files for each assistant. */
 const ASSISTANTS = 4;
@@ -22,28 +22,6 @@ const EVERY = 10_000;
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function linkAssistant(label) {
-  const { redirect_uris: [redirect] } = await (await fetch(CLIENT)).json();
-  const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(48))).toString('base64url');
-  const challenge = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(verifier))).toString('base64url');
-  const query = new URLSearchParams({
-    response_type: 'code', client_id: CLIENT, redirect_uri: redirect, code_challenge: challenge,
-    code_challenge_method: 'S256', state: 'x', resource: `${origin}/mcp`,
-  });
-  const approved = await fetch(`${origin}/authorize?${query}`, {
-    method: 'POST', redirect: 'manual', body: new URLSearchParams({ label, key }),
-  });
-  if (approved.status !== 302) throw new Error(`No se pudo vincular (${approved.status})`);
-  const answer = await fetch(`${origin}/oauth/token`, {
-    method: 'POST',
-    body: new URLSearchParams({
-      grant_type: 'authorization_code', code: new URL(approved.headers.get('location')).searchParams.get('code'),
-      client_id: CLIENT, redirect_uri: redirect, code_verifier: verifier,
-    }),
-  });
-  return (await answer.json()).access_token;
-}
 
 /** Confirms everything it gets, without looking at it. */
 async function connectDevice(name, authorization) {
@@ -79,22 +57,6 @@ async function connectDevice(name, authorization) {
   return device;
 }
 
-async function use(access, name, args) {
-  const started = performance.now();
-  const response = await fetch(`${origin}/mcp`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${access}`, 'content-type': 'application/json',
-      accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25',
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
-  });
-  const text = await response.text();
-  const ok = response.ok && !text.includes('"isError":true') && text.includes('msg_id');
-  if (!ok) console.log(`Falló ${name} (${response.status}): ${text.slice(0, 300)}`);
-  return { name, ok, ms: performance.now() - started };
-}
-
 const summary = (values) => {
   const sorted = values.toSorted((a, b) => a - b);
   const at = (part) => Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * part))]);
@@ -104,14 +66,14 @@ const summary = (values) => {
 const pc = await connectDevice('PC de medida', `Owner ${key}`);
 const android = await connectDevice('Android de medida', `Code ${await pc.newCode()}`);
 const assistants = [];
-for (let i = 0; i < ASSISTANTS; i++) assistants.push(await linkAssistant(`Medida ${i + 1}`));
+for (let i = 0; i < ASSISTANTS; i++) assistants.push(await linkAssistant(origin, key, `Medida ${i + 1}`));
 
 const calls = [];
 for (let round = 0; round < ROUNDS; round++) {
   const next = pause(EVERY);
   for (const access of assistants) {
-    calls.push(await use(access, 'enviar_mensaje', { texto: `Medida ${round}` }));
-    calls.push(await use(access, 'enviar_archivo', { modo: 'contenido_nube', nombre: 'medida.bin', contenido_base64: FILE }));
+    calls.push(await use(origin, access, 'enviar_mensaje', { texto: `Medida ${round}` }));
+    calls.push(await use(origin, access, 'enviar_archivo', { modo: 'contenido_nube', nombre: 'medida.bin', contenido_base64: FILE }));
   }
   if (round < ROUNDS - 1) await next;
 }

@@ -28,7 +28,7 @@ Después configura tu clave única. Créala en tu gestor de contraseñas, con 24
 npx.cmd wrangler secret put OWNER_KEY
 ```
 
-Sigue con los pasos de la [guía principal](../README.md#9-usar-el-chat-desde-claude-o-chatgpt-acceso-remoto).
+Sigue con los pasos de la [guía principal](../README.md#9-usar-el-chat-desde-claude-o-antigravity-acceso-remoto).
 
 ## Si algo pasa
 

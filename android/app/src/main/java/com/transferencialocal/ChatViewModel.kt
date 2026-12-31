@@ -3,6 +3,8 @@ package com.transferencialocal
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -33,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.core_ffi.BlobStateDto
 import uniffi.core_ffi.ChatMetaDto
 import uniffi.core_ffi.DiscoveredPairingHostDto
@@ -44,9 +47,12 @@ import uniffi.core_ffi.MessageKindDto
 import uniffi.core_ffi.NodeConfig
 import uniffi.core_ffi.PairingPayloadDto
 import uniffi.core_ffi.PeerDto
+import uniffi.core_ffi.RelayStatusDto
+import uniffi.core_ffi.RelayViewDto
 import uniffi.core_ffi.UiEventListener
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class PendingSasConfirmation(
     val sessionId: String,
@@ -81,6 +87,7 @@ data class ChatUiState(
     /** Files whose last upload stopped halfway. */
     val interrupted: Set<String> = emptySet(),
     val keepConnected: Boolean = true,
+    val relay: RelayViewDto? = null,
     val selection: ChatSelection = ChatSelection(),
     /** The dialog open to delete, if any. */
     val deleting: DeleteForm? = null
@@ -108,6 +115,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         private const val TRANSFER_WAKE_MS = 10 * 60_000L
         private const val BACKGROUND_GRACE_MS = 20_000L
         private const val PAGE_SIZE = 50u
+        /** Of each look at the relay: at most, and without anything arriving. */
+        private const val RELAY_VISIT_MS = 90_000L
+        private const val RELAY_QUIET_MS = 8_000L
+        /** A receiver has ten seconds. */
+        private const val RELAY_CHECK_MS = 8_000L
         /** The largest page the storage gives; used while a search goes through the history. */
         private const val SEARCH_PAGE_SIZE = 200u
     }
@@ -143,6 +155,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     private var awakeSince = 0L
 
     private val shouldRun: Boolean get() = processStarted || serviceRunning
+
+    val isServiceRunning: Boolean get() = serviceRunning
+
+    /** How many ask for the relay with neither the screen nor the service. */
+    private val relayVisits = AtomicInteger(0)
+
+    /** Last time that something from the relay was being saved. */
+    @Volatile
+    private var relayBusyAt = 0L
+
+    @Volatile
+    private var relayBusy = false
+    private val network = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            node?.nudgeRelay()
+        }
+    }
 
     /** Many changes in a row are read once. */
     private val metaRequests = Channel<Unit>(Channel.CONFLATED)
@@ -301,6 +330,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             }
         }
 
+        override fun onRelayChanged() {
+            val view = node?.relayView() ?: return
+            val before = _uiState.value.relay
+            _uiState.update { it.copy(relay = view) }
+            if (before?.linked != view.linked) viewModelScope.launch { keepServiceInStep() }
+        }
+
+        override fun onRelayBusy(busy: Boolean) {
+            relayBusyAt = SystemClock.elapsedRealtime()
+            relayBusy = busy
+            if (busy) stayAwake() else if (_uiState.value.activeTransferCount == 0) releaseWakeLock()
+        }
+
         override fun onWarning(message: String) {
             _uiState.update { it.copy(bannerWarning = message) }
         }
@@ -408,6 +450,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         processLifecycle.addObserver(this)
         lifecycleRegistered = true
         viewModelScope.launch(Dispatchers.IO) { for (request in metaRequests) refreshMeta() }
+        runCatching { appContext.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(network) }
         initializeNode()
     }
 
@@ -455,8 +498,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 )
 
                 val blobSink = MediaStoreBlobSink(appContext)
-                val created = LocalChatNode(config, blobSink, eventListener)
+                val created = LocalChatNode(config, blobSink, eventListener, RelayKeystore(appContext))
                 node = created
+                followRelay()
 
                 val messages = created.listMessages(beforeMsgId = null, limit = PAGE_SIZE)
                 val peers = created.listPeers()
@@ -468,6 +512,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                         isInitialized = true,
                         localInfo = info,
                         meta = meta,
+                        relay = created.relayView(),
                         messages = messages,
                         peers = peers,
                         hasMoreHistory = messages.size >= PAGE_SIZE.toInt(),
@@ -475,7 +520,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                     )
                 }
 
-                if (processStarted) keepServiceInStep()
+                withContext(Dispatchers.Main) { keepServiceInStep() }
                 // Start immediately if the app is visible or connected in the background.
                 if (shouldRun) {
                     engineMutex.withLock {
@@ -501,6 +546,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
         graceStopJob = null
         Notifier.clearMessages(appContext)
         keepServiceInStep()
+        followRelay()
+        node?.nudgeRelay()
         startEngine()
     }
 
@@ -517,15 +564,76 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
     /** The service follows the setting, and makes no sense without another device. */
     private fun keepServiceInStep() {
         val state = _uiState.value
-        if (state.keepConnected && state.peers.isNotEmpty()) {
+        if (!state.isInitialized) return
+        val linked = state.relay?.linked == true
+        val wanted = state.keepConnected && (state.peers.isNotEmpty() || linked)
+        ConnectionService.setWanted(appContext, wanted)
+        RelayWorker.schedule(appContext, state.keepConnected && linked)
+        if (wanted) {
             if (processStarted && !serviceRunning) ConnectionService.start(appContext)
-        } else if (serviceRunning && state.isInitialized) {
+        } else if (serviceRunning) {
             ConnectionService.stop(appContext)
         }
     }
 
+    /** The relay also works without a home network, so it does not depend on the engine. */
+    private fun followRelay() {
+        node?.setRelay(shouldRun || relayVisits.get() > 0)
+    }
+
+    /** Get what waits in the relay and stop, unless the app is connected for another reason. */
+    suspend fun collectFromRelay() = withContext(Dispatchers.IO) {
+        val activeNode = awaitNode() ?: return@withContext
+        if (!activeNode.relayView().linked) return@withContext
+        relayVisits.incrementAndGet()
+        try {
+            // Android lets it if the battery has no restrictions.
+            if (_uiState.value.keepConnected && !serviceRunning) ConnectionService.start(appContext)
+            followRelay()
+            activeNode.nudgeRelay()
+            withTimeoutOrNull(RELAY_VISIT_MS) {
+                while (activeNode.relayView().status != RelayStatusDto.ON) delay(200)
+                relayBusyAt = SystemClock.elapsedRealtime()
+                while (relayBusy || SystemClock.elapsedRealtime() - relayBusyAt < RELAY_QUIET_MS) delay(500)
+            }
+        } finally {
+            relayVisits.decrementAndGet()
+            followRelay()
+        }
+    }
+
+    /** Long enough awake for the relay to answer, or to connect again if it does not. */
+    suspend fun checkRelay() {
+        val activeNode = node ?: return
+        if (!activeNode.relayView().linked) return
+        stayAwake()
+        try {
+            activeNode.nudgeRelay()
+            delay(RELAY_CHECK_MS)
+        } finally {
+            if (!relayBusy && _uiState.value.activeTransferCount == 0) releaseWakeLock()
+        }
+    }
+
+    fun linkRelay(uri: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeNode = awaitNode() ?: return@launch
+            try {
+                activeNode.linkRelay(uri)
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(errorMessage = formatError("No se pudo vincular", t)) }
+            }
+        }
+    }
+
+    fun unlinkRelay() {
+        node?.unlinkRelay()
+    }
+
     fun onServiceRunning(running: Boolean) {
         serviceRunning = running
+        followRelay()
+        if (running) RelayCheck.schedule(appContext) else RelayCheck.cancel(appContext)
         if (running) {
             graceStopJob?.cancel()
             graceStopJob = null
@@ -554,6 +662,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             withContext(Dispatchers.IO) {
                 engineMutex.withLock {
                     if (shouldRun) return@withLock
+                    followRelay()
                     val activeNode = node ?: return@withLock
                     runCatching { activeNode.stop() }
                     releaseMulticastLock()
@@ -1052,6 +1161,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
             lifecycleRegistered = false
         }
+        runCatching { appContext.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(network) }
         graceStopJob?.cancel()
         graceStopJob = null
         releaseMulticastLock()

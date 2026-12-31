@@ -108,7 +108,8 @@ class MainActivity : ComponentActivity() {
                     val askNotifications = rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestPermission()
                     ) {}
-                    val wantsNotices = uiState.keepConnected && uiState.peers.isNotEmpty()
+                    val wantsNotices = uiState.keepConnected &&
+                        (uiState.peers.isNotEmpty() || uiState.relay?.linked == true)
                     LaunchedEffect(wantsNotices) {
                         val prefs = getSharedPreferences("conexion", MODE_PRIVATE)
                         if (wantsNotices && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -160,7 +161,9 @@ class MainActivity : ComponentActivity() {
                             resend = viewModel::resend,
                             copyImage = { locator, name -> copyImage(this@MainActivity, locator, name) },
                             rename = { renaming = it },
-                            setKeepConnected = viewModel::setKeepConnected
+                            setKeepConnected = viewModel::setKeepConnected,
+                            linkRelay = viewModel::linkRelay,
+                            unlinkRelay = viewModel::unlinkRelay
                         )
                     }
 

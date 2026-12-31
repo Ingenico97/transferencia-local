@@ -76,6 +76,8 @@ import com.transferencialocal.ui.theme.LocalAppColors
 import com.transferencialocal.ui.theme.Palettes
 import com.transferencialocal.ui.theme.Seed
 import com.transferencialocal.ui.theme.opaque
+import uniffi.core_ffi.RelayStatusDto
+import uniffi.core_ffi.RelayViewDto
 import kotlin.math.roundToInt
 
 @Composable
@@ -100,6 +102,9 @@ fun SettingsPanel(
     deviceName: String,
     keepConnected: Boolean,
     onKeepConnected: (Boolean) -> Unit,
+    relay: RelayViewDto?,
+    onLinkRelay: (String) -> Unit,
+    onUnlinkRelay: () -> Unit,
     onRename: () -> Unit,
     onChange: (Appearance) -> Unit,
     onOpenDevices: () -> Unit,
@@ -138,6 +143,8 @@ fun SettingsPanel(
                     Toast.makeText(context, "Abre la app Archivos y entra a Descargas.", Toast.LENGTH_LONG).show()
                 }
             }
+
+            RelayRows(relay, keepConnected, onLinkRelay, onUnlinkRelay)
 
             ZoomRow(appearance, onChange)
 
@@ -240,6 +247,71 @@ private fun ConnectionRows(keepConnected: Boolean, onChange: (Boolean) -> Unit) 
         open(
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                 .setData(Uri.fromParts("package", context.packageName, null))
+        )
+    }
+}
+
+/** What the assistants of the person send, also away from home and with the PC off. */
+@Composable
+private fun RelayRows(
+    relay: RelayViewDto?,
+    keepConnected: Boolean,
+    onLink: (String) -> Unit,
+    onUnlink: () -> Unit
+) {
+    val colors = LocalAppColors.current
+    var scanning by remember { mutableStateOf(false) }
+    var unlinking by remember { mutableStateOf(false) }
+    Section("Acceso remoto")
+    if (relay == null) return
+    if (scanning) {
+        QrScannerView(
+            onQrDetected = {
+                scanning = false
+                onLink(it)
+            },
+            onCancel = { scanning = false },
+            cancelLabel = "Cancelar"
+        )
+        return
+    }
+    val status = when (relay.status) {
+        RelayStatusDto.OFF -> "Apagado"
+        RelayStatusDto.NOT_LINKED -> "Recibe lo que envían tus asistentes también fuera de casa o con el PC apagado."
+        RelayStatusDto.CONNECTING -> "Conectando…"
+        RelayStatusDto.ON -> if (relay.assistants.isEmpty()) "Conectado" else "Conectado · ${relay.assistants.joinToString()}"
+        RelayStatusDto.RETRYING -> "${relay.reason.orEmpty()} Reintentando…"
+        RelayStatusDto.STOPPED -> relay.reason.orEmpty()
+    }
+    Text(status, color = if (relay.status == RelayStatusDto.STOPPED) colors.error else colors.muted, fontSize = 13.sp)
+    relay.problem?.let {
+        Text("Hay algo que llegó y no se pudo guardar. $it", color = colors.error, fontSize = 13.sp)
+    }
+    if (!relay.linked || relay.status == RelayStatusDto.STOPPED) {
+        MoreRow("Escanear el código del PC", "En el PC: Ajustes, Acceso remoto, Vincular un Android") { scanning = true }
+    }
+    if (relay.linked) {
+        if (!keepConnected) {
+            Text(
+                "Con «Seguir conectado en segundo plano» apagado, solo recibe con la app abierta.",
+                color = colors.muted,
+                fontSize = 13.sp
+            )
+        }
+        MoreRow("Desvincular", "Este equipo deja de recibir fuera de casa") { unlinking = true }
+    }
+    if (unlinking) {
+        AlertDialog(
+            onDismissRequest = { unlinking = false },
+            title = { Text("¿Desvincular este equipo?") },
+            text = { Text("Lo que tus asistentes envíen llegará solo desde tus otros equipos, en el mismo Wi-Fi. El chat no se borra.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    unlinking = false
+                    onUnlink()
+                }) { Text("Desvincular") }
+            },
+            dismissButton = { TextButton(onClick = { unlinking = false }) { Text("Cancelar") } }
         )
     }
 }

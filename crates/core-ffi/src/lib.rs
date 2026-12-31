@@ -11,6 +11,7 @@ use core_storage::{
     BlobState, ChatMeta, DeletionOutcome, DeletionScope, DeletionStatus, DeviceId, LocalBlobEntry, MessageBody, MessageRecord, StorageError,
     CHUNK_SIZE_BYTES,
 };
+use core_relay::{Host, Kind, RelayClient, RelayStatus};
 use core_sync::{
     BlobReader, BlobSink, DiscoveredPairingHost, EngineConfig, EngineEvent, LocalChatEngine,
     LocalInfo, PairingPayload, PeerInfo, SinkError as CoreSinkError, SyncError,
@@ -444,6 +445,64 @@ pub trait UiEventListener: Send + Sync {
         total_bytes: u64,
     );
     fn on_upload_ended(&self, blake3_hex: String, device_id_hex: String, completed: bool);
+    /// Read [`LocalChatNode::relay_view`] again.
+    fn on_relay_changed(&self);
+    /// Something that came from the relay is being saved, or not any more.
+    fn on_relay_busy(&self, busy: bool);
+}
+
+/// Where the secrets of the relay are kept, which only this app can read.
+#[uniffi::export(with_foreign)]
+pub trait RelayStore: Send + Sync {
+    fn load(&self) -> Option<Vec<u8>>;
+    /// `None` deletes them. `false` if it could not be done.
+    fn save(&self, secrets: Option<Vec<u8>>) -> bool;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayStatusDto {
+    Off,
+    NotLinked,
+    Connecting,
+    On,
+    Retrying,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelayViewDto {
+    pub status: RelayStatusDto,
+    pub linked: bool,
+    /// Why it is retrying or stopped, ready to display.
+    pub reason: Option<String>,
+    pub address: Option<String>,
+    /// Why something that arrived is not in the chat yet.
+    pub problem: Option<String>,
+    /// Names of the linked assistants, while connected.
+    pub assistants: Vec<String>,
+}
+
+struct FfiRelayHost {
+    store: Arc<dyn RelayStore>,
+    events: std_mpsc::Sender<CallbackAction>,
+}
+
+impl Host for FfiRelayHost {
+    fn save(&self, credentials: Option<&[u8]>) -> std::io::Result<()> {
+        if self.store.save(credentials.map(<[u8]>::to_vec)) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("Android no lo permitió"))
+        }
+    }
+
+    fn changed(&self) {
+        let _ = self.events.send(CallbackAction::RelayChanged);
+    }
+
+    fn busy(&self, on: bool) {
+        let _ = self.events.send(CallbackAction::RelayBusy(on));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +853,8 @@ fn validate_node_config(config: &NodeConfig) -> Result<EngineConfig, FfiError> {
 // ---------------------------------------------------------------------------
 
 enum CallbackAction {
+    RelayChanged,
+    RelayBusy(bool),
     MessageAdded(MessageDto),
     BlobProgress {
         blake3_hex: String,
@@ -846,6 +907,8 @@ enum CallbackAction {
 fn dispatch_callback(listener: &dyn UiEventListener, action: CallbackAction) {
     match action {
         CallbackAction::MessageAdded(msg) => listener.on_message_added(msg),
+        CallbackAction::RelayChanged => listener.on_relay_changed(),
+        CallbackAction::RelayBusy(busy) => listener.on_relay_busy(busy),
         CallbackAction::BlobProgress {
             blake3_hex,
             received_bytes,
@@ -946,6 +1009,7 @@ impl FileHasher {
 pub struct LocalChatNode {
     runtime: Runtime,
     engine: LocalChatEngine,
+    relay: Mutex<Option<RelayClient>>,
     local_device_id: DeviceId,
     shutdown_tx: watch::Sender<bool>,
     event_pump: Mutex<Option<JoinHandle<()>>>,
@@ -959,9 +1023,10 @@ impl LocalChatNode {
         config: NodeConfig,
         blob_sink: Arc<dyn PlatformBlobSink>,
         listener: Arc<dyn UiEventListener>,
+        relay_store: Arc<dyn RelayStore>,
     ) -> Result<Self, FfiError> {
         let engine_cfg = validate_node_config(&config)?;
-        Self::from_engine_config(engine_cfg, blob_sink, listener)
+        Self::from_engine_config(engine_cfg, blob_sink, listener, relay_store)
     }
 
     pub fn local_info(&self) -> LocalInfoDto {
@@ -1165,6 +1230,50 @@ impl LocalChatNode {
             .map_err(FfiError::from)
     }
 
+    /// Connect with the relay or stop. It works away from home, with or without [`Self::start`].
+    pub fn set_relay(&self, on: bool) {
+        self.with_relay(|r| r.set(on));
+    }
+
+    pub fn relay_view(&self) -> RelayViewDto {
+        self.with_relay(|r| {
+            let view = r.view();
+            let (status, reason) = match view.status {
+                RelayStatus::Off => (RelayStatusDto::Off, None),
+                RelayStatus::NotLinked => (RelayStatusDto::NotLinked, None),
+                RelayStatus::Connecting => (RelayStatusDto::Connecting, None),
+                RelayStatus::On => (RelayStatusDto::On, None),
+                RelayStatus::Retrying(reason) => (RelayStatusDto::Retrying, Some(reason)),
+                RelayStatus::Stopped(reason) => (RelayStatusDto::Stopped, Some(reason)),
+            };
+            RelayViewDto {
+                status,
+                linked: r.is_linked(),
+                reason,
+                address: view.address,
+                problem: view.problem,
+                assistants: view.assistants.into_iter().map(|a| a.label).collect(),
+            }
+        })
+        .expect("only taken when it is dropped")
+    }
+
+    /// With what the QR of the PC says. How it goes is told by [`Self::relay_view`].
+    pub fn link_relay(&self, uri: String) -> Result<(), FfiError> {
+        self.with_relay(|r| r.link_with_uri(&uri))
+            .expect("only taken when it is dropped")
+            .map_err(FfiError::InvalidInput)
+    }
+
+    pub fn unlink_relay(&self) {
+        self.with_relay(RelayClient::unlink);
+    }
+
+    /// A good moment to look for what is waiting in the relay.
+    pub fn nudge_relay(&self) {
+        self.with_relay(RelayClient::nudge);
+    }
+
     /// Name shown on this device for another one; empty removes it.
     pub fn set_nickname(&self, device_id_hex: String, name: String) -> Result<(), FfiError> {
         let id = parse_device_id_hex(&device_id_hex)?;
@@ -1182,10 +1291,15 @@ impl LocalChatNode {
 }
 
 impl LocalChatNode {
+    fn with_relay<T>(&self, work: impl FnOnce(&RelayClient) -> T) -> Option<T> {
+        self.relay.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(work)
+    }
+
     fn from_engine_config(
         engine_cfg: EngineConfig,
         blob_sink: Arc<dyn PlatformBlobSink>,
         listener: Arc<dyn UiEventListener>,
+        relay_store: Arc<dyn RelayStore>,
     ) -> Result<Self, FfiError> {
         let runtime = RuntimeBuilder::new_multi_thread()
             .enable_all()
@@ -1212,6 +1326,10 @@ impl LocalChatNode {
                 }
             })
             .map_err(|e| FfiError::Network(format!("failed to spawn UI callback thread: {e}")))?;
+
+        let secrets = relay_store.load();
+        let host = Arc::new(FfiRelayHost { store: relay_store, events: cb_tx.clone() });
+        let relay = RelayClient::new(runtime.handle(), engine.clone(), host, Kind::Android, secrets.as_deref());
 
         let engine_for_pump = engine.clone();
         let event_pump = runtime.spawn(async move {
@@ -1351,6 +1469,7 @@ impl LocalChatNode {
         Ok(Self {
             runtime,
             engine,
+            relay: Mutex::new(Some(relay)),
             local_device_id,
             shutdown_tx,
             event_pump: Mutex::new(Some(event_pump)),
@@ -1361,6 +1480,10 @@ impl LocalChatNode {
 
 impl Drop for LocalChatNode {
     fn drop(&mut self) {
+        // It holds a way to the callback thread, which ends when nobody else does.
+        if let Some(relay) = self.relay.lock().ok().and_then(|mut r| r.take()) {
+            self.runtime.block_on(relay.close());
+        }
         self.runtime.block_on(self.engine.stop());
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.event_pump.lock() {
@@ -1533,6 +1656,21 @@ mod tests {
         fn on_chat_meta_changed(&self) {}
         fn on_upload_progress(&self, _hash: String, _device: String, _sent: u64, _total: u64) {}
         fn on_upload_ended(&self, _hash: String, _device: String, _completed: bool) {}
+        fn on_relay_changed(&self) {}
+        fn on_relay_busy(&self, _busy: bool) {}
+    }
+
+    #[derive(Default)]
+    struct MemoryStore(Mutex<Option<Vec<u8>>>);
+
+    impl RelayStore for MemoryStore {
+        fn load(&self) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, secrets: Option<Vec<u8>>) -> bool {
+            *self.0.lock().unwrap() = secrets;
+            true
+        }
     }
 
     #[test]
@@ -1795,8 +1933,11 @@ mod tests {
         engine_cfg.sync_port = Some(0);
         engine_cfg.enable_mdns = false;
 
-        let node = LocalChatNode::from_engine_config(engine_cfg, sink, listener.clone())
+        let node = LocalChatNode::from_engine_config(engine_cfg, sink, listener.clone(), Arc::new(MemoryStore::default()))
             .expect("create node");
+        node.set_relay(true);
+        assert!(!node.relay_view().linked);
+        assert!(matches!(node.link_relay("https://otra.cosa".into()), Err(FfiError::InvalidInput(_))));
         node.start().expect("start node");
         assert_ne!(node.local_info().sync_port, 0);
 

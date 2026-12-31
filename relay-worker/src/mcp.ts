@@ -90,7 +90,7 @@ function toResult(result: CallResult, offline: () => CallToolResult): CallToolRe
 
 function buildServer(call: Call): McpServer {
   const server = new McpServer(
-    { name: 'transferencia-local', title: 'Transferencia Local', version: '0.7.1' },
+    { name: 'transferencia-local', title: 'Transferencia Local', version: '0.8.0' },
     {
       // The tools never change: nobody has to stay connected to be told.
       capabilities: { tools: { listChanged: false } },

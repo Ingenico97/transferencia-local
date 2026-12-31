@@ -813,32 +813,44 @@ Un mensaje con archivo llega antes que el archivo. Mientras `file.state` no sea 
 
 ## Acceso remoto (MCP a través de un relevo propio)
 
-Desde la v0.7.0, asistentes de internet como Claude o Antigravity pueden enviar mensajes al chat; desde la v0.7.1, también archivos y pantallazos. No cambia Android, `core-ffi`, el protocolo ni `DB_SCHEMA_VERSION`.
+Desde la v0.7.0, asistentes de internet como Claude o Antigravity pueden enviar mensajes al chat; desde la v0.7.1, también archivos y pantallazos. Desde la v0.8.0, los mensajes y los archivos que escriben llegan directo a cada equipo vinculado, también a Android fuera de casa. No cambia `localchat/3` ni `DB_SCHEMA_VERSION`.
 
 ```text
-Asistente ── HTTPS (MCP + OAuth) ──▶ relay-worker (Cloudflare de la persona) ◀── WSS que abre el PC ── relay.rs ──▶ LocalChatEngine ── LAN ──▶ Android
+Asistente ── HTTPS (MCP + OAuth) ──▶ relay-worker (Cloudflare de la persona) ◀── WSS que abre cada equipo ── core-relay ──▶ LocalChatEngine
+                                                                                                              PC y Android ◀── LAN ──▶
 ```
 
 ### Piezas
 
-*   **`relay-worker/`:** un Worker con `@cloudflare/workers-oauth-provider` y el SDK oficial de MCP, y un único Durable Object (`Relay`) que mantiene la conexión del PC. Cada persona lo instala en su cuenta; nadie opera uno compartido.
-*   **`crates/desktop-app/src/relay.rs`:** la conexión saliente (`tokio-tungstenite` con `rustls` y `ring`), la vinculación y las herramientas. `relay_audit.rs` escribe el registro.
+*   **`relay-worker/`:** un Worker con `@cloudflare/workers-oauth-provider` y el SDK oficial de MCP, y un único Durable Object (`Relay`) que mantiene las conexiones y la cola (`queue.ts`), cifrada por equipo (`seal.ts`). Cada persona lo instala en su cuenta; nadie opera uno compartido.
+*   **`crates/core-relay`:** la conexión saliente (`tokio-tungstenite` con `rustls` y `ring`), la vinculación y la entrega de lo que espera en la cola. Lo comparten el PC y Android, para que ambos escriban el mismo mensaje.
+*   **`crates/desktop-app/src/relay.rs`:** lo que solo puede hacer el PC. `relay_audit.rs` escribe el registro.
+
+### Cola (v0.8.0)
+
+*   **Un origen más del historial.** El relevo tiene su propio `DeviceId` y numera sin huecos. Todos los equipos guardan el mismo `MessageRecord` (`ingest_external`), así que si un mensaje llega por el relevo y por la LAN, el segundo es `Duplicate`. En el chat ese origen se llama «Asistentes».
+*   **Marcas vacías.** De cada número queda para siempre su `msg_id` y su fecha. Un equipo vinculado después, o que volvió pasados los 7 días, recibe `DELETED_MARK` en su lugar, y el mecanismo de originales faltantes de `localchat/3` lo completa si otro equipo lo tiene.
+*   **Entrega.** Al conectarse, el equipo dice hasta qué número tiene y de cuáles le falta el archivo. Recibe de a uno y confirma cuando el mensaje y su archivo están guardados. Cuando confirman todos, el contenido se borra del relevo.
+*   **Cifrado.** X25519, HKDF-SHA-256 y AES-256-GCM. La clave privada de cada equipo no sale de él: en Windows está en `relay_token` y en Android en `relay_link`, cifrado con el Keystore. `testdata/relay_seal.json` comprueba que ambos lados se entienden.
+*   **Compatibilidad.** Con un PC v0.7 vinculado, el relevo funciona como antes, solo a través del PC: esa versión guarda como propio lo que se le pide y los demás equipos lo tendrían dos veces.
+*   **Vincular un Android.** El PC pide un código de 32 bytes, de un uso y 5 minutos, y lo muestra como QR. Nunca lleva la clave única. Solo el PC puede pedir códigos o quitar equipos.
+*   **Android en segundo plano.** `ConnectionService` mantiene la conexión, `RelayCheck` la comprueba cada 10 minutos y `RelayWorker` revisa la cola cada 15, por si Android cerró el servicio. `BootReceiver` la recupera al reiniciar.
 
 ### Decisiones
 
 *   **Herramientas fijas:** `listar_equipos`, `enviar_mensaje`, `enviar_archivo` y `sacar_pantallazo`. No hay forma de leer el chat, listar archivos ni ejecutar nada, y ninguna acepta direcciones web.
-*   **`enviar_archivo`, dos modos.** `carpeta_pc`: un nombre dentro de la carpeta de recibidos (`find_in_inbox`); se envía el original, sin copiarlo. Se comprueba la ubicación real, con los enlaces resueltos, y todo fallo da la misma respuesta. `contenido_nube`: hasta 1,5 MiB en texto o base64, que se decodifica en el PC y se guarda con Mark of the Web.
+*   **`enviar_archivo`, dos modos.** `carpeta_pc`: un nombre dentro de la carpeta de recibidos (`find_in_inbox`); se envía el original, sin copiarlo. Se comprueba la ubicación real, con los enlaces resueltos, y todo fallo da la misma respuesta. `contenido_nube`: hasta 1,5 MiB en texto o base64, que se decodifica en el relevo y va a la cola; en Windows se guarda con Mark of the Web.
 *   **`sacar_pantallazo`, sin preguntar** (`screenshot.rs`, GDI). Se rechaza si Windows no confirma que la sesión está desbloqueada (`WTSSessionInfoEx`) y que el escritorio activo es el normal (`OpenInputDesktop`), antes y después de capturar; también si sale completamente negro. El PNG completo solo va por la red local. Con `incluir_vista_previa`, el asistente recibe además un JPEG de hasta 1280 px y 350 KiB, salvo que esté apagado en Ajustes (`remoto_vista=no`).
 *   **Sin aprobaciones en el PC.** Se vincula una vez en el navegador, con la clave única (`OWNER_KEY`, secreto de Cloudflare de 24 caracteres o más). No se crea sesión: la clave se pide en cada vinculación, así que ninguna página puede aprobar en nombre del dueño. Diez intentos fallidos desde una red la frenan diez minutos.
 *   **Sin registro abierto (DCR).** Los asistentes se identifican con CIMD, que comprueba su dominio. La página advierte si no es `claude.ai`, `chatgpt.com` ni `antigravity.google`. Hasta que la clave es correcta no se escribe ninguna autorización.
 *   **Revocación inmediata.** Cada llamada comprueba en el Durable Object que el asistente siga vinculado; no depende de que caduque el token ni de cuánto tarde KV en propagarse. La sesión de cada asistente dura un año desde su último uso.
-*   **Identidad del PC.** La clave única se usa una vez y se cambia por un token propio de 32 bytes, guardado junto a su dirección en `relay_token` (solo legible por el usuario). El relevo solo guarda su SHA-256. Un relevo atiende a un PC: el último vinculado reemplaza al anterior.
-*   **Etiqueta.** El PC antepone `[Nombre]`, elegido al vincular, y la pone en una línea aparte si el texto empieza con un título, una lista o similar.
+*   **Identidad del PC.** La clave única se usa una vez y se cambia por un token propio de 32 bytes, guardado junto a su dirección en `relay_token` (solo legible por el usuario). El relevo solo guarda su SHA-256. Hay un solo PC por relevo: el último vinculado reemplaza al anterior.
+*   **Etiqueta.** Cada equipo antepone `[Nombre]`, elegido al vincular, y la pone en una línea aparte si el texto empieza con un título, una lista o similar.
 *   **Límites:** por asistente, 20 consultas y 15 mensajes por minuto, y 100 mensajes por hora; 5 archivos por minuto y 30 por hora; 2 pantallazos por minuto y 10 por hora; 40 llamadas por minuto en total. El PC aplica además los suyos: 60 llamadas y 6 pantallazos por minuto, y 4 a la vez.
 *   **Registro.** Una línea JSON por llamada: quién, qué, tamaño, nombre del archivo, si vio el pantallazo y resultado; nunca el contenido. Si no se puede escribir, la llamada se rechaza. Rota al llegar a 1 MiB.
 *   **Respuesta incierta.** Si la conexión se corta después de entregar la llamada, el asistente recibe que «puede que sí» se haya hecho. El relevo no reintenta, para no duplicar mensajes.
 *   **Costo en reposo.** El PC envía `ping` cada 30 s y Cloudflare responde sin despertar el objeto. `GET /mcp` devuelve 405, así que ningún asistente deja conexiones abiertas. Sin `ping` durante 75 s, el PC se da por desconectado.
-*   **Riesgo aceptado:** Cloudflare descifra el tráfico y podría leer lo que envían los asistentes y las vistas previas. Un pantallazo muestra todo lo que esté a la vista, y un texto malicioso que lea el asistente podría inducirlo a pedir uno; quedan el límite, el registro y la copia que llega al chat. El relevo no guarda mensajes y tiene los registros apagados. Quien obtenga la clave única puede vincular un asistente o reemplazar al PC.
+*   **Riesgo aceptado:** Cloudflare descifra el tráfico y podría leer lo que envían los asistentes y las vistas previas. Un pantallazo muestra todo lo que esté a la vista, y un texto malicioso que lea el asistente podría inducirlo a pedir uno; quedan el límite, el registro y la copia que llega al chat. El relevo solo guarda cifrado lo que está pendiente y tiene los registros apagados. Quien obtenga la clave única puede vincular un asistente o reemplazar al PC.
 
 ## Cambios de la v0.6.1 y la v0.6.2
 

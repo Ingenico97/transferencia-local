@@ -190,6 +190,9 @@ pub trait Host: Send + Sync + 'static {
 
     fn received(&self, _what: Received) {}
 
+    /// Something is being saved, or not any more. Android must not fall asleep meanwhile.
+    fn busy(&self, _on: bool) {}
+
     fn call(self: Arc<Self>, _call: Call) -> BoxFuture<'static, Done> {
         Box::pin(async { Err("Este equipo no puede hacer eso.".into()) })
     }
@@ -560,7 +563,10 @@ async fn session(
                     Some(Ok(Message::Binary(frame))) => {
                         let Some(relay_id) = relay_id else { continue };
                         let (shared, answers) = (Arc::clone(shared), answers.clone());
-                        saving.spawn(async move { shared.take_item(relay_id, &frame, &answers).await });
+                        saving.spawn(async move {
+                            let _busy = Busy::new(&shared);
+                            shared.take_item(relay_id, &frame, &answers).await;
+                        });
                     }
                     Some(Ok(Message::Close(frame))) => {
                         return match frame.map(|f| u16::from(f.code)) {
@@ -608,6 +614,22 @@ struct MarkHead {
 
 fn ack(seq: u64) -> String {
     json!({ "type": "ack", "seq": seq }).to_string()
+}
+
+/// Also ends when the connection drops halfway.
+struct Busy(Arc<Shared>);
+
+impl Busy {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.host.busy(true);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.host.busy(false);
+    }
 }
 
 impl Shared {
@@ -723,7 +745,10 @@ impl Shared {
             Incoming::Marks { items } => {
                 let Some(origin) = *relay_id else { return Ok(false) };
                 let (shared, answers) = (Arc::clone(self), answers.clone());
-                saving.spawn(async move { shared.take_marks(origin, items, &answers).await });
+                saving.spawn(async move {
+                    let _busy = Busy::new(&shared);
+                    shared.take_marks(origin, items, &answers).await;
+                });
             }
             Incoming::Call(call) => {
                 let (host, answers) = (Arc::clone(&self.host), answers.clone());

@@ -29,13 +29,16 @@ class ConnectionService : Service() {
                 Notifier.CONNECTION_ID,
                 Notifier.connection(this),
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    // The second one also lets it start when the phone does.
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
                 } else {
                     0
                 }
             )
         } catch (_: RuntimeException) {
             // Android may refuse when it restarts the app by itself; opening it starts this again.
+            RelayWorker.now(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -51,12 +54,26 @@ class ConnectionService : Service() {
     companion object {
         const val ACTION_DISCONNECT = "com.transferencialocal.DESCONECTAR"
 
-        /** Only while the app is visible: Android does not allow it from the background. */
-        fun start(context: Context) {
-            runCatching {
-                ContextCompat.startForegroundService(context, Intent(context, ConnectionService::class.java))
+        private const val PREFS = "conexion"
+        private const val WANTED = "servicio_activo"
+
+        /** Whether it should be running, for when nothing else of the app is. */
+        fun isWanted(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(WANTED, false)
+
+        fun setWanted(context: Context, wanted: Boolean) {
+            if (isWanted(context) != wanted) {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(WANTED, wanted).apply()
             }
         }
+
+        /**
+         * `false` if Android does not allow it, as it does from the background except when the phone
+         * starts or the battery has no restrictions.
+         */
+        fun start(context: Context): Boolean = runCatching {
+            ContextCompat.startForegroundService(context, Intent(context, ConnectionService::class.java))
+        }.isSuccess
 
         fun stop(context: Context) {
             context.stopService(Intent(context, ConnectionService::class.java))

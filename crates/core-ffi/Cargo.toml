@@ -20,6 +20,7 @@ required-features = ["bindgen"]
 [dependencies]
 core-storage.workspace = true
 core-sync.workspace = true
+core-relay.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
 hex.workspace = true

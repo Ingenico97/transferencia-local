@@ -52,7 +52,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun QrScannerView(
     onQrDetected: (String) -> Unit,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cancelLabel: String = "Usar modo manual"
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -95,9 +96,9 @@ fun QrScannerView(
                 )
                 Text(
                     text = if (permissionDenied) {
-                        "No se otorgó permiso de cámara. Puedes otorgarlo para escanear el QR o usar el código manual corto."
+                        "No se otorgó permiso de cámara. Hace falta para leer el código QR."
                     } else {
-                        "Se necesita acceso a la cámara únicamente para leer el código QR de emparejamiento local."
+                        "Se necesita acceso a la cámara únicamente para leer el código QR."
                     },
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -106,7 +107,7 @@ fun QrScannerView(
                         Text("Permitir cámara")
                     }
                     OutlinedButton(onClick = onCancel) {
-                        Text("Usar modo manual")
+                        Text(cancelLabel)
                     }
                 }
             }

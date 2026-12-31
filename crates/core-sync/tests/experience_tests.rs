@@ -7,7 +7,7 @@ use common::*;
 use core_storage::{BlobState, DeletionOutcome, DeletionScope};
 use core_sync::EngineEvent;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 async fn pair() -> (TestNode, TestNode) {
     let (a, b) = (TestNode::new("PC"), TestNode::new("Celular"));

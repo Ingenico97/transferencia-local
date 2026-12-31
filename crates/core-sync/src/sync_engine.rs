@@ -44,6 +44,9 @@ use crate::tls::{
 };
 use crate::transfer::{hash_blob_reader, DownloadOutcome, TransferConfig, TransferManager};
 
+mod external;
+pub use external::{ExternalContent, ExternalMessage, ExternalProgress};
+
 const ENGINE_EVENT_CAPACITY: usize = 256;
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Reconnect polls after which the device with the larger id dials too. Normally only the smaller
@@ -835,18 +838,6 @@ impl LocalChatEngine {
                 let mut reader = blob_sink.open_blob_reader(&source_locator)?;
                 let blake3 = hash_blob_reader(&mut *reader, size_bytes)?;
 
-                let cleaned_orig: String =
-                    original_name.chars().filter(|c| !c.is_control()).collect();
-                let truncated_orig = truncate_utf8(&cleaned_orig, MAX_ORIGINAL_NAME_BYTES).to_string();
-                let sanitized_name = sanitize_filename(&truncated_orig, &blake3);
-                let final_orig = if truncated_orig.is_empty() {
-                    sanitized_name.clone()
-                } else {
-                    truncated_orig
-                };
-                let sanitized_mime = sanitize_mime_type(mime_type.as_deref(), &sanitized_name);
-                let normalized_caption = caption.filter(|c| !c.trim().is_empty());
-
                 let blob_entry = LocalBlobEntry {
                     blake3,
                     size_bytes,
@@ -857,14 +848,7 @@ impl LocalChatEngine {
                 storage.upsert_blob(&blob_entry)?;
                 transfer.set_cancelled(blake3, false)?;
 
-                let meta = AttachmentMeta {
-                    original_name: final_orig,
-                    sanitized_name,
-                    size_bytes,
-                    mime_type: sanitized_mime,
-                    blake3,
-                    caption: normalized_caption,
-                };
+                let meta = attachment_meta(&original_name, mime_type.as_deref(), caption, blake3, size_bytes);
                 let record = storage.insert_local_message(MessageBody::Attachment(meta))?;
                 Ok((record, blob_entry))
             },
@@ -3354,6 +3338,27 @@ enum IngestAction {
     Inserted,
     Ignored,
     GapDetected,
+}
+
+/// What the history says of a file. The same file and name give the same in every device.
+fn attachment_meta(
+    given_name: &str,
+    mime_type: Option<&str>,
+    caption: Option<String>,
+    blake3: [u8; 32],
+    size_bytes: u64,
+) -> AttachmentMeta {
+    let clean: String = given_name.chars().filter(|c| !c.is_control()).collect();
+    let name = truncate_utf8(&clean, MAX_ORIGINAL_NAME_BYTES).to_string();
+    let sanitized_name = sanitize_filename(&name, &blake3);
+    AttachmentMeta {
+        mime_type: sanitize_mime_type(mime_type, &sanitized_name),
+        original_name: if name.is_empty() { sanitized_name.clone() } else { name },
+        sanitized_name,
+        size_bytes,
+        blake3,
+        caption: caption.filter(|c| !c.trim().is_empty()),
+    }
 }
 
 #[cfg(test)]

@@ -753,17 +753,8 @@ impl Storage {
     pub fn record_received_blob(&self, entry: &LocalBlobEntry) -> Result<bool, StorageError> {
         let encoded = encode_postcard(entry)?;
         let txn = self.db.begin_write()?;
-        let mut wanted = false;
-        if txn.open_table(CANCELLED_BLOBS_TABLE)?.get(&entry.blake3)?.is_none() {
-            for item in txn.open_table(MESSAGES_TABLE)?.iter()? {
-                let record: MessageRecord = decode_postcard_exact(item?.1.value())?;
-                if matches!(&record.body, MessageBody::Attachment(m) if m.blake3 == entry.blake3) {
-                    wanted = true;
-                    break;
-                }
-            }
-        }
-        if !wanted {
+        let cancelled = txn.open_table(CANCELLED_BLOBS_TABLE)?.get(&entry.blake3)?.is_some();
+        if cancelled || !is_used(&txn.open_table(MESSAGES_TABLE)?, &entry.blake3)? {
             txn.abort()?;
             return Ok(false);
         }
@@ -772,6 +763,11 @@ impl Storage {
             .insert(&entry.blake3, entry.local_locator.as_str())?;
         txn.commit()?;
         Ok(true)
+    }
+
+    /// Si algún mensaje que sigue aquí lleva este archivo.
+    pub fn is_blob_wanted(&self, blake3: &Hash) -> Result<bool, StorageError> {
+        is_used(&self.db.begin_read()?.open_table(MESSAGES_TABLE)?, blake3)
     }
 
     /// Dónde guardó la app cada archivo que recibió.
@@ -808,6 +804,16 @@ impl Storage {
 }
 
 /// `false` si ya se conocía.
+fn is_used<T: ReadableTable<Id, &'static [u8]>>(messages: &T, blake3: &Hash) -> Result<bool, StorageError> {
+    for item in messages.iter()? {
+        let record: MessageRecord = decode_postcard_exact(item?.1.value())?;
+        if matches!(&record.body, MessageBody::Attachment(m) if m.blake3 == *blake3) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn insert_order(txn: &WriteTransaction, order: &DeletionOrder) -> Result<bool, StorageError> {
     let mut index = txn.open_table(ORDER_INDEX_TABLE)?;
     if index.get(&order.order_id)?.is_some() {

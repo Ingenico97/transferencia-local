@@ -411,7 +411,7 @@ impl TransferManager {
         Ok(())
     }
 
-    async fn acquire_blob_lock(&self, blake3: [u8; 32]) -> Arc<Mutex<()>> {
+    pub(crate) async fn acquire_blob_lock(&self, blake3: [u8; 32]) -> Arc<Mutex<()>> {
         let mut map = self.blob_locks.lock().await;
         // Opportunistically prune idle per-blob mutexes no longer held by any transfer task.
         map.retain(|k, v| *k == blake3 || Arc::strong_count(v) > 1);
@@ -1039,47 +1039,14 @@ impl TransferManager {
                     let safe_name = sanitize_filename(&meta.original_name, &meta.blake3);
                     let safe_mime = received_mime_type(&meta.mime_type, &safe_name);
 
-                    let sink = Arc::clone(&self.blob_sink);
-                    let storage = Arc::clone(&self.storage);
+                    let this = Arc::clone(&self);
                     let part_pub = part_path.clone();
                     let blake3 = meta.blake3;
-                    let cancelled = Arc::clone(&self.cancelled);
-
-                    let local_locator =
-                        tokio::task::spawn_blocking(move || -> Result<String, SyncError> {
-                            // Its message may have been deleted while verifying it.
-                            if cancelled.read().is_ok_and(|g| g.contains(&blake3)) {
-                                let _ = fs::remove_file(&part_pub);
-                                return Err(SyncError::Network("download cancelled".into()));
-                            }
-                            let locator = sink.publish_verified_blob(
-                                &part_pub,
-                                &safe_name,
-                                &safe_mime,
-                                &blake3,
-                            )?;
-                            // Clean up staging `.part` if the sink copied rather than moved it.
-                            let _ = fs::remove_file(&part_pub);
-
-                            let entry = LocalBlobEntry {
-                                blake3,
-                                size_bytes: total_size,
-                                local_locator: locator.clone(),
-                                state: BlobState::Available,
-                                updated_at_ms: now_unix_ms(),
-                            };
-                            if !storage.record_received_blob(&entry)? {
-                                // Deleted or cancelled while it was being saved.
-                                let outcome = sink.remove_file(&locator, false);
-                                if outcome != DeletionOutcome::FileDeleted {
-                                    warn!("a file no longer wanted was left behind: {outcome:?}");
-                                }
-                                return Err(SyncError::Network("download cancelled".into()));
-                            }
-                            Ok(locator)
-                        })
-                        .await
-                        .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+                    let local_locator = tokio::task::spawn_blocking(move || {
+                        this.publish_part(&part_pub, &safe_name, &safe_mime, blake3, total_size)
+                    })
+                    .await
+                    .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
 
                     let _ = self.events_tx.send(EngineEvent::BlobStateChanged {
                         blake3: meta.blake3,
@@ -1091,6 +1058,78 @@ impl TransferManager {
                 }
             }
         }
+    }
+
+    /// Move a whole and verified `.part` to the folder of received files, and note it as received.
+    fn publish_part(
+        &self,
+        part: &Path,
+        safe_name: &str,
+        safe_mime: &str,
+        blake3: [u8; 32],
+        size_bytes: u64,
+    ) -> Result<String, SyncError> {
+        // Its message may have been deleted while verifying it.
+        if self.is_cancelled(&blake3) {
+            let _ = fs::remove_file(part);
+            return Err(SyncError::Network("download cancelled".into()));
+        }
+        let locator = self.blob_sink.publish_verified_blob(part, safe_name, safe_mime, &blake3)?;
+        // Clean up staging `.part` if the sink copied rather than moved it.
+        let _ = fs::remove_file(part);
+
+        let entry = LocalBlobEntry {
+            blake3,
+            size_bytes,
+            local_locator: locator.clone(),
+            state: BlobState::Available,
+            updated_at_ms: now_unix_ms(),
+        };
+        if !self.storage.record_received_blob(&entry)? {
+            // Deleted or cancelled while it was being saved.
+            let outcome = self.blob_sink.remove_file(&locator, false);
+            if outcome != DeletionOutcome::FileDeleted {
+                warn!("a file no longer wanted was left behind: {outcome:?}");
+            }
+            return Err(SyncError::Network("download cancelled".into()));
+        }
+        Ok(locator)
+    }
+
+    /// Save a file that came whole from outside the network, with the lease of its hash held.
+    /// `false` if it was already here or nobody wants it any more.
+    pub(crate) fn save_received(&self, meta: &AttachmentMeta, bytes: &[u8]) -> Result<bool, SyncError> {
+        if let Some(entry) = self.storage.get_blob(&meta.blake3)? {
+            if entry.state == BlobState::Available
+                && self.blob_sink.blob_exists_with_size(&entry.local_locator, meta.size_bytes)
+            {
+                return Ok(false);
+            }
+        }
+        if self.is_cancelled(&meta.blake3) || !self.storage.is_blob_wanted(&meta.blake3)? {
+            return Ok(false);
+        }
+        fs::create_dir_all(&self.staging_dir)?;
+        let folder = self.blob_sink.destination_dir().unwrap_or_else(|| self.staging_dir.clone());
+        core_storage::check_free_space(&folder, meta.size_bytes)?;
+        // The one of the downloads: what they had of it is of no use any more.
+        let part = self.staging_dir.join(part_file_name(&meta.blake3));
+        fs::write(&part, bytes)?;
+        let safe_name = sanitize_filename(&meta.original_name, &meta.blake3);
+        let safe_mime = received_mime_type(&meta.mime_type, &safe_name);
+        let published = self.publish_part(&part, &safe_name, &safe_mime, meta.blake3, meta.size_bytes);
+        let _ = fs::remove_file(&part);
+        let locator = match published {
+            Ok(locator) => locator,
+            Err(SyncError::Network(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let _ = self.events_tx.send(EngineEvent::BlobStateChanged {
+            blake3: meta.blake3,
+            state: BlobState::Available,
+            local_locator: Some(locator),
+        });
+        Ok(true)
     }
 
     async fn discard_changed_part(&self, part_path: &Path) {

@@ -16,7 +16,6 @@ import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -56,14 +55,8 @@ import kotlinx.coroutines.withContext
 import com.transferencialocal.ui.ChatActions
 import com.transferencialocal.ui.ChatScreen
 import com.transferencialocal.ui.InstallDialog
-import com.transferencialocal.ui.PairingScreen
 import com.transferencialocal.ui.theme.AppTheme
 import com.transferencialocal.ui.theme.opaque
-
-private enum class ActiveScreen {
-    CHAT,
-    PAIRING
-}
 
 class MainActivity : ComponentActivity() {
 
@@ -100,7 +93,6 @@ class MainActivity : ComponentActivity() {
             AppTheme(seed, dark) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     val uiState by viewModel.uiState.collectAsState()
-                    var currentScreen by rememberSaveable { mutableStateOf(ActiveScreen.CHAT) }
                     /** Device being named; empty is this one. */
                     var renaming by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -145,7 +137,6 @@ class MainActivity : ComponentActivity() {
                             installApk = viewModel::askInstall,
                             retryDownload = viewModel::retryBlobDownload,
                             openUrl = ::openValidatedUrl,
-                            openDevices = { currentScreen = ActiveScreen.PAIRING },
                             dismissWarning = viewModel::dismissWarning,
                             dismissError = viewModel::dismissError,
                             setAppearance = viewModel.appearance::set,
@@ -163,7 +154,14 @@ class MainActivity : ComponentActivity() {
                             rename = { renaming = it },
                             setKeepConnected = viewModel::setKeepConnected,
                             linkRelay = viewModel::linkRelay,
-                            unlinkRelay = viewModel::unlinkRelay
+                            unlinkRelay = viewModel::unlinkRelay,
+                            startPairing = viewModel::startPairing,
+                            cancelPairing = viewModel::cancelPairing,
+                            pairWithQr = viewModel::pairWithQr,
+                            pairWithManual = viewModel::pairWithManual,
+                            refreshPairingHosts = viewModel::refreshPairingHosts,
+                            revokePeer = viewModel::revokePeer,
+                            clearPairingStatus = viewModel::clearPairingStatus
                         )
                     }
 
@@ -197,7 +195,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Global mutual 6-digit SAS dialog so confirmation is never missed on either screen.
+                    // Global mutual 6-digit SAS dialog so confirmation is never missed wherever the person is.
                     val pendingSas = uiState.pendingSasConfirmation
                     if (pendingSas != null) {
                         AlertDialog(
@@ -235,7 +233,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     if (pendingSas.previouslyRevoked) {
                                         Text(
-                                            text = "Antes revocaste este equipo. Si aceptas, volverá a ser de confianza.",
+                                            text = "Antes quitaste este equipo. Si aceptas, volverá a ser de confianza.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.error
                                         )
@@ -255,38 +253,15 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    when (currentScreen) {
-                        ActiveScreen.CHAT -> {
-                            ChatScreen(
-                                uiState = uiState,
-                                appearance = appearance,
-                                dark = dark,
-                                versionName = versionName,
-                                images = viewModel.images,
-                                parsed = viewModel::parsed,
-                                actions = actions
-                            )
-                        }
-
-                        ActiveScreen.PAIRING -> {
-                            BackHandler {
-                                currentScreen = ActiveScreen.CHAT
-                            }
-                            PairingScreen(
-                                uiState = uiState,
-                                onBack = { currentScreen = ActiveScreen.CHAT },
-                                onStartPairing = viewModel::startPairing,
-                                onCancelPairing = viewModel::cancelPairing,
-                                onPairWithQr = viewModel::pairWithQr,
-                                onPairWithManual = viewModel::pairWithManual,
-                                onRefreshPairingHosts = viewModel::refreshPairingHosts,
-                                onRevokePeer = viewModel::revokePeer,
-                                onRenamePeer = { renaming = it },
-                                onDismissError = viewModel::dismissError,
-                                onClearPairingStatus = viewModel::clearPairingStatus
-                            )
-                        }
-                    }
+                    ChatScreen(
+                        uiState = uiState,
+                        appearance = appearance,
+                        dark = dark,
+                        versionName = versionName,
+                        images = viewModel.images,
+                        parsed = viewModel::parsed,
+                        actions = actions
+                    )
                 }
             }
         }

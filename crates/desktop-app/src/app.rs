@@ -32,13 +32,13 @@ use crate::dialogs::{self, Answer, Outgoing, RenameAsk};
 use crate::images::{self, Images, ViewerAction};
 use crate::links::open_validated_url;
 use crate::pairing_ui::{
-    render_pairing_window, render_sas_modal, PairingUiAction, PairingUiState,
+    render_sas_modal, PairingUiAction, PairingUiState,
     PendingSasConfirmation,
 };
 use crate::search::{fold, Filter, Hit, SearchState};
 use crate::selection::{copy_text, Selection};
 use crate::settings::SettingsStore;
-use crate::settings_panel::{self, PanelAction, PanelInfo};
+use crate::settings_panel::{self, Page, PanelAction, PanelInfo};
 use crate::sink::{
     open_inbox_folder, open_received_file, plain_reason, resolve_inbox_dir, reveal_received_file,
     DesktopBlobSink, OpenFileOutcome,
@@ -258,6 +258,7 @@ struct RunningApp {
     images: Images,
     search: SearchState,
     settings_open: bool,
+    settings_page: Page,
     /// Message open in the reading view.
     reading: Option<[u8; 16]>,
     older_failed: bool,
@@ -524,6 +525,7 @@ impl TransferenciaApp {
             images: Images::default(),
             search: SearchState::default(),
             settings_open: false,
+            settings_page: Page::Home,
             reading: None,
             older_failed: false,
             messages_version: 0,
@@ -932,7 +934,7 @@ impl RunningApp {
                     Ok(session_id) => {
                         self.pairing_ui.connecting_session_id = Some(session_id);
                         self.pairing_ui.status_message =
-                            Some((false, "Conectando con el anfitrión...".into()));
+                            Some((false, "Conectando con el otro equipo…".into()));
                     }
                     Err(err) => {
                         self.pairing_ui.connecting_session_id = None;
@@ -943,7 +945,7 @@ impl RunningApp {
                     Ok(_) => {
                         self.pairing_ui.status_message = Some((
                             false,
-                            "Dispositivo revocado en este equipo. Si lo perdiste, revócalo también en tus otros equipos.".into(),
+                            "Equipo quitado. Si lo perdiste, quítalo también en tus otros equipos.".into(),
                         ));
                         need_peer_refresh = true;
                     }
@@ -994,7 +996,7 @@ impl RunningApp {
             });
         }
 
-        if self.pairing_ui.should_refresh_hosts() {
+        if self.is_adding_device() && self.pairing_ui.should_refresh_hosts() {
             let hosts = self.engine.list_pairing_hosts();
             self.pairing_ui.update_discovered_hosts(hosts);
         }
@@ -1111,6 +1113,9 @@ impl RunningApp {
 
                 if success {
                     self.pairing_ui.manual_code.clear();
+                    if self.is_adding_device() {
+                        self.settings_page = Page::Devices;
+                    }
                     self.pairing_ui.status_message =
                         Some((false, "Emparejamiento completado correctamente.".into()));
                     self.banner = Some(UiBanner {
@@ -1118,7 +1123,8 @@ impl RunningApp {
                         text: "Nuevo dispositivo emparejado y listo para sincronizar.".into(),
                     });
                     *need_peer_refresh = true;
-                } else {
+                } else if !(is_active_host_session && self.pairing_ui.connecting_session_id.is_some()) {
+                    // That the own code expired says nothing about the device being connected to.
                     let msg = reason
                         .unwrap_or_else(|| "Emparejamiento cancelado o fallido.".into());
                     self.pairing_ui.status_message = Some((true, msg));
@@ -1518,7 +1524,7 @@ impl RunningApp {
         if !self.selection.is_active()
             || self.reading.is_some()
             || self.images.is_viewing()
-            || self.pairing_ui.open
+            || self.is_adding_device()
             || self.pairing_ui.pending_sas.is_some()
         {
             return;
@@ -1775,16 +1781,16 @@ impl RunningApp {
         } else if ctx.memory(|m| m.any_popup_open()) {
             ctx.memory_mut(|m| m.close_popup());
             true
-        } else if self.pairing_ui.open {
-            self.pairing_ui.open = false;
-            true
         } else if self.selection.is_active() {
             self.selection.clear();
             true
         } else if self.search.open {
             false
         } else if self.settings_open {
-            self.settings_open = false;
+            match self.settings_page.parent() {
+                Some(page) => self.open_settings(page),
+                None => self.settings_open = false,
+            }
             true
         } else {
             false
@@ -1930,7 +1936,7 @@ impl RunningApp {
                     if self.selection.is_active() {
                         self.render_selection_bar(ui);
                     } else if !self.search.open {
-                        self.render_top_bar(ui);
+                        self.render_top_bar(ui, rt);
                     }
                     // It stays while selecting: the filter still says what is on the list.
                     if self.search.open {
@@ -1939,33 +1945,33 @@ impl RunningApp {
                 });
 
             if self.settings_open {
+                let blocked = self.are_notifications_blocked();
                 let info = PanelInfo {
-                    peers: match self.peers.len() {
-                        0 => "Ninguno emparejado".into(),
-                        1 => "1 emparejado".into(),
-                        n => format!("{n} emparejados"),
-                    },
+                    peers: &self.peers,
+                    local: &self.local_info,
                     deletions: deletion::summary(&self.chat_meta),
                     inbox: self.sink.inbox_dir().display().to_string(),
-                    device: self.local_info.display_name.clone(),
                     has_tray,
-                    notifications_blocked: self.are_notifications_blocked(),
-                    sync_port: self.local_info.sync_port,
+                    notifications_blocked: blocked,
                     bridge: self
                         .bridge
                         .as_ref()
                         .map_or(BridgeStatus::Off, BridgeController::status),
                     relay: self.relay.as_ref().map(RelayController::view).unwrap_or_default(),
                 };
+                let page = self.settings_page;
+                let pairing = &mut self.pairing_ui;
                 let action = egui::SidePanel::right("settings_panel")
-                    .exact_width(330.0)
+                    .exact_width(360.0)
                     .resizable(false)
                     .frame(bar)
-                    .show(ctx, |ui| settings_panel::show(ui, settings, &info))
+                    .show(ctx, |ui| settings_panel::show(ui, page, settings, &info, pairing))
                     .inner;
                 match action {
                     Some(PanelAction::Close) => self.settings_open = false,
-                    Some(PanelAction::Devices) => self.pairing_ui.open = true,
+                    Some(PanelAction::Open(Page::AddDevice)) => self.add_device(rt),
+                    Some(PanelAction::Open(page)) => self.open_settings(page),
+                    Some(PanelAction::Pairing(action)) => self.dispatch_pairing_action(rt, action),
                     Some(PanelAction::Deletions) => self.deletions_open = true,
                     Some(PanelAction::OpenInbox) => self.open_inbox(),
                     Some(PanelAction::ChooseInbox) => self.choose_inbox(rt),
@@ -2046,12 +2052,28 @@ impl RunningApp {
         self.render_windows(ctx, rt);
     }
 
-    /// Pairing window and 6-digit confirmation, always on top of whatever is open.
-    fn render_windows(&mut self, ctx: &Context, rt: &Arc<tokio::runtime::Runtime>) {
-        let actions = render_pairing_window(ctx, &mut self.pairing_ui, &self.local_info, &self.peers);
-        for action in actions {
-            self.dispatch_pairing_action(rt, action);
+    fn is_adding_device(&self) -> bool {
+        self.settings_open && self.settings_page == Page::AddDevice
+    }
+
+    fn open_settings(&mut self, page: Page) {
+        self.settings_open = true;
+        self.settings_page = page;
+        self.pairing_ui.status_message = None;
+        self.pairing_ui.confirm_revoke_peer = None;
+    }
+
+    /// Opens the page with the code to scan, which starts to count from now.
+    fn add_device(&mut self, rt: &Arc<tokio::runtime::Runtime>) {
+        self.open_settings(Page::AddDevice);
+        let pairing = &self.pairing_ui;
+        if pairing.host_payload.is_none() && pairing.connecting_session_id.is_none() && pairing.pending_sas.is_none() {
+            self.dispatch_pairing_action(rt, PairingUiAction::StartHostPairing);
         }
+    }
+
+    /// 6-digit confirmation, always on top of whatever is open.
+    fn render_windows(&mut self, ctx: &Context, rt: &Arc<tokio::runtime::Runtime>) {
         if let Some(sas_action) = render_sas_modal(ctx, &mut self.pairing_ui) {
             self.dispatch_pairing_action(rt, sas_action);
         }
@@ -2066,12 +2088,16 @@ impl RunningApp {
         }
     }
 
-    fn render_top_bar(&mut self, ui: &mut Ui) {
+    fn render_top_bar(&mut self, ui: &mut Ui, rt: &Arc<tokio::runtime::Runtime>) {
         let c = Colors::get(ui.ctx());
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, Icon::Settings, "Ajustes").clicked() {
-                    self.settings_open = !self.settings_open;
+                    if self.settings_open {
+                        self.settings_open = false;
+                    } else {
+                        self.open_settings(Page::Home);
+                    }
                 }
                 if icon_button(ui, Icon::Folder, "Abrir carpeta de recibidos").clicked() {
                     self.open_inbox();
@@ -2086,7 +2112,7 @@ impl RunningApp {
                     let label = if pairing_active { "Emparejando…" } else { "Emparejar" };
                     let button = egui::Button::new(RichText::new(label).color(c.on_accent)).fill(c.accent);
                     if ui.add(button).clicked() {
-                        self.pairing_ui.open = !self.pairing_ui.open;
+                        self.add_device(rt);
                     }
                 }
                 if self.active_transfers > 0 {
@@ -2123,7 +2149,11 @@ impl RunningApp {
                         .on_hover_text("Ver equipos y emparejar")
                         .clicked()
                     {
-                        self.pairing_ui.open = !self.pairing_ui.open;
+                        if self.settings_open && self.settings_page == Page::Devices {
+                            self.settings_open = false;
+                        } else {
+                            self.open_settings(Page::Devices);
+                        }
                     }
                 });
             });
@@ -2362,7 +2392,7 @@ impl RunningApp {
                     .fill(c.accent)
                     .min_size(egui::vec2(200.0, 42.0));
                     if ui.add(button).clicked() {
-                        self.pairing_ui.open = true;
+                        self.add_device(rt);
                     }
                 }
             });
@@ -2570,7 +2600,7 @@ impl RunningApp {
         let pasted = self
             .paste_shortcut
             .update(focused && is_ctrl_v_held(), focused && released);
-        if pasted && !self.pairing_ui.open {
+        if pasted && !self.is_adding_device() {
             self.spawn_paste_beyond_text(rt);
         }
 

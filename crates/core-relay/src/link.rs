@@ -40,7 +40,7 @@ pub fn link_uri(address: &str, code: &str) -> String {
 }
 
 pub fn parse_link_uri(text: &str) -> Result<(Url, Zeroizing<String>), String> {
-    let wrong = || "Ese código no es de un relevo. En el PC: Ajustes, Acceso remoto, Vincular un Android.".to_owned();
+    let wrong = || "Ese código no es de un relevo. En el PC: Ajustes, Asistentes, Vincular un Android.".to_owned();
     let uri = Url::parse(text.trim()).map_err(|_| wrong())?;
     if uri.scheme() != SCHEME {
         return Err(wrong());

@@ -1033,7 +1033,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
             try {
                 activeNode.pairWithQr(qrUri.trim())
                 _uiState.update {
-                    it.copy(pairingStatusMessage = "Conectando con el anfitrión por QR...")
+                    it.copy(pairingStatusMessage = "Conectando con el otro equipo…")
                 }
             } catch (t: Throwable) {
                 _uiState.update {
@@ -1085,14 +1085,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application), D
                 _uiState.update {
                     it.copy(
                         peers = updatedPeers,
-                        pairingStatusMessage = "Dispositivo revocado en este equipo. Si lo perdiste, " +
-                            "revócalo también en tus otros equipos."
+                        pairingStatusMessage = "Equipo quitado. Si lo perdiste, " +
+                            "quítalo también en tus otros equipos."
                     )
                 }
                 withContext(Dispatchers.Main) { keepServiceInStep() }
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(errorMessage = formatError("No se pudo revocar el dispositivo", t))
+                    it.copy(errorMessage = formatError("No se pudo quitar el equipo", t))
                 }
             }
         }

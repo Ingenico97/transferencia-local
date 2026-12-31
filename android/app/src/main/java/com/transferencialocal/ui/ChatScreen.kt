@@ -159,7 +159,6 @@ class ChatActions(
     val installApk: (msgId: String) -> Unit,
     val retryDownload: (blake3Hex: String) -> Unit,
     val openUrl: (String) -> Unit,
-    val openDevices: () -> Unit,
     val dismissWarning: () -> Unit,
     val dismissError: () -> Unit,
     val setAppearance: (Appearance) -> Unit,
@@ -180,7 +179,14 @@ class ChatActions(
     val rename: (deviceIdHex: String) -> Unit,
     val setKeepConnected: (Boolean) -> Unit,
     val linkRelay: (String) -> Unit,
-    val unlinkRelay: () -> Unit
+    val unlinkRelay: () -> Unit,
+    val startPairing: () -> Unit,
+    val cancelPairing: () -> Unit,
+    val pairWithQr: (String) -> Unit,
+    val pairWithManual: (addr: String, code: String) -> Unit,
+    val refreshPairingHosts: () -> Unit,
+    val revokePeer: (deviceIdHex: String) -> Unit,
+    val clearPairingStatus: () -> Unit
 )
 
 @Composable
@@ -196,7 +202,9 @@ fun ChatScreen(
     val colors = LocalAppColors.current
     val scope = rememberCoroutineScope()
     var draft by rememberSaveable { mutableStateOf("") }
-    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    /** Page of the settings, or `null` while they are closed. */
+    var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    val settingsOpen = settingsPage != null
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(SearchFilter.ALL) }
@@ -304,18 +312,17 @@ fun ChatScreen(
     }
 
     BackHandler(enabled = selectingId != null) { selectingId = null }
-    BackHandler(enabled = settingsOpen) { settingsOpen = false }
+    fun openSettings(page: SettingsPage?) {
+        actions.clearPairingStatus()
+        settingsPage = page
+    }
+
+    BackHandler(enabled = settingsOpen) { openSettings(settingsPage?.parent) }
     BackHandler(enabled = searchOpen && !settingsOpen) { closeSearch() }
     // The last one goes first.
     BackHandler(enabled = selection.isActive) { actions.select { ChatSelection() } }
 
     val onlineCount = uiState.peers.count { it.online }
-    val peersLabel = when (uiState.peers.size) {
-        0 -> "Ninguno emparejado"
-        1 -> "1 emparejado"
-        else -> "${uiState.peers.size} emparejados"
-    }
-
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
@@ -325,22 +332,14 @@ fun ChatScreen(
         val wide = maxWidth >= WIDE
         val settings: @Composable (Modifier) -> Unit = { modifier ->
             SettingsPanel(
+                page = settingsPage ?: SettingsPage.HOME,
+                onPage = ::openSettings,
+                uiState = uiState,
                 appearance = appearance,
                 dark = dark,
-                peersLabel = peersLabel,
-                deletionsLabel = Deletion.summary(uiState.meta),
-                aboutLabel = "Versión $versionName · UDP ${uiState.localInfo?.syncPort ?: 0}",
-                deviceName = uiState.localInfo?.displayName.orEmpty(),
-                keepConnected = uiState.keepConnected,
-                onKeepConnected = actions.setKeepConnected,
-                relay = uiState.relay,
-                onLinkRelay = actions.linkRelay,
-                onUnlinkRelay = actions.unlinkRelay,
-                onRename = { actions.rename("") },
-                onChange = actions.setAppearance,
-                onOpenDevices = actions.openDevices,
+                versionName = versionName,
+                actions = actions,
                 onOpenDeletions = { deletionsOpen = true },
-                onClose = { settingsOpen = false },
                 modifier = modifier
             )
         }
@@ -353,12 +352,12 @@ fun ChatScreen(
                     uiState = uiState,
                     onlineCount = onlineCount,
                     showNames = wide,
-                    onDevices = actions.openDevices,
+                    onDevices = { openSettings(SettingsPage.DEVICES) },
                     onSearch = {
                         searchOpen = true
-                        if (!wide) settingsOpen = false
+                        if (!wide) openSettings(null)
                     },
-                    onSettings = { settingsOpen = !settingsOpen }
+                    onSettings = { openSettings(if (settingsOpen) null else SettingsPage.HOME) }
                 )
             }
             // It stays while selecting: the filter still says what is on the list.
@@ -405,7 +404,7 @@ fun ChatScreen(
                             }
                         }
                         if (uiState.messages.isEmpty()) {
-                            EmptyChat(uiState, actions.openDevices)
+                            EmptyChat(uiState) { openSettings(SettingsPage.ADD_DEVICE) }
                         } else if (shown.isEmpty()) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
@@ -492,7 +491,7 @@ fun ChatScreen(
                             )
                         }
                     }
-                    if (settingsOpen && !wide) {
+                    if (settingsPage == SettingsPage.APPEARANCE && !wide) {
                         // Leaves the chat in sight above it, as the preview.
                         Surface(
                             shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
@@ -507,7 +506,7 @@ fun ChatScreen(
                 }
                 if (settingsOpen && wide) {
                     VerticalDivider(color = colors.line)
-                    settings(Modifier.width(350.dp).fillMaxHeight())
+                    settings(Modifier.width(360.dp).fillMaxHeight())
                 }
             }
             if (searchOpen && !wide) {
@@ -517,6 +516,19 @@ fun ChatScreen(
                 HorizontalDivider(color = colors.line)
                 Composer(uiState, draft, { draft = it }, actions)
             }
+        }
+
+        if (settingsOpen && settingsPage != SettingsPage.APPEARANCE && !wide) {
+            settings(
+                Modifier
+                    .fillMaxSize()
+                    // Nothing behind it may receive the touches.
+                    .clickable(enabled = false) {}
+                    .background(colors.surface)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+            )
         }
 
         val reading = readingId?.let { id -> uiState.messages.firstOrNull { it.msgId == id } }

@@ -1,13 +1,14 @@
 use std::time::{Duration, Instant};
 
 use core_storage::{now_unix_ms, DeviceId, PAIRING_CONFIRM_TIMEOUT_SECS};
-use core_sync::{DiscoveredPairingHost, LocalInfo, PairingPayload, PeerInfo};
+use core_sync::{DiscoveredPairingHost, PairingPayload, PeerInfo};
 use egui::{Color32, ColorImage, Context, RichText, TextureHandle, TextureOptions, Ui, Vec2};
-use crate::theme::Colors;
+use crate::settings_panel::{fold, main_button};
+use crate::theme::{bold, Colors};
 use qrcode::{Color as QrColor, QrCode};
 
 const SHARED_HISTORY_NOTICE: &str = "Al aceptar, ambos equipos compartirán TODO el historial del chat, incluidos los mensajes y archivos anteriores y los de tus otros equipos. Acepta solo si el otro equipo es tuyo o de alguien de total confianza.";
-const REVOKE_NOTICE: &str = "Revocar solo afecta a este equipo: dejará de conectarse con él, pero no borra lo que ya recibió. Si perdiste el dispositivo, revócalo también en tus otros equipos. Si te equivocas, puedes volver a emparejarlo.";
+const REVOKE_NOTICE: &str = "Este equipo dejará de conectarse con él, pero no se borra lo que ya recibió. Si lo perdiste, quítalo también en tus otros equipos. Si te equivocas, puedes volver a emparejarlo.";
 
 // Accept and reject keep the same colors in every theme: they decide who is trusted.
 const BUTTON_INK: Color32 = Color32::WHITE;
@@ -35,9 +36,8 @@ pub enum PairingUiAction {
     Rename(DeviceId),
 }
 
-/// UI state for the pairing window, QR texture cache, manual form, and peer management.
+/// UI state for the pages about devices: QR texture cache, manual form, and peer management.
 pub struct PairingUiState {
-    pub open: bool,
     pub host_payload: Option<PairingPayload>,
     qr_texture: Option<(String, TextureHandle)>,
     pub manual_addr: String,
@@ -53,7 +53,6 @@ pub struct PairingUiState {
 impl Default for PairingUiState {
     fn default() -> Self {
         Self {
-            open: false,
             host_payload: None,
             qr_texture: None,
             manual_addr: String::new(),
@@ -69,9 +68,10 @@ impl Default for PairingUiState {
 }
 
 impl PairingUiState {
-    /// Returns `true` if `discovered_hosts` should be refreshed from `engine.list_pairing_hosts()`.
+    /// Returns `true` if `discovered_hosts` should be refreshed from `engine.list_pairing_hosts()`
+    /// while adding a device.
     pub fn should_refresh_hosts(&self) -> bool {
-        self.open && self.last_host_poll.elapsed() >= Duration::from_millis(800)
+        self.last_host_poll.elapsed() >= Duration::from_millis(800)
     }
 
     pub fn update_discovered_hosts(&mut self, hosts: Vec<DiscoveredPairingHost>) {
@@ -150,328 +150,179 @@ fn format_manual_code_display(code: &str) -> String {
     }
 }
 
-/// Render the Pairing & Trusted Devices window and collect any requested actions.
-pub fn render_pairing_window(
-    ctx: &Context,
-    state: &mut PairingUiState,
-    local_info: &LocalInfo,
-    peers: &[PeerInfo],
-) -> Vec<PairingUiAction> {
-    let mut actions = Vec::new();
-    if !state.open {
-        return actions;
-    }
-
-    // Keep timers and mDNS host discovery updating smoothly while the window is open.
-    ctx.request_repaint_after(Duration::from_millis(500));
-
-    let mut is_open = state.open;
-    egui::Window::new("Equipos")
-        .open(&mut is_open)
-        .default_width(560.0)
-        .min_width(480.0)
-        .resizable(true)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                // Status message feedback
-                if let Some((is_err, ref msg)) = state.status_message {
-                    let color = if is_err {
-                        Colors::get(ui.ctx()).error
-                    } else {
-                        Colors::get(ui.ctx()).ok
-                    };
-                    ui.colored_label(color, msg);
-                    ui.add_space(6.0);
-                }
-
-                // Section 1: Host pairing (QR + short manual code)
-                render_host_section(ctx, ui, state, local_info, &mut actions);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Section 2: Connect to another host (mDNS discovery + short manual form)
-                render_join_section(ui, state, &mut actions);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Section 3: Trusted peers & revocation
-                render_peers_section(ui, state, peers, &mut actions);
-            });
-        });
-
-    state.open = is_open;
-    actions
-}
-
-fn render_host_section(
-    ctx: &Context,
-    ui: &mut Ui,
-    state: &mut PairingUiState,
-    local_info: &LocalInfo,
-    actions: &mut Vec<PairingUiAction>,
-) {
-    ui.heading("1. Emparejar un nuevo dispositivo aquí (Anfitrión)");
-    ui.label(
-        "Pulsa el botón y tendrás 60 segundos para escanear el código QR desde la app en tu celular o tablet.",
-    );
-    ui.small("Recomendado: el código QR es la forma más segura y rápida. Usa el código manual solo si no puedes escanear (por ejemplo, entre dos PC).");
-    ui.small("Emparejar comparte todo el historial del chat entre ambos equipos.");
-    ui.add_space(6.0);
-
-    let now_ms = now_unix_ms();
-    let payload_opt = state.host_payload.clone();
-
-    if let Some(payload) = payload_opt {
-        let remaining_ms = payload.expires_at_ms.saturating_sub(now_ms);
-        let remaining_secs = remaining_ms.div_ceil(1_000);
-
-        ui.horizontal(|ui| {
-            match state.ensure_qr_texture(ctx, &payload.qr_uri) {
-                Ok(tex) => {
-                    ui.image((tex.id(), Vec2::splat(200.0)));
-                }
-                Err(e) => {
-                    ui.colored_label(Colors::get(ui.ctx()).error, e);
-                }
-            }
-
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(format!("Tiempo restante: {remaining_secs} s"))
-                        .strong()
-                        .color(if remaining_secs <= 10 {
-                            Colors::get(ui.ctx()).warn
-                        } else {
-                            Colors::get(ui.ctx()).ok
-                        }),
-                );
-                ui.add_space(8.0);
-
-                ui.label(RichText::new("Escanea este código con la app de Android (recomendado)").strong());
-                ui.add_space(8.0);
-                ui.small("Si no puedes escanear, escribe estos datos en el otro equipo:");
-                ui.label("Dirección de emparejamiento (IP:puerto):");
-                ui.horizontal(|ui| {
-                    let addr_str = payload.addr.to_string();
-                    ui.label(RichText::new(&addr_str).monospace().strong().size(15.0));
-                    if ui.small_button("Copiar").clicked() {
-                        ui.ctx().copy_text(addr_str);
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.label("Código manual corto (8 caracteres):");
-                ui.horizontal(|ui| {
-                    let formatted = format_manual_code_display(&payload.manual_code);
-                    ui.label(RichText::new(&formatted).monospace().strong().size(20.0));
-                    if ui.small_button("Copiar").clicked() {
-                        ui.ctx().copy_text(payload.manual_code.clone());
-                    }
-                });
-
-                ui.add_space(10.0);
-                if ui.button("Cancelar emparejamiento").clicked() {
-                    actions.push(PairingUiAction::CancelPairing);
-                }
-            });
-        });
-
-        if !local_info.local_ips.is_empty() {
-            ui.add_space(4.0);
-            ui.small(format!(
-                "IPs LAN detectadas en este equipo: {}",
-                local_info.local_ips.join(", ")
-            ));
-        }
-    } else {
-        if ui.button("Iniciar emparejamiento (60 s)").clicked() {
-            actions.push(PairingUiAction::StartHostPairing);
-        }
-        if !local_info.local_ips.is_empty() {
-            ui.small(format!(
-                "Red local detectada: {} (puerto sync {})",
-                local_info.local_ips.join(", "),
-                local_info.sync_port
-            ));
-        }
-    }
-}
-
-fn render_join_section(
-    ui: &mut Ui,
-    state: &mut PairingUiState,
-    actions: &mut Vec<PairingUiAction>,
-) {
-    ui.heading("2. Conectarse a otro anfitrión en la red local");
-    ui.label(
-        "Para conectar dos PC. Pulsa «Iniciar emparejamiento» en el otro equipo y copia aquí su dirección y su código de 8 caracteres. Con un celular o tablet es mejor escanear el código QR desde Android.",
-    );
-    ui.add_space(6.0);
-
-    // Discovered mDNS pairing hosts
-    ui.label(RichText::new("Anfitriones disponibles en la LAN (mDNS):").strong());
-    if state.discovered_hosts.is_empty() {
-        ui.small("Ningún equipo está anunciando emparejamiento abierto en este momento.");
-    } else {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            for host in &state.discovered_hosts {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&host.display_name).strong());
-                    ui.label(RichText::new(host.pair_addr.to_string()).monospace());
-                    if ui.small_button("Usar dirección").clicked() {
-                        state.manual_addr = host.pair_addr.to_string();
-                    }
-                });
-            }
-        });
-    }
-
-    ui.add_space(8.0);
-
-    // Short manual form ONLY (addr + 8-char manual_code; no 64-char fingerprints)
-    egui::Grid::new("manual_pairing_grid")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Dirección (IP:puerto):");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.manual_addr)
-                    .hint_text("ej. 192.168.1.25:51234")
-                    .desired_width(240.0),
-            );
-            ui.end_row();
-
-            ui.label("Código manual (8 chars):");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.manual_code)
-                    .hint_text("ej. ABCD-EFGH")
-                    .desired_width(180.0),
-            );
-            ui.end_row();
-        });
-
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let can_connect = state.connecting_session_id.is_none()
-            && !state.manual_addr.trim().is_empty()
-            && !state.manual_code.trim().is_empty();
-
-        if ui
-            .add_enabled(can_connect, egui::Button::new("Conectar y emparejar"))
-            .clicked()
-        {
-            actions.push(PairingUiAction::ConnectManual {
-                addr: state.manual_addr.trim().to_string(),
-                manual_code: state.manual_code.trim().to_string(),
-            });
-        }
-
-        if state.connecting_session_id.is_some() {
-            ui.spinner();
-            ui.label("Conectando con el anfitrión...");
-            if ui.small_button("Cancelar").clicked() {
-                actions.push(PairingUiAction::CancelPairing);
-            }
-        }
-    });
-}
-
-fn render_peers_section(
-    ui: &mut Ui,
-    state: &mut PairingUiState,
-    peers: &[PeerInfo],
-    actions: &mut Vec<PairingUiAction>,
-) {
-    ui.heading(format!("3. Dispositivos emparejados ({})", peers.len()));
-
-    if peers.len() > 2 {
-        egui::Frame::group(ui.style())
-            .fill({
-                let c = Colors::get(ui.ctx());
-                c.tint(c.warn)
-            })
-            .show(ui, |ui| {
-                ui.colored_label(
-                    Colors::get(ui.ctx()).warn,
-                    format!(
-                        "Aviso: hay {} dispositivos remotos emparejados. Para el uso normal de 3 equipos propios (2 pares remotos), recuerda revocar cualquier dispositivo antiguo que hayas reemplazado.",
-                        peers.len()
-                    ),
-                );
-            });
-        ui.add_space(6.0);
-    }
-
-    if peers.is_empty() {
-        ui.label("Aún no hay dispositivos emparejados.");
-        return;
-    }
-
-    for peer in peers {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot_color, status_text) = if peer.online {
-                    (Colors::get(ui.ctx()).ok, "En línea")
-                } else {
-                    (Colors::get(ui.ctx()).muted, "Desconectado")
-                };
-                ui.colored_label(dot_color, "⏺");
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&peer.display_name).strong());
-                        ui.small(status_text);
-                    });
-                    let short_id = hex::encode(&peer.device_id[..6]);
-                    let addr_note = peer
-                        .last_addr
-                        .as_deref()
-                        .unwrap_or("sin dirección conocida");
-                    ui.small(format!("ID: {short_id} · Última IP: {addr_note}"));
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.confirm_revoke_peer == Some(peer.device_id) {
-                        if ui.small_button("Cancelar").clicked() {
-                            state.confirm_revoke_peer = None;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Confirmar revocación").color(BUTTON_INK),
-                                )
-                                .fill(REJECT),
-                            )
-                            .clicked()
-                        {
-                            state.confirm_revoke_peer = None;
-                            actions.push(PairingUiAction::RevokePeer(peer.device_id));
-                        }
-                    } else {
-                        if ui.button("Revocar dispositivo").clicked() {
-                            state.confirm_revoke_peer = Some(peer.device_id);
-                        }
-                        if ui.button("Cambiar nombre").clicked() {
-                            actions.push(PairingUiAction::Rename(peer.device_id));
-                        }
-                    }
-                });
-            });
-            if state.confirm_revoke_peer == Some(peer.device_id) {
-                ui.add_space(4.0);
-                ui.colored_label(Colors::get(ui.ctx()).warn, REVOKE_NOTICE);
-            }
-        });
+fn status(ui: &mut Ui, state: &PairingUiState) {
+    if let Some((is_err, msg)) = &state.status_message {
+        let c = Colors::get(ui.ctx());
+        ui.add_space(4.0);
+        ui.colored_label(if *is_err { c.error } else { c.ok }, msg);
         ui.add_space(4.0);
     }
 }
 
+fn muted(ui: &mut Ui, text: impl Into<String>) {
+    let c = Colors::get(ui.ctx());
+    ui.label(RichText::new(text).size(12.5).color(c.muted));
+}
+
+/// Page to add a device: the code of this one and, folded, how to write the code of another PC.
+pub fn add_device_page(ui: &mut Ui, state: &mut PairingUiState) -> Option<PairingUiAction> {
+    // Keep timers and mDNS host discovery updating while the page is open.
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+    let mut action = None;
+    status(ui, state);
+    ui.label("Escanéalo con la app en tu Android: Ajustes, Equipos, Agregar un equipo.");
+    muted(ui, "El otro equipo recibirá todo el historial del chat.");
+    ui.add_space(8.0);
+
+    match state.host_payload.clone() {
+        Some(payload) => {
+            ui.vertical_centered(|ui| match state.ensure_qr_texture(ui.ctx(), &payload.qr_uri) {
+                Ok(texture) => {
+                    ui.image((texture.id(), Vec2::splat(230.0)));
+                }
+                Err(e) => {
+                    ui.colored_label(Colors::get(ui.ctx()).error, e);
+                }
+            });
+            let left = payload.expires_at_ms.saturating_sub(now_unix_ms()).div_ceil(1_000);
+            let c = Colors::get(ui.ctx());
+            ui.label(RichText::new(format!("Vence en {left} s")).color(if left <= 10 { c.warn } else { c.ink }));
+            fold(ui, "written", None, "¿No puedes escanear?", "Escribe estos datos en el otro equipo", |ui| {
+                let address = payload.addr.to_string();
+                for (label, shown, copied) in [
+                    ("Dirección", address.clone(), address),
+                    ("Código", format_manual_code_display(&payload.manual_code), payload.manual_code.clone()),
+                ] {
+                    muted(ui, label);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(shown).monospace().strong().size(16.0));
+                        if ui.button("Copiar").clicked() {
+                            ui.ctx().copy_text(copied);
+                        }
+                    });
+                }
+            });
+            if ui.button("Dejar de mostrar el código").clicked() {
+                action = Some(PairingUiAction::CancelPairing);
+            }
+        }
+        None => {
+            if main_button(ui, "Mostrar un código nuevo") {
+                state.status_message = None;
+                action = Some(PairingUiAction::StartHostPairing);
+            }
+            muted(ui, "Sirve por 60 segundos.");
+        }
+    }
+
+    ui.add_space(12.0);
+    fold(ui, "other_pc", None, "¿Es otro PC?", "Conéctalo escribiendo su código", |ui| {
+        if let Some(asked) = join(ui, state) {
+            action = Some(asked);
+        }
+    });
+    action
+}
+
+fn join(ui: &mut Ui, state: &mut PairingUiState) -> Option<PairingUiAction> {
+    let mut action = None;
+    muted(ui, "En el otro PC abre esta misma página y copia aquí su dirección y su código, en «¿No puedes escanear?».");
+    for host in &state.discovered_hosts {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&host.display_name).font(bold(14.0)));
+            if ui.button("Usar su dirección").clicked() {
+                state.manual_addr = host.pair_addr.to_string();
+            }
+        });
+    }
+    let label = ui.label("Dirección");
+    ui.add(
+        egui::TextEdit::singleline(&mut state.manual_addr)
+            .hint_text("192.168.1.25:51234")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+    let label = ui.label("Código de 8 letras y números");
+    ui.add(
+        egui::TextEdit::singleline(&mut state.manual_code)
+            .hint_text("ABCD-EFGH")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+
+    if state.connecting_session_id.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            if ui.button("Cancelar").clicked() {
+                action = Some(PairingUiAction::CancelPairing);
+            }
+        });
+    } else {
+        let ready = !state.manual_addr.trim().is_empty() && !state.manual_code.trim().is_empty();
+        if ui.add_enabled_ui(ready, |ui| main_button(ui, "Conectar")).inner {
+            action = Some(PairingUiAction::ConnectManual {
+                addr: state.manual_addr.trim().to_string(),
+                manual_code: state.manual_code.trim().to_string(),
+            });
+        }
+    }
+    action
+}
+
+/// Paired devices, each with what can be done with it folded inside.
+pub fn peers_list(ui: &mut Ui, state: &mut PairingUiState, peers: &[PeerInfo]) -> Option<PairingUiAction> {
+    let mut action = None;
+    status(ui, state);
+    if peers.is_empty() {
+        muted(ui, "Aún no hay equipos emparejados.");
+    }
+    for peer in peers {
+        let c = Colors::get(ui.ctx());
+        let (dot, detail) = if peer.online { (c.ok, "En línea") } else { (c.muted, "Desconectado") };
+        fold(ui, peer.device_id, Some(dot), &peer.display_name, detail, |ui| {
+            if let Some(asked) = peer_options(ui, state, peer) {
+                action = Some(asked);
+            }
+        });
+    }
+    if peers.len() > 2 {
+        muted(ui, "Si reemplazaste alguno de estos equipos, quita el antiguo.");
+    }
+    action
+}
+
+fn peer_options(ui: &mut Ui, state: &mut PairingUiState, peer: &PeerInfo) -> Option<PairingUiAction> {
+    let c = Colors::get(ui.ctx());
+    let mut action = None;
+    if state.confirm_revoke_peer == Some(peer.device_id) {
+        ui.colored_label(c.warn, REVOKE_NOTICE);
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new("Quitar este equipo").color(BUTTON_INK)).fill(REJECT);
+            if ui.add(button).clicked() {
+                state.confirm_revoke_peer = None;
+                action = Some(PairingUiAction::RevokePeer(peer.device_id));
+            }
+            if ui.button("Cancelar").clicked() {
+                state.confirm_revoke_peer = None;
+            }
+        });
+        return action;
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Cambiar nombre").clicked() {
+            action = Some(PairingUiAction::Rename(peer.device_id));
+        }
+        if ui.button(RichText::new("Quitar").color(c.error)).clicked() {
+            state.confirm_revoke_peer = Some(peer.device_id);
+        }
+    });
+    let address = peer.last_addr.as_deref().unwrap_or("sin dirección conocida");
+    muted(ui, format!("Identificador {} · {address}", hex::encode(&peer.device_id[..6])));
+    action
+}
+
 /// Render the mutual 6-digit SAS confirmation dialog whenever a pairing handshake reaches
-/// verification. Visible regardless of whether the main pairing window is open.
+/// verification. Visible whatever is open.
 pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<PairingUiAction> {
     let pending = state.pending_sas.clone()?;
     ctx.request_repaint_after(Duration::from_millis(500));
@@ -520,7 +371,7 @@ pub fn render_sas_modal(ctx: &Context, state: &mut PairingUiState) -> Option<Pai
                         ui.add_space(4.0);
                         ui.colored_label(
                             Colors::get(ui.ctx()).error,
-                            "Antes revocaste este equipo. Si aceptas, volverá a ser de confianza.",
+                            "Antes quitaste este equipo. Si aceptas, volverá a ser de confianza.",
                         );
                     }
                 });

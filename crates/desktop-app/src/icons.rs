@@ -18,11 +18,17 @@ pub enum Icon {
     Clipboard,
     Copy,
     Trash,
+    Devices,
+    Bell,
+    Look,
+    Assistant,
+    Plug,
 }
 
 const SIZE: f32 = 36.0;
 
-fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
+/// Draws `icon` in the middle of `rect`.
+pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     // Drawn on a 24x24 grid, 20 points wide.
     let k = 20.0 / 24.0;
     let origin = rect.center() - vec2(12.0, 12.0) * k;
@@ -95,6 +101,56 @@ fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
             line(&[(10.0, 10.5), (10.0, 16.5)]);
             line(&[(14.0, 10.5), (14.0, 16.5)]);
         }
+        Icon::Devices => {
+            line(&[(3.0, 5.0), (15.0, 5.0), (15.0, 14.0), (3.0, 14.0), (3.0, 5.0), (4.0, 5.0)]);
+            line(&[(6.0, 18.0), (12.5, 18.0)]);
+            line(&[(17.5, 9.0), (21.5, 9.0), (21.5, 19.0), (17.5, 19.0), (17.5, 9.0), (18.5, 9.0)]);
+        }
+        Icon::Bell => {
+            line(&[
+                (4.5, 18.0),
+                (6.0, 16.0),
+                (6.0, 11.0),
+                (7.8, 6.8),
+                (12.0, 5.0),
+                (16.2, 6.8),
+                (18.0, 11.0),
+                (18.0, 16.0),
+                (19.5, 18.0),
+                (4.5, 18.0),
+                (5.0, 17.3),
+            ]);
+            line(&[(10.0, 21.0), (14.0, 21.0)]);
+        }
+        // A big and a small letter A.
+        Icon::Look => {
+            line(&[(3.5, 18.5), (8.5, 5.5), (13.5, 18.5)]);
+            line(&[(5.4, 14.0), (11.6, 14.0)]);
+            line(&[(15.0, 18.5), (18.0, 11.0), (21.0, 18.5)]);
+            line(&[(16.1, 16.0), (19.9, 16.0)]);
+        }
+        Icon::Assistant => {
+            line(&[(4.5, 8.5), (19.5, 8.5), (19.5, 19.0), (4.5, 19.0), (4.5, 8.5), (5.5, 8.5)]);
+            line(&[(12.0, 8.5), (12.0, 4.0)]);
+            line(&[(9.0, 12.5), (9.0, 15.0)]);
+            line(&[(15.0, 12.5), (15.0, 15.0)]);
+        }
+        Icon::Plug => {
+            line(&[(9.0, 3.0), (9.0, 8.0)]);
+            line(&[(15.0, 3.0), (15.0, 8.0)]);
+            line(&[
+                (6.0, 8.0),
+                (18.0, 8.0),
+                (18.0, 11.5),
+                (16.0, 15.5),
+                (12.0, 17.0),
+                (8.0, 15.5),
+                (6.0, 11.5),
+                (6.0, 8.0),
+                (7.0, 8.0),
+            ]);
+            line(&[(12.0, 17.0), (12.0, 21.5)]);
+        }
         Icon::Back => {
             line(&[(20.0, 12.0), (4.5, 12.0)]);
             line(&[(11.0, 5.5), (4.5, 12.0), (11.0, 18.5)]);
@@ -124,7 +180,7 @@ fn button(ui: &mut Ui, icon: Icon, label: &str, filled: bool, enabled: bool) -> 
             egui::StrokeKind::Inside,
         );
     }
-    paint(ui, rect, icon, ink);
+    paint_icon(ui, rect, icon, ink);
     response.on_hover_text(label)
 }
 

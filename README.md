@@ -29,7 +29,7 @@ Los archivos recibidos llegan directamente a **`Documentos\Transferencia local`*
 
 Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
 
-> **¿Tenías la v0.1.0 en Android?** Desinstálala antes de instalar esta. Es solo esta vez: desde ahora la app lleva una firma permanente y las próximas versiones se instalan encima. Al desinstalar se borran el historial y los emparejamientos de ese dispositivo (los archivos en `Descargas` se quedan). Vuelve a emparejarlo y recibirá el historial que tengan tus otros equipos; en ellos, revoca la entrada antigua de ese dispositivo.
+> **¿Tenías la v0.1.0 en Android?** Desinstálala antes de instalar esta. Es solo esta vez: desde ahora la app lleva una firma permanente y las próximas versiones se instalan encima. Al desinstalar se borran el historial y los emparejamientos de ese dispositivo (los archivos en `Descargas` se quedan). Vuelve a emparejarlo y recibirá el historial que tengan tus otros equipos; en ellos, quita la entrada antigua de ese dispositivo.
 
 ### 3. Emparejar tus dispositivos (una sola vez)
 
@@ -37,13 +37,13 @@ Los archivos recibidos llegan directamente a la carpeta **`Descargas`**.
 
 **PC con celular o tablet (recomendado, con código QR):**
 1. Conecta ambos al **mismo Wi-Fi** y deja la app **abierta en los dos**.
-2. En el PC pulsa **Emparejar** (si ya tienes equipos, haz clic en sus nombres, arriba) y luego **Iniciar emparejamiento (60 s)**. Aparece un código QR.
-3. En Android toca **Emparejar un equipo** (o el estado, bajo el título) **→ Escanear código QR** y apunta al QR del PC. Solo Android puede escanear; un PC no.
+2. En el PC pulsa **Emparejar** (si ya tienes equipos, entra a **Ajustes → Equipos → Agregar un equipo**). Aparece un código QR, que sirve por 60 segundos.
+3. En Android toca **Emparejar un equipo** (o entra a **Ajustes → Equipos → Agregar un equipo**) **→ Escanear el código** y apunta al QR del PC. Solo Android puede escanear; un PC no.
 4. Aparece un código de **6 dígitos** en ambas pantallas. Si es idéntico, pulsa **Coincide, emparejar** en los dos antes de 30 segundos.
 
-**Android con Android:** en uno abre la misma pantalla, toca **Generar QR y código (60 s)** y escanéalo con el otro.
+**Android con Android:** en uno abre la misma pantalla, toca **Mostrar un código aquí → Mostrar el código** y escanéalo con el otro.
 
-**PC con PC (código manual):** en uno pulsa **Emparejar → Iniciar emparejamiento (60 s)**. En el otro pulsa **Emparejar** y, en la sección 2, escribe la dirección y el código de 8 caracteres que muestra el primero. Usa este modo solo si no puedes escanear el QR, y compara siempre los 6 dígitos.
+**PC con PC (código manual):** abre **Agregar un equipo** en los dos. En uno pulsa **¿No puedes escanear?** para ver su dirección y su código de 8 caracteres. En el otro pulsa **¿Es otro PC?** y escríbelos. Usa este modo solo si no puedes escanear el QR, y compara siempre los 6 dígitos.
 
 Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipos se mantengan al día aunque uno esté apagado, empareja los 3 pares entre sí (`PC ↔ Celular`, `PC ↔ Tablet`, `Tablet ↔ Celular`).
 
@@ -56,10 +56,10 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
   - Si uno está apagado, lo borra cuando vuelve a conectarse, aunque el equipo que dio la orden ya no esté: los demás se la pasan. Un equipo solo obedece a los que emparejaste directamente con él, así que empareja todos entre sí. Una vez enviada, no se puede deshacer.
   - Lo borrado *en todos* tampoco llega a los equipos que emparejes después.
   - El borrado llega a los equipos con la v0.5.0 o posterior. Si uno tiene una versión anterior, la app te avisa y lo borra cuando lo actualices.
-  - En **Ajustes → Borrados pendientes** ves qué equipos faltan. **Quitar todos** limpia los avisos ya respondidos.
+  - En **Ajustes → Equipos → Borrados pendientes** ves qué equipos faltan. **Quitar todos** limpia los avisos ya respondidos.
 - **Borrar también el archivo** es opcional. En los otros equipos solo se borran archivos que la app recibió desde la v0.5.0, que siguen en la carpeta de recibidos y que nadie editó. En un PC van a la Papelera; en Android se borran para siempre. Los originales de quien los envió no se tocan. Si un archivo se conserva, la app te dice por qué.
 - **Cualquier equipo emparejado puede borrar en los demás.** Empareja solo equipos tuyos o de total confianza.
-- **Si perdiste un equipo, revócalo en cada uno de los otros.** *Revocar dispositivo* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si revocaste por error, vuelve a emparejarlo.
+- **Si perdiste un equipo, quítalo en cada uno de los otros,** en **Ajustes → Equipos**. *Quitar* solo afecta al equipo donde lo pulsas y no borra lo que el otro ya recibió. Si lo quitaste por error, vuelve a emparejarlo.
 - **Si recibes un `.apk` en Android**, toca **Instalar**. La app te muestra quién lo envió, comprueba que el archivo no haya cambiado desde que llegó y Android te pide confirmarlo. La primera vez tienes que permitir *Instalar apps desconocidas* para esta app. En los Samsung, el *Bloqueador automático* puede impedirlo.
 - **Si un archivo falla**, su tarjeta muestra el motivo y un botón **Reintentar**. La app deja siempre un mínimo de 512 MiB libres en el disco.
 - **Si envías un archivo y luego lo modificas** antes de que el otro termine de descargarlo, el otro verá *"El archivo original cambió"*. Envíalo otra vez.
@@ -74,7 +74,7 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Android:** desinstala la app; se borran su historial y sus claves. Los archivos de `Descargas` se conservan.
 
 ### 7. Usarla a tu gusto
-- **Temas:** en **Ajustes** eliges tema claro, oscuro o el del sistema, y una paleta para el día y otra para la noche (Catppuccin, Dracula, Everforest, Gruvbox Material, Monokai, Nord, One, Tokyo Night, Solarized, Vesper y la original). También puedes ajustar tus propios colores. Se guarda en cada dispositivo.
+- **Temas:** en **Ajustes → Apariencia** eliges tema claro, oscuro o el del sistema, y una paleta para el día y otra para la noche (Catppuccin, Dracula, Everforest, Gruvbox Material, Monokai, Nord, One, Tokyo Night, Solarized, Vesper y la original). También puedes ajustar tus propios colores. Se guarda en cada dispositivo.
 - **Tamaño de lectura:** dos dedos sobre el chat en Android; `Ctrl` y la rueda, `Ctrl` `+`, `Ctrl` `−` o `Ctrl` `0` en Windows. El texto se reacomoda al ancho de la pantalla.
 - **Buscar:** la lupa (o `Ctrl` `F`) busca en todo el historial, sin importar mayúsculas ni tildes, y puede mostrar solo enlaces o solo archivos.
 - **Imágenes:** las PNG, JPEG, WebP, GIF, BMP y HEIC se ven en el chat (en Windows, las HEIC necesitan el lector de Microsoft). Tócalas para acercarte a un detalle o copiarlas.
@@ -87,12 +87,12 @@ Puedes conectar hasta **5 dispositivos** (4 pares por equipo). Para que 3 equipo
 - **Con un solo mensaje:** en Android, el menú `⋮` tiene *Abrir enlace*, *Instalar*, *Copiar imagen*, *Seleccionar texto* y lo demás. En Windows está en el clic derecho.
 - **Enviar lo copiado:** el botón del portapapeles, junto a la caja de mensajes, envía de un toque el texto o enlace que tengas copiado.
 - **En Windows:** pega con `Ctrl` `V` capturas y archivos copiados del Explorador, o arrástralos a la ventana; verás una vista previa antes de enviarlos. `Enter` envía, `Shift` `Enter` baja de línea y `Esc` cierra lo que esté abierto.
-- **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes** y lo ven todos.
+- **Nombres de los equipos:** haz clic en el nombre sobre un mensaje para ponerle un apodo, que solo se ve en ese equipo. El nombre propio se cambia en **Ajustes → Equipos** y lo ven todos.
 
 ### 8. Conectar otros programas del PC (puente local)
 Otros programas de tu PC pueden enviar mensajes y archivos al chat y leer lo que respondes desde Android. Viene apagado.
 
-1. En Windows abre **Ajustes → Puente local** y activa **Permitir que otros programas usen el chat**. Si el puerto `41721` está ocupado, escribe otro.
+1. En Windows abre **Ajustes → Otros programas de este PC** y activa **Permitir que otros programas usen el chat**. Si el puerto `41721` está ocupado, escribe otro.
 2. Pulsa **Copiar token** (la contraseña del puente) y pégalo en el programa. También está en `%LOCALAPPDATA%\TransferenciaLocal\bridge_token`.
 3. Si crees que alguien más lo tiene, pulsa **Cambiar token**: el anterior deja de servir de inmediato.
 
@@ -123,11 +123,11 @@ El detalle de cada dirección, los errores y cómo consultar sin perder ni repet
 ### 9. Usar el chat desde Claude o Antigravity (acceso remoto)
 Un asistente de internet puede ver qué equipos tienes conectados, enviarte mensajes y archivos al chat y sacar pantallazos de tu PC, aunque no estés frente a él. Viene apagado y necesita un *relevo*: un programa pequeño que instalas en tu propia cuenta gratis de Cloudflare. Cómo instalarlo está en [relay-worker/README.md](relay-worker/README.md).
 
-1. En Windows abre **Ajustes → Acceso remoto** y activa **Permitir mis asistentes de internet**.
+1. En Windows abre **Ajustes → Asistentes** y activa **Permitir mis asistentes de internet**.
 2. Escribe la dirección de tu relevo y tu clave única, y pulsa **Vincular este PC**. La clave se usa una vez y no se guarda.
 3. Pulsa **Copiar dirección** y pégala en tu asistente al agregar un conector personalizado. Se abrirá una página: elige el nombre que llevarán sus mensajes, como `[Claude]`, y escribe la clave única.
 
-4. Para que tu Android reciba también fuera de casa, pulsa en el PC **Vincular un Android**. En el Android entra a **Ajustes → Acceso remoto → Escanear el código del PC**. El código sirve una vez y vence a los 5 minutos.
+4. Para que tu Android reciba también fuera de casa, pulsa en el PC **Vincular un Android**. En el Android entra a **Ajustes → Asistentes → Escanear el código del PC**. El código sirve una vez y vence a los 5 minutos.
 
 Cada asistente se vincula una sola vez y después no vuelve a preguntar nada en el PC. En la misma sección ves cuándo se usó cada uno, el registro de lo que pidieron y el botón **Revocar**, que le corta el acceso de inmediato.
 

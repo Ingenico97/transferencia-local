@@ -1,8 +1,10 @@
 package com.transferencialocal.ui
 
-import android.content.ActivityNotFoundException
 import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,28 +22,39 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +62,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -62,12 +80,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Switch
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import android.net.Uri
-import android.provider.Settings
 import com.transferencialocal.Appearance
+import com.transferencialocal.ChatUiState
 import com.transferencialocal.Notifier
 import com.transferencialocal.PaletteSlot
 import com.transferencialocal.ThemeMode
@@ -76,139 +91,212 @@ import com.transferencialocal.ui.theme.LocalAppColors
 import com.transferencialocal.ui.theme.Palettes
 import com.transferencialocal.ui.theme.Seed
 import com.transferencialocal.ui.theme.opaque
+import kotlin.math.roundToInt
 import uniffi.core_ffi.RelayStatusDto
 import uniffi.core_ffi.RelayViewDto
-import kotlin.math.roundToInt
+
+enum class SettingsPage(val title: String) {
+    HOME("Ajustes"),
+    DEVICES("Equipos"),
+    ADD_DEVICE("Agregar un equipo"),
+    RECEIVE("Recibir y avisos"),
+    APPEARANCE("Apariencia"),
+    ASSISTANTS("Asistentes");
+
+    /** Where "back" goes; `null` closes the settings. */
+    val parent: SettingsPage?
+        get() = when (this) {
+            HOME -> null
+            ADD_DEVICE -> DEVICES
+            else -> HOME
+        }
+}
 
 @Composable
-private fun Section(title: String) {
+internal fun Section(title: String) {
     Text(
         text = title,
-        color = LocalAppColors.current.muted,
+        color = LocalAppColors.current.link,
         fontSize = 14.sp,
         fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 18.dp, bottom = 8.dp)
+        modifier = Modifier.padding(top = 20.dp, bottom = 6.dp)
     )
 }
 
-/** Every setting in a single list. The chat stays visible as the preview. */
+/** A short list, and one page for each part. */
 @Composable
 fun SettingsPanel(
+    page: SettingsPage,
+    onPage: (SettingsPage?) -> Unit,
+    uiState: ChatUiState,
     appearance: Appearance,
     dark: Boolean,
-    peersLabel: String,
-    deletionsLabel: String,
-    aboutLabel: String,
-    deviceName: String,
-    keepConnected: Boolean,
-    onKeepConnected: (Boolean) -> Unit,
-    relay: RelayViewDto?,
-    onLinkRelay: (String) -> Unit,
-    onUnlinkRelay: () -> Unit,
-    onRename: () -> Unit,
-    onChange: (Appearance) -> Unit,
-    onOpenDevices: () -> Unit,
+    versionName: String,
+    actions: ChatActions,
     onOpenDeletions: () -> Unit,
-    onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalAppColors.current
-    val context = LocalContext.current
     Column(modifier.background(colors.surface)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 18.dp, end = 6.dp, top = 6.dp),
+            Modifier.fillMaxWidth().padding(start = if (page.parent == null) 18.dp else 4.dp, end = 6.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Ajustes", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            IconButton(onClick = onClose) {
+            page.parent?.let { parent ->
+                IconButton(onClick = { onPage(parent) }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver", tint = colors.ink)
+                }
+            }
+            Text(page.title, color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = { onPage(null) }) {
                 Icon(Icons.Filled.Close, "Cerrar ajustes", tint = colors.ink)
             }
         }
-        Column(
-            Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 20.dp)
-        ) {
-            Section("General")
-            MoreRow("Equipos", peersLabel, onOpenDevices)
-            MoreRow("Borrados pendientes", deletionsLabel, onOpenDeletions)
-            MoreRow("Nombre de este equipo", deviceName, onRename)
-            ConnectionRows(keepConnected, onKeepConnected)
-            MoreRow("Archivos recibidos", "Carpeta Descargas") {
-                try {
-                    context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, "Abre la app Archivos y entra a Descargas.", Toast.LENGTH_LONG).show()
-                }
-            }
-
-            RelayRows(relay, keepConnected, onLinkRelay, onUnlinkRelay)
-
-            ZoomRow(appearance, onChange)
-
-            Section("Tema")
-            Row(
+        // Each page starts from its top.
+        key(page) {
+            Column(
                 Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.other)
-                    .padding(3.dp)
-                    .selectableGroup()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 20.dp)
             ) {
-                for (mode in ThemeMode.entries) {
-                    val on = appearance.mode == mode
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (on) colors.accent else Color.Transparent)
-                            .selectable(on, role = Role.RadioButton) { onChange(appearance.copy(mode = mode)) }
-                            .heightIn(min = 44.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(mode.label, color = if (on) colors.onAccent else colors.ink, fontWeight = FontWeight.SemiBold)
-                    }
+                when (page) {
+                    SettingsPage.HOME -> Home(uiState, appearance, versionName, onPage)
+                    SettingsPage.DEVICES -> DevicesPage(uiState, actions, onOpenDeletions) { onPage(SettingsPage.ADD_DEVICE) }
+                    SettingsPage.ADD_DEVICE -> AddDevicePage(uiState, actions) { onPage(SettingsPage.DEVICES) }
+                    SettingsPage.RECEIVE -> ReceivePage(uiState.keepConnected, actions.setKeepConnected)
+                    SettingsPage.APPEARANCE -> AppearancePage(appearance, dark, actions.setAppearance)
+                    SettingsPage.ASSISTANTS ->
+                        RelayRows(uiState.relay, uiState.keepConnected, actions.linkRelay, actions.unlinkRelay)
                 }
             }
+        }
+    }
+}
 
-            if (appearance.mode == ThemeMode.SYSTEM) {
-                Section("Paleta de día")
-                PaletteGrid(appearance, false, onChange)
-                Section("Paleta de noche")
-                PaletteGrid(appearance, true, onChange)
-            } else {
-                Section("Paleta")
-                PaletteGrid(appearance, dark, onChange)
+/** Asked again on coming back from the settings of Android. */
+@Composable
+private fun rememberCanNotify(): Boolean {
+    val context = LocalContext.current
+    var canNotify by remember { mutableStateOf(Notifier.canShow(context)) }
+    LifecycleResumeEffect(Unit) {
+        canNotify = Notifier.canShow(context)
+        onPauseOrDispose {}
+    }
+    return canNotify
+}
+
+@Composable
+private fun Home(uiState: ChatUiState, appearance: Appearance, versionName: String, onPage: (SettingsPage) -> Unit) {
+    val colors = LocalAppColors.current
+    val devices = if (uiState.peers.isEmpty()) {
+        "Ninguno emparejado"
+    } else {
+        "${uiState.peers.count { it.online }} de ${uiState.peers.size} en línea"
+    }
+    HomeRow(DevicesIcon, SettingsPage.DEVICES.title, devices) { onPage(SettingsPage.DEVICES) }
+
+    val blocked = uiState.keepConnected && !rememberCanNotify()
+    HomeRow(
+        Icons.Outlined.Notifications,
+        SettingsPage.RECEIVE.title,
+        when {
+            blocked -> "Android tiene apagados los avisos"
+            uiState.keepConnected -> "También con la app cerrada"
+            else -> "Solo con la app abierta"
+        },
+        if (blocked) colors.warn else colors.muted
+    ) { onPage(SettingsPage.RECEIVE) }
+
+    val theme = if (appearance.mode == ThemeMode.SYSTEM) "Según el sistema" else appearance.mode.label
+    HomeRow(LookIcon, SettingsPage.APPEARANCE.title, "$theme · letra al ${appearance.zoom} %") {
+        onPage(SettingsPage.APPEARANCE)
+    }
+
+    val relay = uiState.relay
+    val (text, tone) = when {
+        relay?.problem != null -> "Algo llegó y no se pudo guardar" to colors.error
+        else -> when (relay?.status) {
+            null, RelayStatusDto.OFF -> "Apagado" to colors.muted
+            RelayStatusDto.NOT_LINKED -> "Sin vincular" to colors.muted
+            RelayStatusDto.CONNECTING -> "Conectando…" to colors.muted
+            RelayStatusDto.ON ->
+                (if (relay.assistants.isEmpty()) "Conectado" else "Conectado: ${relay.assistants.joinToString()}") to colors.muted
+            RelayStatusDto.RETRYING -> "Sin conexión, reintentando…" to colors.warn
+            RelayStatusDto.STOPPED -> "Detenido. Entra para ver por qué" to colors.error
+        }
+    }
+    HomeRow(AssistantIcon, SettingsPage.ASSISTANTS.title, text, tone) { onPage(SettingsPage.ASSISTANTS) }
+
+    Text(
+        "Transferencia Local, versión $versionName",
+        color = colors.muted,
+        fontSize = 13.sp,
+        modifier = Modifier.padding(top = 18.dp)
+    )
+}
+
+@Composable
+private fun AppearancePage(appearance: Appearance, dark: Boolean, onChange: (Appearance) -> Unit) {
+    val colors = LocalAppColors.current
+    ZoomRow(appearance, onChange)
+    Section("Tema")
+    Segmented(ThemeMode.entries.map { it to it.label }, appearance.mode) { onChange(appearance.copy(mode = it)) }
+
+    Section("Paleta")
+    // One at a time; the first is the one in use now.
+    var night by rememberSaveable { mutableStateOf(dark) }
+    val half = if (appearance.mode == ThemeMode.SYSTEM) night else dark
+    if (appearance.mode == ThemeMode.SYSTEM) {
+        Segmented(listOf(false to "De día", true to "De noche"), night) { night = it }
+        Spacer(Modifier.height(10.dp))
+    }
+    PaletteGrid(appearance, half, onChange)
+    Fold("Crear mis colores", "Elegir fondo, texto y acento") { OwnColors(appearance, half, onChange) }
+}
+
+@Composable
+private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+    val colors = LocalAppColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.other)
+            .padding(3.dp)
+            .selectableGroup()
+    ) {
+        for ((value, label) in options) {
+            val on = value == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (on) colors.accent else Color.Transparent)
+                    .selectable(on, role = Role.RadioButton) { onSelect(value) }
+                    .heightIn(min = 44.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(label, color = if (on) colors.onAccent else colors.ink, fontWeight = FontWeight.SemiBold)
             }
-
-            Section(
-                when {
-                    appearance.mode != ThemeMode.SYSTEM -> "Ajustar colores"
-                    dark -> "Ajustar colores de noche"
-                    else -> "Ajustar colores de día"
-                }
-            )
-            OwnColors(appearance, dark, onChange)
-
-            Section("Más")
-            MoreRow("Acerca de", aboutLabel, null)
         }
     }
 }
 
 @Composable
-private fun ConnectionRows(keepConnected: Boolean, onChange: (Boolean) -> Unit) {
+private fun ReceivePage(keepConnected: Boolean, onChange: (Boolean) -> Unit) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
-    fun open(intent: Intent) {
+    fun open(intent: Intent, otherwise: String) {
         try {
             context.startActivity(intent)
         } catch (_: ActivityNotFoundException) {
-            Toast.makeText(context, "Búscalo en los ajustes de Android, en Aplicaciones.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, otherwise, Toast.LENGTH_LONG).show()
         }
     }
+    val inSettings = "Búscalo en los ajustes de Android, en Aplicaciones."
+    Section("Con la app cerrada")
     Row(
         Modifier
             .fillMaxWidth()
@@ -218,36 +306,37 @@ private fun ConnectionRows(keepConnected: Boolean, onChange: (Boolean) -> Unit) 
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text("Seguir conectado en segundo plano", color = colors.ink)
+            Text("Seguir recibiendo y avisando", color = colors.ink)
             Text(
-                "Recibe y avisa con la app cerrada. Muestra una notificación fija y usa algo más de batería.",
+                "Muestra una notificación fija y usa algo más de batería.",
                 color = colors.muted,
                 fontSize = 13.sp
             )
         }
         Switch(checked = keepConnected, onCheckedChange = null)
     }
-    HorizontalDivider(color = colors.line)
-    if (!keepConnected) return
-    // Asked again on coming back from the settings of Android.
-    var canNotify by remember { mutableStateOf(Notifier.canShow(context)) }
-    LifecycleResumeEffect(Unit) {
-        canNotify = Notifier.canShow(context)
-        onPauseOrDispose {}
-    }
-    if (!canNotify) {
-        MoreRow("Avisos apagados en Android", "Toca para permitir las notificaciones") {
+    val canNotify = rememberCanNotify()
+    if (keepConnected) {
+        if (!canNotify) {
+            MoreRow("Avisos apagados en Android", "Toca para permitir las notificaciones", colors.warn) {
+                open(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                    inSettings
+                )
+            }
+        }
+        MoreRow("¿Deja de recibir con la pantalla apagada?", "En Batería, elige «Sin restricciones»") {
             open(
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.fromParts("package", context.packageName, null)),
+                inSettings
             )
         }
     }
-    MoreRow("Si deja de recibir con la pantalla apagada", "En Batería, elige «Sin restricciones»") {
-        open(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(Uri.fromParts("package", context.packageName, null))
-        )
+    Section("Archivos recibidos")
+    MoreRow("Carpeta Descargas", "Ahí queda todo lo que llega") {
+        open(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS), "Abre la app Archivos y entra a Descargas.")
     }
 }
 
@@ -262,7 +351,6 @@ private fun RelayRows(
     val colors = LocalAppColors.current
     var scanning by remember { mutableStateOf(false) }
     var unlinking by remember { mutableStateOf(false) }
-    Section("Acceso remoto")
     if (relay == null) return
     if (scanning) {
         QrScannerView(
@@ -275,6 +363,7 @@ private fun RelayRows(
         )
         return
     }
+    Section("Este equipo")
     val status = when (relay.status) {
         RelayStatusDto.OFF -> "Apagado"
         RelayStatusDto.NOT_LINKED -> "Recibe lo que envían tus asistentes también fuera de casa o con el PC apagado."
@@ -288,17 +377,25 @@ private fun RelayRows(
         Text("Hay algo que llegó y no se pudo guardar. $it", color = colors.error, fontSize = 13.sp)
     }
     if (!relay.linked || relay.status == RelayStatusDto.STOPPED) {
-        MoreRow("Escanear el código del PC", "En el PC: Ajustes, Acceso remoto, Vincular un Android") { scanning = true }
+        MoreRow("Escanear el código del PC", "En el PC: Ajustes, Asistentes, Vincular un Android") { scanning = true }
     }
     if (relay.linked) {
         if (!keepConnected) {
             Text(
-                "Con «Seguir conectado en segundo plano» apagado, solo recibe con la app abierta.",
+                "Con «Seguir recibiendo y avisando» apagado, solo recibe con la app abierta.",
                 color = colors.muted,
                 fontSize = 13.sp
             )
         }
         MoreRow("Desvincular", "Este equipo deja de recibir fuera de casa") { unlinking = true }
+    }
+    Fold("Por dónde pasa la información") {
+        Text(
+            "Lo que envían tus asistentes pasa por tu cuenta de Cloudflare, que técnicamente podría verlo al " +
+                "llegar. Lo que espera a un equipo apagado se guarda cifrado, hasta 7 días.",
+            color = colors.muted,
+            fontSize = 13.sp
+        )
     }
     if (unlinking) {
         AlertDialog(
@@ -562,7 +659,7 @@ private fun GradientSlider(label: String, value: Float, stops: List<Color>, onCh
                 start = Offset(pad, y),
                 end = Offset(size.width - pad, y),
                 strokeWidth = 16.dp.toPx(),
-                cap = androidx.compose.ui.graphics.StrokeCap.Round
+                cap = StrokeCap.Round
             )
             val center = Offset(pad + value * (size.width - 2 * pad), y)
             drawCircle(Color.Black, 13.dp.toPx(), center, style = Stroke(2.dp.toPx()))
@@ -571,22 +668,98 @@ private fun GradientSlider(label: String, value: Float, stops: List<Color>, onCh
     }
 }
 
+/** Row that opens something else. */
 @Composable
-private fun MoreRow(title: String, detail: String, onClick: (() -> Unit)?) {
+internal fun MoreRow(title: String, detail: String, tone: Color = LocalAppColors.current.muted, onClick: () -> Unit) {
     val colors = LocalAppColors.current
     Row(
         Modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 56.dp)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, color = colors.ink)
-            Text(detail, color = colors.muted, fontSize = 13.sp)
+            if (detail.isNotEmpty()) Text(detail, color = tone, fontSize = 13.sp)
         }
-        if (onClick != null) Text("›", color = colors.muted, fontSize = 22.sp)
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.muted)
     }
-    HorizontalDivider(color = colors.line)
 }
+
+@Composable
+private fun HomeRow(
+    icon: ImageVector,
+    title: String,
+    detail: String,
+    tone: Color = LocalAppColors.current.muted,
+    onClick: () -> Unit
+) {
+    val colors = LocalAppColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 70.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(42.dp).background(colors.mine, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center
+        ) { Icon(icon, null, Modifier.size(22.dp), tint = colors.ink) }
+        Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+            Text(title, color = colors.ink)
+            Text(detail, color = tone, fontSize = 13.sp)
+        }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.muted)
+    }
+}
+
+/** Row that opens in place what is seldom needed. */
+@Composable
+internal fun Fold(title: String, detail: String = "", dot: Color? = null, body: @Composable () -> Unit) {
+    val colors = LocalAppColors.current
+    var open by rememberSaveable { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(
+                onClickLabel = if (open) "Ocultar" else "Mostrar",
+                role = Role.Button
+            ) { open = !open }
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (dot != null) {
+                    Spacer(Modifier.size(8.dp).background(dot, CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(title, color = colors.ink)
+            }
+            if (detail.isNotEmpty()) Text(detail, color = colors.muted, fontSize = 13.sp)
+        }
+        Icon(if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null, tint = colors.muted)
+    }
+    if (open) Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) { body() }
+}
+
+private fun lineIcon(name: String, path: String): ImageVector =
+    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).addPath(
+        pathData = PathParser().parsePathString(path).toNodes(),
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = 1.8f,
+        strokeLineCap = StrokeCap.Round,
+        strokeLineJoin = StrokeJoin.Round
+    ).build()
+
+private val DevicesIcon by lazy { lineIcon("Equipos", "M3,5h12v9H3zM6,18h6M17,9h4v10h-4z") }
+private val LookIcon by lazy { lineIcon("Apariencia", "M3.5,18.5L8.5,5.5l5,13M5.4,14h6.2M15,18.5l3,-7.5l3,7.5M16.1,16h3.8") }
+private val AssistantIcon by lazy { lineIcon("Asistentes", "M4.5,8.5h15V19h-15zM12,8.5V4M9,12.5V15M15,12.5V15") }

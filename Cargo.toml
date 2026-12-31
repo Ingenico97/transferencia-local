@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core-storage",
     "crates/core-sync",
+    "crates/core-relay",
     "crates/core-ffi",
     "crates/desktop-app",
 ]
@@ -15,6 +16,7 @@ license = "MIT"
 [workspace.dependencies]
 core-storage = { path = "crates/core-storage" }
 core-sync = { path = "crates/core-sync" }
+core-relay = { path = "crates/core-relay" }
 
 # Almacenamiento e integridad
 redb = "2"
@@ -30,6 +32,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
+ring = "0.17"
+# `ring` no admite claves X25519 que duren, y la cola del relevo necesita una por equipo
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 mdns-sd = "0.11"
 hmac = "0.12"
@@ -41,6 +46,12 @@ base64 = "0.22"
 data-encoding = "2"
 hex = "0.4"
 url = "2"
+serde_json = "1"
+
+# Conexión con el relevo
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+webpki-roots = "1"
 
 # Soporte
 libc = "0.2"

@@ -101,6 +101,14 @@ impl LocalChatEngine {
             }
             Err((_, why)) => return Err(SyncError::InvalidInput(why)),
         }
+        // Without space it is only noted in the log, which is enough for a peer that offers it again.
+        let storage = Arc::clone(&core.storage);
+        let saved = tokio::task::spawn_blocking(move || storage.get_message_by_origin(origin, seq))
+            .await
+            .map_err(|e| SyncError::Network(format!("spawn_blocking failed: {e}")))??;
+        if saved.is_none() {
+            return Err(SyncError::Io(std::io::Error::other("the message could not be saved")));
+        }
         let Some((meta, bytes)) = bytes else {
             return Ok(());
         };

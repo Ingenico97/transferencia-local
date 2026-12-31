@@ -1,10 +1,13 @@
 //! Side panel with every setting in a single list. The chat stays visible as the preview.
 
+use core_relay::{LinkCode, LinkedDevice, RelayStatus};
+use core_storage::now_unix_ms;
 use egui::{vec2, Button, Color32, RichText, Sense, Stroke, Theme, ThemePreference, Ui, WidgetInfo, WidgetType};
 
 use crate::bridge::BridgeStatus;
 use crate::local_time::local_time;
-use crate::relay::{RelayStatus, RelayView};
+use crate::pairing_ui::render_qr_color_image;
+use crate::relay::RelayView;
 use crate::relay_audit::AuditEntry;
 use crate::icons::{icon_button, Icon};
 use crate::settings::{
@@ -28,6 +31,9 @@ pub enum PanelAction {
     UnlinkRelay,
     CopyRelayAddress,
     RevokeAssistant(String),
+    /// Show the QR that links an Android with the relay, or put it away.
+    LinkAndroid(bool),
+    RemoveLinked(String),
 }
 
 /// Data shown under "Más".
@@ -301,6 +307,67 @@ fn link_form(ui: &mut Ui, address: Option<&str>) -> Option<PanelAction> {
     action
 }
 
+fn device_detail(device: &LinkedDevice, is_this: bool) -> String {
+    match (is_this, device.online) {
+        (true, _) => "Este PC".into(),
+        (_, true) => "Conectado".into(),
+        _ => format!("Visto {}", when(device.last_seen_ms)),
+    }
+}
+
+/// The ones that get what the assistants send, also away from home.
+fn linked_devices(ui: &mut Ui, relay: &RelayView) -> Option<PanelAction> {
+    let mut action = None;
+    for device in &relay.link.devices {
+        let is_this = relay.link.device_id.as_ref() == Some(&device.id);
+        ui.push_id(&device.id, |ui| {
+            if row(ui, &device.name, &device_detail(device, is_this), (!is_this).then_some("Quitar")) {
+                action = Some(PanelAction::RemoveLinked(device.id.clone()));
+            }
+        });
+    }
+    match relay.link.code.as_ref().filter(|code| code.expires_at_ms > now_unix_ms()) {
+        Some(code) => {
+            link_code(ui, code);
+            if ui.button("Ocultar el código").clicked() {
+                action = Some(PanelAction::LinkAndroid(false));
+            }
+        }
+        None => {
+            if ui
+                .button("Vincular un Android")
+                .on_hover_text("Para que reciba lo que envían los asistentes también fuera de casa o con este PC apagado.")
+                .clicked()
+            {
+                action = Some(PanelAction::LinkAndroid(true));
+            }
+        }
+    }
+    action
+}
+
+fn link_code(ui: &mut Ui, code: &LinkCode) {
+    let c = Colors::get(ui.ctx());
+    let id = ui.id().with("relay_code");
+    let drawn = ui.data(|d| d.get_temp::<(String, egui::TextureHandle)>(id));
+    let texture = match drawn.filter(|(uri, _)| *uri == code.uri) {
+        Some((_, texture)) => texture,
+        None => match render_qr_color_image(&code.uri, 4) {
+            Ok(image) => {
+                let texture = ui.ctx().load_texture("relay_code", image, egui::TextureOptions::NEAREST);
+                ui.data_mut(|d| d.insert_temp(id, (code.uri.clone(), texture.clone())));
+                texture
+            }
+            Err(e) => return note(ui, e, c.error),
+        },
+    };
+    ui.image((texture.id(), vec2(250.0, 250.0)));
+    let left = code.expires_at_ms.saturating_sub(now_unix_ms()).div_ceil(1_000);
+    note(ui, "En el Android: Ajustes, Acceso remoto, Escanear el código del PC.", c.ink);
+    note(ui, format!("Sirve para un solo equipo. Vence en {}:{:02}.", left / 60, left % 60), c.muted);
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+}
+
 fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<PanelAction> {
     let c = Colors::get(ui.ctx());
     let mut action = None;
@@ -310,14 +377,15 @@ fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<Pan
         ui,
         "Los que vincules podrán ver tus equipos, enviar mensajes y archivos al chat y sacar \
          pantallazos de este PC, sin preguntarte. No pueden leer el chat, salvo lo que se vea en \
-         un pantallazo. Todo pasa por tu cuenta de Cloudflare, que técnicamente podría verlo.",
+         un pantallazo. Todo pasa por tu cuenta de Cloudflare, que técnicamente podría verlo al \
+         llegar. Lo que espera a un equipo apagado se guarda cifrado, hasta 7 días.",
         c.muted,
     );
     ui.add_enabled_ui(settings.remote_enabled, |ui| {
         ui.checkbox(&mut settings.remote_preview, "Mostrarles los pantallazos que pidan")
             .on_hover_text("Si lo apagas, el pantallazo llega a tus equipos, pero el asistente no lo ve.");
     });
-    let (text, color) = match &relay.status {
+    let (text, color) = match &relay.link.status {
         RelayStatus::Off => ("Apagado".to_owned(), c.muted),
         RelayStatus::NotLinked => ("Falta vincular este PC con tu relevo.".to_owned(), c.ink),
         RelayStatus::Connecting => ("Conectando…".to_owned(), c.muted),
@@ -326,10 +394,13 @@ fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<Pan
         RelayStatus::Stopped(reason) => (reason.clone(), c.error),
     };
     note(ui, text, color);
+    if let Some(problem) = &relay.link.problem {
+        note(ui, format!("Hay algo que llegó y no se pudo guardar. {problem}"), c.error);
+    }
 
-    if matches!(relay.status, RelayStatus::NotLinked | RelayStatus::Stopped(_)) {
-        action = link_form(ui, relay.address.as_deref()).or(action);
-    } else if let Some(address) = relay.address.as_deref().filter(|_| settings.remote_enabled) {
+    if matches!(relay.link.status, RelayStatus::NotLinked | RelayStatus::Stopped(_)) {
+        action = link_form(ui, relay.link.address.as_deref()).or(action);
+    } else if let Some(address) = relay.link.address.as_deref().filter(|_| settings.remote_enabled) {
         note(ui, address, c.muted);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -349,12 +420,14 @@ fn remote(ui: &mut Ui, settings: &mut Settings, relay: &RelayView) -> Option<Pan
         });
     }
 
-    if relay.status == RelayStatus::On {
+    if relay.link.status == RelayStatus::On {
         ui.add_space(4.0);
-        if relay.assistants.is_empty() {
+        action = linked_devices(ui, relay).or(action);
+        ui.add_space(4.0);
+        if relay.link.assistants.is_empty() {
             note(ui, "Aún no hay asistentes vinculados.", c.muted);
         }
-        for assistant in &relay.assistants {
+        for assistant in &relay.link.assistants {
             let used = assistant
                 .last_used_at_ms
                 .map_or_else(|| "sin usar".to_owned(), |at| format!("último uso {}", when(at)));

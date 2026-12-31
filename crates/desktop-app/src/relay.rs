@@ -1,6 +1,6 @@
-//! Remote access: a connection that this PC opens to the relay in the person's own Cloudflare
-//! account (`relay-worker/`), through which their assistants on the internet ask for a fixed list
-//! of things. It is off by default and opens no port.
+//! Remote access on the PC: what only it can do for the assistants of the person, which is to take
+//! screenshots and send files of its folder. The connection, and what they send to every device,
+//! is in `core-relay`. It is off by default and opens no port.
 //!
 //! What it sends goes through the same engine calls as the window.
 
@@ -13,24 +13,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
+use core_relay::{caption, clean_label, with_label, Call, Done, Host, Kind, Received, RelayClient};
 use core_storage::{
     check_free_space, hash_file, msg_id_to_uuid_string, sanitize_filename, MessageBody, StorageError,
-    MAX_CAPTION_BYTES, MAX_TEXT_MESSAGE_BYTES,
+    MAX_TEXT_MESSAGE_BYTES,
 };
-use core_sync::{ring_crypto_provider, BlobSink, LocalChatEngine, SyncError};
-use futures_util::{SinkExt, StreamExt};
-use rand::Rng;
-use serde::{Deserialize, Serialize};
+use core_sync::{BlobSink, LocalChatEngine, SyncError};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch, Semaphore};
-use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
-use tracing::{info, warn};
-use url::{Host, Url};
+use tokio::sync::Semaphore;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::bridge::find_in_inbox;
@@ -41,82 +33,27 @@ use crate::screenshot::{self, Screen};
 use crate::sink::DesktopBlobSink;
 
 const CREDENTIALS_FILE: &str = "relay_token";
-const PROTOCOL: &str = "1";
-/// The relay asks for the same.
-pub const MIN_KEY_LENGTH: usize = 24;
 const MAX_CONCURRENT: usize = 4;
 /// Of all the assistants together, in case the relay stopped limiting them.
 const MAX_CALLS_PER_MINUTE: usize = 60;
 const MAX_SCREENSHOTS_PER_MINUTE: usize = 6;
-const MAX_INCOMING: usize = 4 * 1024 * 1024;
 /// Of a file written by an assistant. The free plan of Cloudflare has little time for more.
 const MAX_NEW_FILE: usize = 1536 * 1024;
-const MAX_LABEL_CHARS: usize = 24;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const SEND_TIMEOUT: Duration = Duration::from_secs(15);
-const PING_EVERY: Duration = Duration::from_secs(30);
-/// Without hearing anything for this long, the connection is dead even if Windows has not noticed.
-const SILENCE: Duration = Duration::from_secs(75);
-const MAX_WAIT: Duration = Duration::from_secs(60);
 const JOBS_GRACE: Duration = Duration::from_millis(500);
 /// How many calls the settings show.
 const RECENT: usize = 30;
 
-const CLOSE_REPLACED: u16 = 4001;
-const CLOSE_UNLINKED: u16 = 4002;
-
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum RelayStatus {
-    #[default]
-    Off,
-    /// This PC has no relay yet.
-    NotLinked,
-    Connecting,
-    On,
-    /// It tries again by itself.
-    Retrying(String),
-    /// It needs the person: linking again.
-    Stopped(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Assistant {
-    pub id: String,
-    pub label: String,
-    pub client: String,
-    pub last_used_at_ms: Option<u64>,
-}
-
 /// What the settings show.
 #[derive(Debug, Clone, Default)]
 pub struct RelayView {
-    pub status: RelayStatus,
-    pub address: Option<String>,
-    pub assistants: Vec<Assistant>,
+    pub link: core_relay::RelayView,
     pub recent: Vec<AuditEntry>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Credentials {
-    /// Kept next to the token, so that it is never sent to another address.
-    address: String,
-    token: Zeroizing<String>,
-}
-
-enum Order {
-    Link { address: Url, key: Zeroizing<String> },
-    Revoke(String),
-    Unlink,
-}
-
-/// Opens, keeps and closes the connection while the app is running.
+/// The connection with the relay, and what this PC does for it.
 pub struct RelayController {
-    want: watch::Sender<bool>,
-    orders: mpsc::UnboundedSender<Order>,
+    client: RelayClient,
     shared: Arc<Shared>,
-    supervisor: JoinHandle<()>,
 }
 
 struct Shared {
@@ -126,8 +63,7 @@ struct Shared {
     staging_dir: PathBuf,
     path: PathBuf,
     audit: AuditLog,
-    credentials: Mutex<Option<Credentials>>,
-    view: Mutex<RelayView>,
+    recent: Mutex<Vec<AuditEntry>>,
     slots: Arc<Semaphore>,
     calls: Mutex<VecDeque<Instant>>,
     screenshots: Mutex<VecDeque<Instant>>,
@@ -151,76 +87,46 @@ impl RelayController {
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let path = data_dir.join(CREDENTIALS_FILE);
-        let credentials = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Credentials>(&Zeroizing::new(bytes)).ok());
+        let saved = fs::read(&path).ok().map(Zeroizing::new);
         let audit = AuditLog::new(&data_dir);
         let shared = Arc::new(Shared {
-            view: Mutex::new(RelayView {
-                status: RelayStatus::Off,
-                address: credentials.as_ref().map(|c| c.address.clone()),
-                assistants: Vec::new(),
-                recent: audit.recent(RECENT),
-            }),
-            engine,
+            recent: Mutex::new(audit.recent(RECENT)),
+            engine: engine.clone(),
             sink,
             data_dir,
             staging_dir,
             path,
             audit,
-            credentials: Mutex::new(credentials),
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             calls: Mutex::default(),
             screenshots: Mutex::default(),
             preview: AtomicBool::new(false),
             changed: Box::new(changed),
         });
-        let (want, wanted) = watch::channel(false);
-        let (orders, asked) = mpsc::unbounded_channel();
-        let supervisor = rt.spawn(supervise(Arc::clone(&shared), wanted, asked));
-        Self {
-            want,
-            orders,
-            shared,
-            supervisor,
-        }
+        let host = Arc::clone(&shared) as Arc<dyn Host>;
+        let client = RelayClient::new(rt, engine, host, Kind::Pc, saved.as_ref().map(|b| b.as_slice()));
+        Self { client, shared }
     }
 
     pub fn set(&self, on: bool, preview: bool) {
         self.shared.preview.store(preview, Ordering::Relaxed);
-        self.want.send_if_modified(|current| std::mem::replace(current, on) != on);
+        self.client.set(on);
     }
 
     pub fn view(&self) -> RelayView {
-        lock(&self.shared.view).clone()
-    }
-
-    /// Link this PC with the owner's key, which is used once and not kept.
-    pub fn link(&self, address: &str, key: &str) -> Result<(), String> {
-        let address = parse_address(address)?;
-        let key = key.trim();
-        if key.len() < MIN_KEY_LENGTH || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(format!(
-                "La clave única tiene al menos {MIN_KEY_LENGTH} caracteres, sin espacios ni tildes."
-            ));
+        RelayView {
+            link: self.client.view(),
+            recent: lock(&self.shared.recent).clone(),
         }
-        let key = Zeroizing::new(key.to_owned());
-        let _ = self.orders.send(Order::Link { address, key });
-        Ok(())
     }
 
-    pub fn revoke(&self, assistant_id: String) {
-        let _ = self.orders.send(Order::Revoke(assistant_id));
-    }
-
-    pub fn unlink(&self) {
-        let _ = self.orders.send(Order::Unlink);
+    pub fn client(&self) -> &RelayClient {
+        &self.client
     }
 
     /// Disconnect and give what is being saved a moment to finish.
     pub async fn close(self) {
-        drop(self.want);
-        let _ = self.supervisor.await;
+        self.client.close().await;
         let _ = tokio::time::timeout(
             JOBS_GRACE,
             self.shared.slots.acquire_many(MAX_CONCURRENT as u32),
@@ -229,378 +135,56 @@ impl RelayController {
     }
 }
 
-/// The address of the relay alone, however it was copied.
-fn parse_address(text: &str) -> Result<Url, String> {
-    let text = text.trim();
-    let full = if text.contains("://") {
-        text.to_owned()
-    } else {
-        format!("https://{text}")
-    };
-    let mut url = Url::parse(&full).map_err(|_| "Esa dirección no es válida.".to_owned())?;
-    let is_this_pc = match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Domain(name)) => name == "localhost",
-        _ => false,
-    };
-    let is_safe = url.scheme() == "https" || (url.scheme() == "http" && is_this_pc);
-    if !is_safe || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
-        return Err("La dirección debe empezar con https://".into());
-    }
-    url.set_path("");
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url)
-}
-
-/// How a connection ended.
-enum End {
-    /// It was turned off or the app is closing.
-    Asked,
-    Retry(String),
-    Stop(String),
-    Unlinked,
-    Link(Url, Zeroizing<String>),
-}
-
-enum Way {
-    Key(Url, Zeroizing<String>),
-    Token(Credentials),
-}
-
-async fn supervise(
-    shared: Arc<Shared>,
-    mut want: watch::Receiver<bool>,
-    mut orders: mpsc::UnboundedReceiver<Order>,
-) {
-    let mut linking: Option<(Url, Zeroizing<String>)> = None;
-    let mut stopped: Option<String> = None;
-    let mut failures = 0u32;
-    loop {
-        let on = *want.borrow_and_update();
-        let saved = lock(&shared.credentials).clone();
-        let way = match (on, linking.take(), &stopped, saved) {
-            (false, ..) => {
-                stopped = None;
-                failures = 0;
-                shared.set_status(RelayStatus::Off);
-                None
-            }
-            (true, Some((address, key)), ..) => Some(Way::Key(address, key)),
-            (true, None, Some(reason), _) => {
-                shared.set_status(RelayStatus::Stopped(reason.clone()));
-                None
-            }
-            (true, None, None, None) => {
-                shared.set_status(RelayStatus::NotLinked);
-                None
-            }
-            (true, None, None, Some(credentials)) => Some(Way::Token(credentials)),
-        };
-
-        let mut wait = None;
-        if let Some(way) = way {
-            if failures == 0 {
-                shared.set_status(RelayStatus::Connecting);
-            }
-            match session(&shared, way, &mut want, &mut orders, &mut failures).await {
-                End::Asked => {}
-                End::Link(address, key) => {
-                    stopped = None;
-                    linking = Some((address, key));
-                }
-                End::Unlinked => shared.forget(),
-                End::Stop(reason) => {
-                    warn!("remote access stopped: {reason}");
-                    stopped = Some(reason);
-                }
-                End::Retry(reason) => {
-                    failures = failures.saturating_add(1);
-                    if failures == 1 {
-                        info!("remote access disconnected: {reason}");
-                    }
-                    shared.set_status(RelayStatus::Retrying(reason));
-                    wait = Some(backoff(failures));
-                }
-            }
-            shared.set_assistants(Vec::new());
-            if want.has_changed().is_err() {
-                break;
-            }
-            if wait.is_none() {
-                continue;
-            }
-        }
-
-        // Until something changes or it is time to try again.
-        tokio::select! {
-            changed = want.changed() => if changed.is_err() { break },
-            order = orders.recv() => match order {
-                Some(Order::Link { address, key }) => {
-                    stopped = None;
-                    failures = 0;
-                    linking = Some((address, key));
-                }
-                Some(Order::Unlink) => {
-                    stopped = None;
-                    failures = 0;
-                    shared.forget();
-                }
-                Some(Order::Revoke(_)) => {}
-                None => break,
+impl Host for Shared {
+    fn save(&self, credentials: Option<&[u8]>) -> io::Result<()> {
+        match credentials {
+            Some(text) => write_private(&self.path, text),
+            None => match fs::remove_file(&self.path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
             },
-            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
         }
     }
-    shared.set_status(RelayStatus::Off);
-}
 
-/// 1 s, 2 s, 4 s… up to a minute, and not all at the same time.
-fn backoff(failures: u32) -> Duration {
-    let top = MAX_WAIT.min(Duration::from_secs(1 << failures.saturating_sub(1).min(6)));
-    top.mul_f64(rand::thread_rng().gen_range(0.5..=1.0))
-}
+    fn changed(&self) {
+        (self.changed)();
+    }
 
-async fn connect(address: &str, authorization: &str) -> Result<Socket, WsError> {
-    // `http` only passes `parse_address` on this same PC.
-    let socket_address = format!("{}/device", address.trim_end_matches('/').replacen("http", "ws", 1));
-    let mut request = socket_address.into_client_request()?;
-    let mut secret = HeaderValue::from_str(authorization)?;
-    secret.set_sensitive(true);
-    request.headers_mut().insert("authorization", secret);
-    request
-        .headers_mut()
-        .insert("x-relay-protocol", HeaderValue::from_static(PROTOCOL));
+    fn can_note(&self) -> io::Result<()> {
+        self.audit.check()
+    }
 
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| WsError::Io(io::Error::other(e)))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut config = WebSocketConfig::default();
-    config.max_message_size = Some(MAX_INCOMING);
-    config.max_frame_size = Some(MAX_INCOMING);
-    let (socket, _) = connect_async_tls_with_config(
-        request,
-        Some(config),
-        true,
-        Some(Connector::Rustls(Arc::new(tls))),
-    )
-    .await?;
-    Ok(socket)
-}
+    fn received(&self, what: Received) {
+        self.note(AuditEntry {
+            at_ms: now_ms(),
+            assistant: what.assistant,
+            // The relay does not say it of what every device gets.
+            assistant_id: String::new(),
+            tool: if what.file.is_some() { "enviar_archivo" } else { "enviar_mensaje" }.into(),
+            bytes: what.bytes,
+            ok: true,
+            error: None,
+            msg_id: Some(msg_id_to_uuid_string(&what.msg_id)),
+            file: what.file,
+            preview: false,
+        });
+    }
 
-fn why_not_connected(e: &WsError, with_key: bool) -> End {
-    let WsError::Http(answer) = e else {
-        return End::Retry("Sin conexión con el relevo.".into());
-    };
-    match (answer.status().as_u16(), with_key) {
-        (403, true) => End::Stop("Esa no es la clave única del relevo.".into()),
-        (429, true) => End::Stop("Demasiados intentos. Espera diez minutos.".into()),
-        (503, true) => End::Stop("Al relevo le falta la clave única en Cloudflare.".into()),
-        (401, false) => End::Stop("El relevo ya no reconoce este PC. Vuelve a vincularlo.".into()),
-        (400 | 404 | 426, _) => End::Stop(
-            "Esa dirección no es de un relevo compatible con esta versión de la app.".into(),
-        ),
-        // Also when the free daily quota of Cloudflare runs out.
-        (status, _) => End::Retry(format!("El relevo no está disponible (error {status}).")),
+    fn call(self: Arc<Self>, call: Call) -> BoxFuture<'static, Done> {
+        Box::pin(async move { self.serve(call).await })
     }
 }
-
-async fn session(
-    shared: &Arc<Shared>,
-    way: Way,
-    want: &mut watch::Receiver<bool>,
-    orders: &mut mpsc::UnboundedReceiver<Order>,
-    failures: &mut u32,
-) -> End {
-    let (address, authorization, with_key) = match &way {
-        Way::Key(address, key) => (address.as_str(), Zeroizing::new(format!("Owner {}", **key)), true),
-        Way::Token(c) => (c.address.as_str(), Zeroizing::new(format!("Bearer {}", *c.token)), false),
-    };
-    let connected = tokio::select! {
-        _ = want.changed() => return End::Asked,
-        r = tokio::time::timeout(CONNECT_TIMEOUT, connect(address, &authorization)) => r,
-    };
-    let mut socket = match connected {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(e)) => return why_not_connected(&e, with_key),
-        Err(_) => return End::Retry("El relevo no respondió.".into()),
-    };
-
-    let (answers, mut to_send) = mpsc::unbounded_channel::<String>();
-    let mut ping = tokio::time::interval(PING_EVERY);
-    let mut heard = Instant::now();
-    loop {
-        let outgoing = tokio::select! {
-            _ = want.changed() => {
-                let _ = tokio::time::timeout(Duration::from_millis(300), socket.close(None)).await;
-                return End::Asked;
-            }
-            order = orders.recv() => match order {
-                Some(Order::Link { address, key }) => return End::Link(address, key),
-                Some(Order::Revoke(id)) => json!({ "type": "revoke", "assistant_id": id }).to_string(),
-                Some(Order::Unlink) => {
-                    let bye = json!({ "type": "unlink_pc" }).to_string();
-                    let _ = tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::text(bye))).await;
-                    return End::Unlinked;
-                }
-                None => return End::Asked,
-            },
-            _ = ping.tick() => {
-                if heard.elapsed() > SILENCE {
-                    return End::Retry("Se perdió la conexión con el relevo.".into());
-                }
-                "ping".to_owned()
-            }
-            Some(answer) = to_send.recv() => answer,
-            message = socket.next() => {
-                heard = Instant::now();
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        match shared.receive(&text, address, &answers).await {
-                            Ok(true) => {
-                                *failures = 0;
-                                shared.set_status(RelayStatus::On);
-                            }
-                            Ok(false) => {}
-                            Err(end) => return end,
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        return match frame.map(|f| u16::from(f.code)) {
-                            Some(CLOSE_REPLACED) => End::Stop(
-                                "Este relevo se vinculó con otro PC o con otra ventana de la app.".into(),
-                            ),
-                            Some(CLOSE_UNLINKED) => End::Unlinked,
-                            _ => End::Retry("El relevo cerró la conexión.".into()),
-                        };
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => {
-                        return End::Retry("Se perdió la conexión con el relevo.".into());
-                    }
-                }
-                continue;
-            }
-        };
-        match tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::text(outgoing))).await {
-            Ok(Ok(())) => {}
-            _ => return End::Retry("Se perdió la conexión con el relevo.".into()),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Incoming {
-    Paired { token: Zeroizing<String> },
-    Assistants { items: Vec<Assistant> },
-    Call(Call),
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Deserialize)]
-struct Call {
-    id: String,
-    assistant: Caller,
-    tool: String,
-    #[serde(default)]
-    args: Value,
-}
-
-#[derive(Deserialize)]
-struct Caller {
-    id: String,
-    label: String,
-}
-
-/// What a call did, or why not, in words for the assistant.
-type Done = Result<Value, String>;
 
 impl Shared {
-    fn set_status(&self, status: RelayStatus) {
-        let mut view = lock(&self.view);
-        if view.status != status {
-            view.status = status;
-            drop(view);
-            (self.changed)();
+    fn note(&self, entry: AuditEntry) {
+        if let Err(e) = self.audit.add(&entry) {
+            warn!("could not note a remote call: {e}");
         }
-    }
-
-    fn set_assistants(&self, assistants: Vec<Assistant>) {
-        lock(&self.view).assistants = assistants;
+        let mut recent = lock(&self.recent);
+        recent.insert(0, entry);
+        recent.truncate(RECENT);
+        drop(recent);
         (self.changed)();
-    }
-
-    fn save(&self, credentials: Credentials) -> io::Result<()> {
-        let text = Zeroizing::new(serde_json::to_string(&credentials)?);
-        write_private(&self.path, text.as_bytes())?;
-        lock(&self.view).address = Some(credentials.address.clone());
-        *lock(&self.credentials) = Some(credentials);
-        info!("this PC was linked to a relay");
-        Ok(())
-    }
-
-    fn forget(&self) {
-        if let Err(e) = fs::remove_file(&self.path) {
-            if e.kind() != io::ErrorKind::NotFound {
-                warn!("could not delete the relay token: {e}");
-            }
-        }
-        *lock(&self.credentials) = None;
-        lock(&self.view).address = None;
-        (self.changed)();
-    }
-
-    /// `true` when it shows that this PC was accepted.
-    async fn receive(
-        self: &Arc<Self>,
-        text: &str,
-        address: &str,
-        answers: &mpsc::UnboundedSender<String>,
-    ) -> Result<bool, End> {
-        // `pong` and whatever a newer relay may add.
-        let Ok(message) = serde_json::from_str::<Incoming>(text) else {
-            return Ok(false);
-        };
-        match message {
-            Incoming::Unknown => Ok(false),
-            Incoming::Paired { token } => {
-                let shared = Arc::clone(self);
-                let credentials = Credentials {
-                    address: address.trim_end_matches('/').to_owned(),
-                    token,
-                };
-                match tokio::task::spawn_blocking(move || shared.save(credentials)).await {
-                    Ok(Ok(())) => Ok(false),
-                    Ok(Err(e)) => Err(End::Stop(format!("No se pudo guardar el vínculo: {e}"))),
-                    Err(e) => Err(End::Stop(format!("No se pudo guardar el vínculo: {e}"))),
-                }
-            }
-            Incoming::Assistants { items } => {
-                self.set_assistants(items);
-                Ok(true)
-            }
-            Incoming::Call(call) => {
-                let shared = Arc::clone(self);
-                let answers = answers.clone();
-                // On its own, so that it ends even if the connection drops.
-                tokio::spawn(async move {
-                    let id = call.id.clone();
-                    let answer = match shared.serve(call).await {
-                        Ok(data) => json!({ "type": "result", "id": id, "ok": true, "data": data }),
-                        Err(error) => json!({ "type": "result", "id": id, "ok": false, "error": error }),
-                    };
-                    let _ = answers.send(answer.to_string());
-                });
-                Ok(false)
-            }
-        }
     }
 
     async fn serve(self: &Arc<Self>, call: Call) -> Done {
@@ -647,19 +231,7 @@ impl Shared {
             .ok()
             .and_then(|d| d.get("msg_id")?.as_str().map(str::to_owned));
         let shared = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = shared.audit.add(&entry) {
-                warn!("could not note a remote call: {e}");
-            }
-            let mut view = lock(&shared.view);
-            if let Some(a) = view.assistants.iter_mut().find(|a| a.id == entry.assistant_id) {
-                a.last_used_at_ms = Some(entry.at_ms);
-            }
-            view.recent.insert(0, entry);
-            view.recent.truncate(RECENT);
-        })
-        .await;
-        (self.changed)();
+        let _ = tokio::task::spawn_blocking(move || shared.note(entry)).await;
         done
     }
 
@@ -881,17 +453,6 @@ fn has_room(times: &Mutex<VecDeque<Instant>>, most: usize) -> bool {
     room
 }
 
-fn caption(label: &str, comment: Option<&str>) -> Result<String, String> {
-    let caption = match comment.map(str::trim) {
-        None | Some("") => format!("[{label}]"),
-        Some(comment) => with_label(label, comment),
-    };
-    if caption.len() > MAX_CAPTION_BYTES {
-        return Err("El comentario es demasiado largo.".into());
-    }
-    Ok(caption)
-}
-
 fn plain_error(e: &SyncError) -> String {
     warn!("remote call failed: {e}");
     match e {
@@ -908,41 +469,19 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The person chose it when linking. Checked again, since it goes in front of every message.
-fn clean_label(given: &str) -> String {
-    let label: String = given
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
-        .take(MAX_LABEL_CHARS)
-        .collect();
-    match label.trim() {
-        "" => "Asistente".into(),
-        label => label.into(),
-    }
-}
-
-/// On a line of its own when the text starts with a heading, a list or similar, which only count
-/// at the start of a line.
-fn with_label(label: &str, text: &str) -> String {
-    let text = text.trim_start_matches(['\r', '\n']);
-    let start = text.trim_start();
-    let digits = start.trim_start_matches(|c: char| c.is_ascii_digit());
-    let is_block = ["#", ">", "|", "```", "~~~", "- ", "* ", "+ ", "---", "***"]
-        .iter()
-        .any(|mark| start.starts_with(mark))
-        || (digits.len() < start.len() && (digits.starts_with(". ") || digits.starts_with(") ")));
-    format!("[{label}]{}{text}", if is_block { "\n" } else { " " })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_storage::MessageBody;
-    use core_sync::{BlobSink, EngineConfig};
+    use core_relay::RelayStatus;
+    use core_storage::MAX_CAPTION_BYTES;
+    use core_sync::EngineConfig;
+    use futures_util::{SinkExt, StreamExt};
     use tempfile::TempDir;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::WebSocketStream;
 
     const KEY: &str = "clave-de-prueba-0123456789abcdef";
 
@@ -1001,7 +540,7 @@ mod tests {
             #[allow(clippy::result_large_err)]
             let look = |request: &Request, answer: Response| {
                 assert_eq!(request.uri().path(), "/device");
-                assert_eq!(request.headers()["x-relay-protocol"], PROTOCOL);
+                assert_eq!(request.headers()["x-relay-protocol"], "2");
                 said = request.headers()["authorization"].to_str().unwrap().to_owned();
                 Ok(answer)
             };
@@ -1023,24 +562,33 @@ mod tests {
         async fn link(&self) -> Peer {
             self.relay.set(true, true);
             self.wait_for(|s| *s == RelayStatus::NotLinked).await;
-            self.relay.link(&self.address(), KEY).unwrap();
+            self.relay.client().link_with_key(&self.address(), KEY).unwrap();
             let (mut peer, said) = self.accept().await;
             assert_eq!(said, format!("Owner {KEY}"));
             tell(&mut peer, json!({ "type": "paired", "token": "ab".repeat(32) })).await;
-            tell(&mut peer, assistants()).await;
-            self.wait_for(|s| *s == RelayStatus::On).await;
+            self.welcome(&mut peer).await;
             peer
+        }
+
+        /// Accept it, and return what it says of itself.
+        async fn welcome(&self, peer: &mut Peer) -> Value {
+            tell(peer, json!({ "type": "welcome", "relay_id": "09".repeat(16), "device_id": "pc" })).await;
+            tell(peer, assistants()).await;
+            let hello = hear(peer).await;
+            assert_eq!(hello["type"], "hello");
+            self.wait_for(|s| *s == RelayStatus::On).await;
+            hello
         }
 
         async fn wait_for(&self, ready: impl Fn(&RelayStatus) -> bool) -> RelayStatus {
             for _ in 0..1_000 {
-                let status = self.relay.view().status;
+                let status = self.relay.view().link.status;
                 if ready(&status) {
                     return status;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            panic!("it stayed in {:?}", self.relay.view().status);
+            panic!("it stayed in {:?}", self.relay.view().link.status);
         }
 
         fn texts(&self) -> Vec<String> {
@@ -1088,7 +636,7 @@ mod tests {
     async fn links_once_serves_calls_and_notes_them() {
         let s = Setup::new().await;
         let mut peer = s.link().await;
-        assert_eq!(s.relay.view().assistants[0].label, "Claude");
+        assert_eq!(s.relay.view().link.assistants[0].label, "Claude");
 
         let sent = ask(&mut peer, "enviar_mensaje", json!({ "texto": "hola 👋" })).await;
         assert_eq!(sent["ok"], true, "{sent}");
@@ -1113,10 +661,9 @@ mod tests {
         assert!(!log.contains("hola"), "never the content");
         let recent = s.relay.view().recent;
         assert_eq!(recent.len(), 7);
-        assert_eq!(s.relay.view().assistants[0].last_used_at_ms, Some(recent[0].at_ms));
         assert_eq!(recent[6].msg_id.as_deref(), sent["data"]["msg_id"].as_str());
 
-        s.relay.revoke("1".into());
+        s.relay.client().revoke("1".into());
         assert_eq!(hear(&mut peer).await, json!({ "type": "revoke", "assistant_id": "1" }));
     }
 
@@ -1128,8 +675,8 @@ mod tests {
         assert!(!saved.contains(KEY));
         let (mut peer, said) = s.accept().await;
         assert_eq!(said, format!("Bearer {}", "ab".repeat(32)));
-        tell(&mut peer, assistants()).await;
-        s.wait_for(|status| *status == RelayStatus::On).await;
+        let hello = s.welcome(&mut peer).await;
+        assert_eq!((&hello["have"], &hello["except"]), (&json!(0), &json!([])));
 
         // Off and on again, also in a new run of the app.
         s.relay.set(false, true);
@@ -1138,23 +685,82 @@ mod tests {
             assert!(matches!(message, Message::Close(_)) || message == Message::text("ping"));
         }
         let again = controller(&s.dir, &s.engine, &s.sink);
-        assert_eq!(again.view().address, Some(s.address()));
+        assert_eq!(again.view().link.address, Some(s.address()));
         again.set(true, true);
         let (_peer, said) = s.accept().await;
         assert!(said.starts_with("Bearer "));
         tokio::time::timeout(Duration::from_secs(2), again.close()).await.unwrap();
     }
 
+    /// The item of `testdata/relay_seal.json`, which was sealed by another program.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saves_what_waited_in_the_relay_and_says_so() {
+        let v: Value = serde_json::from_str(include_str!("../../../testdata/relay_seal.json")).unwrap();
+        let s = Setup::new().await;
+        let link = json!({ "address": s.address(), "token": "ab".repeat(32), "secret": v["device"]["private_key"] });
+        fs::write(s.dir.path().join(CREDENTIALS_FILE), link.to_string()).unwrap();
+        let relay = controller(&s.dir, &s.engine, &s.sink);
+        relay.set(true, true);
+        let (mut peer, _) = s.accept().await;
+        tell(&mut peer, json!({ "type": "welcome", "relay_id": v["relay_id"], "device_id": "pc" })).await;
+        assert_eq!(hear(&mut peer).await["public_key"], v["device"]["public_key"]);
+
+        let mut head = v["item"].clone();
+        let data = head.as_object_mut().unwrap().remove("data").unwrap();
+        head["type"] = json!("item");
+        let head = head.to_string();
+        let mut frame = (head.len() as u32).to_be_bytes().to_vec();
+        frame.extend(head.as_bytes());
+        frame.extend(BASE64_STANDARD.decode(data.as_str().unwrap()).unwrap());
+        // Without its record it stays in the relay.
+        let log = s.dir.path().join(crate::relay_audit::AUDIT_FILE);
+        fs::create_dir(&log).unwrap();
+        peer.send(Message::binary(frame.clone())).await.unwrap();
+        while relay.view().link.problem.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(s.engine.storage().list_messages(None, 10).unwrap().is_empty());
+        fs::remove_dir(&log).unwrap();
+
+        // Twice, as when the confirmation is lost.
+        for _ in 0..2 {
+            peer.send(Message::binary(frame.clone())).await.unwrap();
+            assert_eq!(hear(&mut peer).await, json!({ "type": "ack", "seq": 1 }));
+        }
+        let saved = s.engine.storage().list_messages(None, 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        let MessageBody::Attachment(file) = &saved[0].body else { panic!("not a file") };
+        assert_eq!(file.original_name, "año 2026.txt");
+        assert_eq!(file.caption.as_deref(), Some("[Claude] ¿Lo ves? 👋"));
+        assert_eq!(fs::read(s.sink.inbox_dir().join("año 2026.txt")).unwrap(), b"hola\n");
+        assert_eq!(fs::read_dir(s.sink.inbox_dir()).unwrap().count(), 1);
+        assert_eq!(relay.view().recent[0].file.as_deref(), Some("año 2026.txt"));
+        assert_eq!(relay.view().link.problem, None);
+
+        // It says what it has when it comes back, and leaves room for what cannot be opened.
+        drop(peer);
+        let (mut peer, _) = s.accept().await;
+        tell(&mut peer, json!({ "type": "welcome", "relay_id": v["relay_id"], "device_id": "pc" })).await;
+        assert_eq!(hear(&mut peer).await["have"], 1);
+        let head = head.replace(r#""seq":1"#, r#""seq":2"#).replace("019b75d2a5007abc", "019b75d2a5007abd");
+        let mut frame = (head.len() as u32).to_be_bytes().to_vec();
+        frame.extend(head.as_bytes());
+        frame.extend([0; 64]);
+        peer.send(Message::binary(frame)).await.unwrap();
+        assert_eq!(hear(&mut peer).await, json!({ "type": "ack", "seq": 2 }));
+        assert_eq!(s.engine.storage().list_messages(None, 10).unwrap().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stops_when_only_the_person_can_fix_it() {
         let s = Setup::new().await;
         let mut peer = s.link().await;
-        let replaced = CloseFrame { code: CLOSE_REPLACED.into(), reason: "".into() };
+        let replaced = CloseFrame { code: 4001.into(), reason: "".into() };
         peer.close(Some(replaced)).await.unwrap();
         let status = s.wait_for(|status| matches!(status, RelayStatus::Stopped(_))).await;
         assert!(matches!(status, RelayStatus::Stopped(r) if r.contains("otro PC")));
 
-        s.relay.link(&s.address(), KEY).unwrap();
+        s.relay.client().link_with_key(&s.address(), KEY).unwrap();
         s.refuse(403).await;
         s.wait_for(|status| matches!(status, RelayStatus::Stopped(r) if r.contains("clave"))).await;
 
@@ -1168,7 +774,7 @@ mod tests {
         let more = tokio::time::timeout(Duration::from_secs(2), s.server.accept()).await;
         assert!(more.is_err(), "it does not insist");
 
-        s.relay.unlink();
+        s.relay.client().unlink();
         s.wait_for(|status| *status == RelayStatus::NotLinked).await;
         assert!(!s.dir.path().join(CREDENTIALS_FILE).exists());
     }
@@ -1288,40 +894,5 @@ mod tests {
             assert_eq!(ask(&mut peer, "sacar_pantallazo", json!({})).await["ok"], true);
         }
         assert_eq!(ask(&mut peer, "sacar_pantallazo", json!({})).await["ok"], false);
-    }
-
-    #[test]
-    fn addresses_are_cleaned_and_never_plain_http() {
-        for (given, clean) in [
-            ("transferencia-local.ejemplo.workers.dev", "https://transferencia-local.ejemplo.workers.dev/"),
-            (" https://a.workers.dev/mcp?x=1#y ", "https://a.workers.dev/"),
-            ("http://localhost:8787", "http://localhost:8787/"),
-        ] {
-            assert_eq!(parse_address(given).unwrap().as_str(), clean);
-        }
-        for bad in ["", "http://a.workers.dev", "ftp://a", "https://yo:clave@a.dev", "http://192.168.1.2", "https://"] {
-            assert!(parse_address(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn labels_do_not_break_the_message() {
-        assert_eq!(with_label("Claude", "hola"), "[Claude] hola");
-        assert_eq!(with_label("Claude", "\n\n# Título"), "[Claude]\n# Título");
-        assert_eq!(with_label("Claude", "- uno\n- dos"), "[Claude]\n- uno\n- dos");
-        assert_eq!(with_label("Claude", "1. uno"), "[Claude]\n1. uno");
-        assert_eq!(with_label("Claude", "**Listo**, 3.5"), "[Claude] **Listo**, 3.5");
-        assert_eq!(with_label("Claude", "3.5 puntos"), "[Claude] 3.5 puntos");
-        assert_eq!(clean_label("[Cla]ude\n"), "Claude");
-        assert_eq!(clean_label("[]"), "Asistente");
-    }
-
-    #[test]
-    fn waits_longer_each_time_up_to_a_minute() {
-        for (failures, top) in [(1, 1), (2, 2), (6, 32), (7, 60), (u32::MAX, 60)] {
-            let wait = backoff(failures);
-            let top = Duration::from_secs(top);
-            assert!(wait <= top && wait >= top / 2, "{failures}: {wait:?}");
-        }
     }
 }

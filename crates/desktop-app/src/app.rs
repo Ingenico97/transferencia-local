@@ -1678,13 +1678,13 @@ impl RunningApp {
         let Some(relay) = &self.relay else {
             return;
         };
-        if let Err(e) = relay.link(address, key) {
+        if let Err(e) = relay.client().link_with_key(address, key) {
             self.show_error(e);
         }
     }
 
     fn copy_relay_address(&mut self) {
-        let Some(address) = self.relay.as_ref().and_then(|r| r.view().address) else {
+        let Some(address) = self.relay.as_ref().and_then(|r| r.view().link.address) else {
             return;
         };
         self.egui_ctx.copy_text(format!("{address}/mcp"));
@@ -1977,13 +1977,28 @@ impl RunningApp {
                     Some(PanelAction::CopyRelayAddress) => self.copy_relay_address(),
                     Some(PanelAction::UnlinkRelay) => {
                         if let Some(relay) = &self.relay {
-                            relay.unlink();
+                            relay.client().unlink();
                         }
                     }
                     Some(PanelAction::RevokeAssistant(id)) => {
                         if let Some(relay) = &self.relay {
-                            relay.revoke(id);
+                            relay.client().revoke(id);
                             self.show_flash("Asistente revocado. Ya no puede usar el chat.");
+                        }
+                    }
+                    Some(PanelAction::LinkAndroid(on)) => {
+                        if let Some(relay) = &self.relay {
+                            if on {
+                                relay.client().new_code();
+                            } else {
+                                relay.client().forget_code();
+                            }
+                        }
+                    }
+                    Some(PanelAction::RemoveLinked(id)) => {
+                        if let Some(relay) = &self.relay {
+                            relay.client().remove_device(id);
+                            self.show_flash("Equipo quitado. Ya no recibe nada fuera de casa.");
                         }
                     }
                     Some(PanelAction::WindowsNotifications) => {

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 core-storage.workspace = true
 core-sync.workspace = true
+core-relay.workspace = true
 tokio.workspace = true
 eframe.workspace = true
 egui.workspace = true
@@ -30,17 +31,14 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 # Para limitar las conexiones y el tiempo de espera, que axum no deja configurar
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["server-graceful", "service", "tokio"] }
-serde_json = "1"
+serde_json.workspace = true
 serde.workspace = true
 subtle.workspace = true
 rand.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 
-# Acceso remoto: conexión que abre este PC hacia el relevo
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-rustls.workspace = true
-webpki-roots = "1"
+# Acceso remoto
+futures-util.workspace = true
 base64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -72,6 +70,7 @@ windows = { version = "0.58", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
